@@ -5,6 +5,7 @@ import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
 
+import 'analytics.dart';
 import 'audio_engine.dart';
 import 'ui_colors.dart';
 
@@ -120,6 +121,7 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
       } else {
         await _player.stop();
         await _player.play(DeviceFileSource(f.path));
+        Analytics.recordingPlay();
         setState(() => _playing = f.path);
       }
     } catch (_) {
@@ -138,7 +140,9 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
 
   Future<void> _share(File f) async {
     try {
-      await SharePlus.instance.share(ShareParams(files: [XFile(f.path)]));
+      final result =
+          await SharePlus.instance.share(ShareParams(files: [XFile(f.path)]));
+      Analytics.recordingShare('list', result.status.name);
     } catch (_) {
       if (mounted) _snack('공유할 수 없습니다.');
     }
@@ -185,6 +189,7 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
     try {
       await _stopIfPlaying(f);
       await f.rename(target.path);
+      Analytics.recordingRename();
     } catch (_) {
       if (mounted) _snack('이름을 바꿀 수 없습니다.');
     }
@@ -211,6 +216,7 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
     try {
       await _stopIfPlaying(f);
       await f.delete();
+      Analytics.recordingDelete();
     } catch (_) {
       if (mounted) _snack('삭제할 수 없습니다.');
     }

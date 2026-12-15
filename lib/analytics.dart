@@ -91,6 +91,15 @@ class Analytics {
   static void recordStart() => _log('record_start', {});
   static void recordStop(String reason, int durationMs) => _log(
       'record_stop', {'reason': reason, 'duration_s': durationMs ~/ 1000});
+  static void recordingPlay() => _log('recording_play', {});
+
+  /// [from]: 'list' | 'post_record'; [result]: ShareResultStatus.name.
+  static void recordingShare(String from, String result) =>
+      _log('recording_share', {'share_from': from, 'share_result': result});
+  static void recordingRename() => _log('recording_rename', {});
+  static void recordingDelete() => _log('recording_delete', {});
+  static void adInterstitialShown() => _log('ad_interstitial_shown', {});
+
   static void autotuneHold(int holdMs) =>
       _log('autotune_hold', {'hold_ms': holdMs});
 }

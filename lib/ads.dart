@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:google_mobile_ads/google_mobile_ads.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'analytics.dart';
+
 /// AdMob setup: consent (UMP) first, then SDK init. A banner while singing and
 /// one interstitial after Stop ([StopInterstitial]) — nothing full-screen ever
 /// interrupts a live mic/echo session.
@@ -218,6 +220,7 @@ class StopInterstitial {
     }
     _ad = null;
     ad.fullScreenContentCallback = FullScreenContentCallback(
+      onAdShowedFullScreenContent: (_) => Analytics.adInterstitialShown(),
       onAdDismissedFullScreenContent: (ad) {
         ad.dispose();
         preload();
