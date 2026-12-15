@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
@@ -145,13 +146,20 @@ class _HomeScreenState extends State<HomeScreen> {
             final rec = event['recording'] as bool? ?? false;
             if (!rec && _recording) {
               final reason = event['reason'] as String? ?? 'unknown';
+              final path = event['path'] as String?;
               Analytics.recordStop(
                   reason, (event['durationMs'] as num?)?.toInt() ?? 0);
               ScaffoldMessenger.of(context).showSnackBar(SnackBar(
                 content: Text(reason == 'cap'
                     ? '최대 녹음 시간에 도달하여 녹음을 저장했습니다.'
                     : '녹음을 저장했습니다.'),
-                duration: const Duration(seconds: 3),
+                duration: const Duration(seconds: 8),
+                action: path == null
+                    ? null
+                    : SnackBarAction(
+                        label: '공유',
+                        onPressed: () => _shareRecording(path),
+                      ),
               ));
             }
             if (rec && !_recording) _recStart = DateTime.now();
@@ -418,6 +426,20 @@ class _HomeScreenState extends State<HomeScreen> {
         _pendingSend.remove(key);
         send();
       });
+    }
+  }
+
+  Future<void> _shareRecording(String path) async {
+    try {
+      final result =
+          await SharePlus.instance.share(ShareParams(files: [XFile(path)]));
+      Analytics.recordingShare('post_record', result.status.name);
+    } catch (e) {
+      debugPrint('share failed: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('공유할 수 없습니다.')));
+      }
     }
   }
 
