@@ -517,10 +517,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _afterUserStop(Duration played) async {
+    final endedAt = DateTime.now();
     final adShown = await StopInterstitial.maybeShow(played);
     if (played < const Duration(seconds: 60)) return;
-    final sessions = await Engagement.realSessionEnded();
-    if (sessions == 1) await Reminder.maybeScheduleAfterFirstSession();
+    await Engagement.realSessionEnded();
+    await Reminder.maybeScheduleAfterSession(endedAt: endedAt, adShown: adShown);
     await Engagement.maybeAskReview(
       adShown: adShown,
       canPrompt: () => mounted && !_running && !_busy,

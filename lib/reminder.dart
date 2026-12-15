@@ -17,6 +17,7 @@ class Reminder {
   static const _atKey = 'reminderAt';
   static const _setOnKey = 'reminderSetOn';
   static final _notifications = FlutterLocalNotificationsPlugin();
+  static bool _scheduling = false;
 
   static Future<void> init() async {
     try {
@@ -97,19 +98,27 @@ class Reminder {
 
   static DateTime _deliveryTime(DateTime now) {
     final when = now.add(const Duration(hours: 23));
+    final tomorrow = DateTime(now.year, now.month, now.day + 1);
+    if (when.isBefore(tomorrow)) {
+      return DateTime(tomorrow.year, tomorrow.month, tomorrow.day, 10);
+    }
     if (when.hour < 10) return DateTime(when.year, when.month, when.day, 10);
     if (when.hour >= 22) return DateTime(when.year, when.month, when.day, 21);
     return when;
   }
 
-  static Future<void> maybeScheduleAfterFirstSession() async {
+  static Future<void> maybeScheduleAfterSession({
+    required DateTime endedAt,
+    required bool adShown,
+  }) async {
+    if (adShown || _scheduling) return;
+    _scheduling = true;
     try {
       final prefs = await SharedPreferences.getInstance();
       if (!_enabled(prefs) || prefs.getBool(_scheduledKey) == true) return;
       if (!await _hasPermission() || !_enabled(prefs)) return;
 
-      final now = DateTime.now();
-      final when = _deliveryTime(now);
+      final when = _deliveryTime(endedAt);
       await _notifications.zonedSchedule(
         id: _id,
         title: '에코마이크',
@@ -123,7 +132,7 @@ class Reminder {
         payload: _payload,
       );
       await prefs.setBool(_scheduledKey, true);
-      await prefs.setInt(_setOnKey, now.millisecondsSinceEpoch);
+      await prefs.setInt(_setOnKey, endedAt.millisecondsSinceEpoch);
       await prefs.setInt(_atKey, when.millisecondsSinceEpoch);
       if (!_enabled(prefs)) {
         await _cancel(prefs);
@@ -132,6 +141,8 @@ class Reminder {
       Analytics.reminderScheduled();
     } catch (e) {
       debugPrint('reminder scheduling failed: $e');
+    } finally {
+      _scheduling = false;
     }
   }
 }
