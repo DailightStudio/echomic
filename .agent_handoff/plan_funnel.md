@@ -13,7 +13,7 @@ Do not change audio/DSP/native engine code in any step.
 - Share already exists only inside `lib/recordings_screen.dart:139-145` (`_share`), using `SharePlus.instance.share(ShareParams(files: [XFile(f.path)]))`. Nothing is logged for play/share/rename/delete.
 - `lib/ads.dart:219-248` `StopInterstitial.maybeShow` returns `Future<void>`; it counts real sessions (>=60 s) in pref `adSessions`, with 3-session grace. Nothing logs when the ad is shown.
 - Notification small icon already exists: `R.drawable.ic_stat_mic` (`EchoMicForegroundService.kt:116`).
-- `.scratch/` is gitignored; `.scratch/ga2.py` holds the working `rep()` helper and `.scratch/ga3.py` the cohort request.
+- `.scratch/` is gitignored; `.agent_handoff/ga_ref_breakdowns.py` holds the working `rep()` helper and `.agent_handoff/ga_ref_cohort.py` the cohort request.
 
 ## GA admin: register these BEFORE/AFTER shipping (owner action, not coder)
 
@@ -279,7 +279,7 @@ Verify: `flutter pub get`, `flutter analyze` clean, `flutter build apk --debug` 
 
 ## Step 6 - Repeatable report: tools/ga_funnel.py
 
-File: new `tools/ga_funnel.py` (only). Reuse `rep()`/`ev()` from `.scratch/ga2.py` (lines 1-13) and the cohort request from `.scratch/ga3.py` (lines 1-12), with these changes:
+File: new `tools/ga_funnel.py` (only). Reuse `rep()`/`ev()` from `.agent_handoff/ga_ref_breakdowns.py` (lines 1-13) and the cohort request from `.agent_handoff/ga_ref_cohort.py` (lines 1-12), with these changes:
 - Key path from env `GA_SA_KEY` (exit with a clear message if unset); scope `analytics.readonly`; `PROPERTY = '560635676'`; `AuthorizedSession`. No hard-coded key path.
 - `argparse`: `--days` (default 28) for the date range.
 - `rep()` returns rows (list of tuples) instead of printing; on API error print the message and return [] (unregistered dimensions must not crash the run).
@@ -293,4 +293,4 @@ File: new `tools/ga_funnel.py` (only). Reuse `rep()`/`ev()` from `.scratch/ga2.p
   7. echo_stop by `customEvent:reason`.
 - `if __name__ == '__main__': main()`.
 
-Verify: `python -I -m py_compile tools/ga_funnel.py`; then with `GA_SA_KEY` set to the service-account JSON already used by `.scratch/ga2.py`, `python -I tools/ga_funnel.py --days 90` prints sections 1, 2, 3, 7 with numbers matching the current known values (first_open ~340, echo_start ~312); sections 4-6 may print an API error until the new dimensions are registered and data arrives.
+Verify: `python -I -m py_compile tools/ga_funnel.py`; then with `GA_SA_KEY` set to the service-account JSON already used by `.agent_handoff/ga_ref_breakdowns.py`, `python -I tools/ga_funnel.py --days 90` prints sections 1, 2, 3, 7 with numbers matching the current known values (first_open ~340, echo_start ~312); sections 4-6 may print an API error until the new dimensions are registered and data arrives.
