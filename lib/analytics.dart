@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:firebase_analytics/firebase_analytics.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'audio_engine.dart';
 import 'firebase_options.dart';
@@ -33,11 +34,48 @@ class Analytics {
     });
   }
 
-  static void echoStart(AudioOutput output, double? latencyMs, bool speakerAec) =>
-      _log('echo_start', {
+  static Map<String, Object> _echoRoute(AudioOutput output, bool speakerAec) => {
         'output': output.name,
         'mode': speakerAec ? 'speaker_aec' : 'raw',
-        if (latencyMs != null) 'latency_ms': latencyMs.round(),
+      };
+
+  static void echoStart(AudioOutput output, bool speakerAec) {
+    _log('echo_start', _echoRoute(output, speakerAec));
+    _bumpEchoSessions();
+  }
+
+  static Future<void> _bumpEchoSessions() async {
+    try {
+      const key = 'echoSessionCount';
+      final prefs = await SharedPreferences.getInstance();
+      final n = (prefs.getInt(key) ?? 0) + 1;
+      await prefs.setInt(key, n);
+      await _fa?.setUserProperty(name: 'echo_sessions', value: _sessionBucket(n));
+    } catch (e) {
+      debugPrint('analytics echo_sessions failed: $e');
+    }
+  }
+
+  static String _sessionBucket(int n) {
+    if (n <= 3) return n.toString();
+    if (n <= 5) return '4-5';
+    if (n <= 10) return '6-10';
+    return '11+';
+  }
+
+  static String latencyBucket(double? ms) {
+    if (ms == null || !ms.isFinite || ms < 0 || ms > 2000) return 'invalid';
+    if (ms < 50) return '<50';
+    if (ms < 100) return '50-100';
+    if (ms < 200) return '100-200';
+    if (ms < 400) return '200-400';
+    return '400+';
+  }
+
+  static void echoLatency(AudioOutput output, bool speakerAec, double? ms) =>
+      _log('echo_latency', {
+        ..._echoRoute(output, speakerAec),
+        'latency_bucket': latencyBucket(ms),
       });
 
   /// [reason]: 'user' for the in-app button, otherwise the native stop reason.

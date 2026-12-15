@@ -118,6 +118,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final ValueNotifier<double> _rmsLevel = ValueNotifier(0.0); // 0.0~1.0 선형
   AudioOutput _output = AudioOutput.other;
   double? _latencyMs;
+  Timer? _latencyTimer;
   StreamSubscription? _eventSub;
 
   final Map<String, DateTime> _lastParamSend = {};
@@ -177,6 +178,7 @@ class _HomeScreenState extends State<HomeScreen> {
               _refreshRoute();
             } else if (!running && _running) {
               _engine.stop(); // make sure nothing is left capturing
+              _cancelLatencySample();
               WakelockPlus.disable();
               _resetLiveState();
               final started = _sessionStart;
@@ -215,6 +217,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    _cancelLatencySample();
     _eventSub?.cancel();
     _rmsLevel.dispose();
     _recSeconds.dispose();
@@ -240,12 +243,34 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
-  Future<void> _refreshRoute() async {
+  Future<RouteInfo?> _refreshRoute({Timer? sample}) async {
     try {
-      _applyRoute(await _engine.routeInfo());
+      final info = await _engine.routeInfo();
+      if (sample != null && sample != _latencyTimer) return null;
+      _applyRoute(info);
+      return info;
     } catch (e) {
       debugPrint('routeInfo failed: $e');
+      return null;
     }
+  }
+
+  void _cancelLatencySample() {
+    _latencyTimer?.cancel();
+    _latencyTimer = null;
+  }
+
+  void _scheduleLatencySample() {
+    _cancelLatencySample();
+    _latencyTimer = Timer(const Duration(seconds: 2), () async {
+      if (!mounted || !_running) return;
+      final sample = _latencyTimer;
+      final info = await _refreshRoute(sample: sample);
+      // Stop and restart can both happen while the native query is in flight.
+      if (!mounted || !_running || sample != _latencyTimer) return;
+      _latencyTimer = null;
+      Analytics.echoLatency(_output, _speakerAec, info?.latencyMs);
+    });
   }
 
   // Native switches speaker mode 300 ms after a route/policy change and sends
@@ -462,6 +487,7 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       if (_running) {
         await _engine.stop();
+        _cancelLatencySample();
         WakelockPlus.disable();
         _resetLiveState();
         setState(() {
@@ -535,7 +561,9 @@ class _HomeScreenState extends State<HomeScreen> {
           WakelockPlus.enable();
           _sessionStart = DateTime.now();
           await _refreshRoute();
-          Analytics.echoStart(_output, _latencyMs, _speakerAec);
+          if (!mounted || _sessionStart == null) return;
+          Analytics.echoStart(_output, _speakerAec);
+          _scheduleLatencySample();
           _showRouteHint();
         } else {
           Analytics.startFailed('engine');
