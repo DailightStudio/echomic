@@ -100,6 +100,10 @@ class Analytics {
   static void recordingDelete() => _log('recording_delete', {});
   static void adInterstitialShown() => _log('ad_interstitial_shown', {});
 
+  /// requestReview() gives no feedback on whether the OS displayed the prompt.
+  static void reviewPromptShown(String trigger) =>
+      _log('review_prompt_shown', {'review_trigger': trigger});
+
   static void autotuneHold(int holdMs) =>
       _log('autotune_hold', {'hold_ms': holdMs});
 }

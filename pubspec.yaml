@@ -20,6 +20,7 @@ dependencies:
   firebase_analytics: ^13.0.1
   share_plus: ^13.3.1
   audioplayers: ^6.8.1
+  in_app_review: ^2.0.12
 
 dev_dependencies:
   flutter_test:

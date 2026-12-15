@@ -202,10 +202,11 @@ class StopInterstitial {
   }
 
   /// Call after the audio engine has stopped.
-  static Future<void> maybeShow(Duration session) async {
+  /// Returns true when the ad has been handed off to the SDK for display.
+  static Future<bool> maybeShow(Duration session) async {
     if (session < _minSession) {
       if (_ad == null) preload();
-      return;
+      return false;
     }
     final p = await SharedPreferences.getInstance();
     final sessions = (p.getInt(_sessionsKey) ?? 0) + 1;
@@ -216,7 +217,7 @@ class StopInterstitial {
         sessions <= _graceSessions ||
         (last != null && DateTime.now().difference(last) < _minGap)) {
       if (ad == null) preload();
-      return;
+      return false;
     }
     _ad = null;
     ad.fullScreenContentCallback = FullScreenContentCallback(
@@ -232,5 +233,6 @@ class StopInterstitial {
     );
     _lastShown = DateTime.now();
     ad.show();
+    return true;
   }
 }

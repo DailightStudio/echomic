@@ -13,6 +13,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'ads.dart';
 import 'analytics.dart';
 import 'audio_engine.dart';
+import 'engagement.dart';
 import 'recordings_screen.dart';
 import 'ui_colors.dart';
 
@@ -147,8 +148,11 @@ class _HomeScreenState extends State<HomeScreen> {
             if (!rec && _recording) {
               final reason = event['reason'] as String? ?? 'unknown';
               final path = event['path'] as String?;
-              Analytics.recordStop(
-                  reason, (event['durationMs'] as num?)?.toInt() ?? 0);
+              final durationMs = (event['durationMs'] as num?)?.toInt() ?? 0;
+              Analytics.recordStop(reason, durationMs);
+              if (path != null && reason != 'engine' && durationMs >= 10000) {
+                Engagement.recordingSaved();
+              }
               ScaffoldMessenger.of(context).showSnackBar(SnackBar(
                 content: Text(reason == 'cap'
                     ? '최대 녹음 시간에 도달하여 녹음을 저장했습니다.'
@@ -501,6 +505,16 @@ class _HomeScreenState extends State<HomeScreen> {
     _rmsLevel.value = 0.0;
   }
 
+  Future<void> _afterUserStop(Duration played) async {
+    final adShown = await StopInterstitial.maybeShow(played);
+    if (played < const Duration(seconds: 60)) return;
+    await Engagement.realSessionEnded();
+    await Engagement.maybeAskReview(
+      adShown: adShown,
+      canPrompt: () => mounted && !_running && !_busy,
+    );
+  }
+
   Future<void> _toggle() async {
     if (_busy) return;
     setState(() => _busy = true);
@@ -524,7 +538,7 @@ class _HomeScreenState extends State<HomeScreen> {
         Analytics.echoStop(
             'user', started == null ? null : DateTime.now().difference(started));
         if (started != null) {
-          StopInterstitial.maybeShow(DateTime.now().difference(started));
+          _afterUserStop(DateTime.now().difference(started));
         }
       } else {
         final PermissionStatus mic = await Permission.microphone.request();
