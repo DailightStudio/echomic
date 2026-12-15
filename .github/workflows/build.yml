@@ -36,6 +36,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: 3.47.5
           cache: true
       - run: flutter pub get
       - run: flutter analyze
@@ -52,6 +53,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: 3.47.5
           cache: true
       - run: flutter pub get
       # Build number must be unique per App Store Connect upload.
@@ -133,6 +135,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: 3.47.5
           cache: true
       - run: flutter pub get
       - run: flutter build ios --simulator --debug
