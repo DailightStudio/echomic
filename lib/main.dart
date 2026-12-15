@@ -2,11 +2,13 @@ import 'package:flutter/material.dart';
 
 import 'analytics.dart';
 import 'home_screen.dart';
+import 'reminder.dart';
 import 'ui_colors.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Analytics.init();
+  await Reminder.init();
   runApp(const EchomicApp());
 }
 

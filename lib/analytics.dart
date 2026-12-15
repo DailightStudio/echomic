@@ -104,6 +104,9 @@ class Analytics {
   static void reviewPromptShown(String trigger) =>
       _log('review_prompt_shown', {'review_trigger': trigger});
 
+  static void reminderScheduled() => _log('reminder_scheduled', {});
+  static void reminderOpen() => _log('reminder_open', {});
+
   static void autotuneHold(int holdMs) =>
       _log('autotune_hold', {'hold_ms': holdMs});
 }

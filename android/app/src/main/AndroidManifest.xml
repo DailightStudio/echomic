@@ -48,5 +48,8 @@
             android:name=".EchoMicForegroundService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+        <receiver
+            android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver"
+            android:exported="false" />
     </application>
 </manifest>

@@ -15,6 +15,7 @@ import 'analytics.dart';
 import 'audio_engine.dart';
 import 'engagement.dart';
 import 'recordings_screen.dart';
+import 'reminder.dart';
 import 'ui_colors.dart';
 
 // Echo/reverb presets. The first one (karaoke) is also the fresh-install
@@ -83,7 +84,7 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final AudioEngine _engine = AudioEngine.instance;
 
   bool _running = false;
@@ -114,6 +115,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final List<double> _eqGains = [0.0, 0.0, 0.0, 0.0, 0.0]; // dB per band
   bool _freqShiftEnabled = _kDefaultFreqShift;
   bool _speakerAecAuto = _kDefaultSpeakerAec; // user policy
+  bool _reminderEnabled = true;
   bool _speakerAec = false; // what the engine is actually running
   // Level updates arrive every 50 ms; only the meter listens so the rest of
   // the screen (header image filter, ten sliders) is not rebuilt each time.
@@ -129,6 +131,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     StopInterstitial.preload();
     _loadPrefs();
     try {
@@ -228,7 +231,13 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) Reminder.cancelIfReturned();
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _cancelLatencySample();
     _eventSub?.cancel();
     _rmsLevel.dispose();
@@ -338,8 +347,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _loadPrefs() async {
     final p = await SharedPreferences.getInstance();
+    final reminderEnabled = await Reminder.isEnabled();
     if (!mounted) return;
     setState(() {
+      _reminderEnabled = reminderEnabled;
       _startCount = p.getInt('startCount') ?? 0;
       _boostEnabled = p.getBool('boost') ?? _kDefaultBoost;
       _gain = (p.getDouble('gain') ?? _kDefaultGain).clamp(1.0, 4.0);
@@ -508,7 +519,8 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _afterUserStop(Duration played) async {
     final adShown = await StopInterstitial.maybeShow(played);
     if (played < const Duration(seconds: 60)) return;
-    await Engagement.realSessionEnded();
+    final sessions = await Engagement.realSessionEnded();
+    if (sessions == 1) await Reminder.maybeScheduleAfterFirstSession();
     await Engagement.maybeAskReview(
       adShown: adShown,
       canPrompt: () => mounted && !_running && !_busy,
@@ -863,6 +875,17 @@ class _HomeScreenState extends State<HomeScreen> {
                               _engine.setSpeakerAec(v);
                               _savePrefs();
                               _refreshRouteAfterSwitch();
+                            },
+                            contentPadding: EdgeInsets.zero,
+                            dense: true,
+                          ),
+                          SwitchListTile(
+                            title: const Text('다음 날 알림'),
+                            subtitle: const Text('처음 쓴 다음 날 한 번만 알려드려요'),
+                            value: _reminderEnabled,
+                            onChanged: (v) {
+                              setState(() => _reminderEnabled = v);
+                              Reminder.setEnabled(v);
                             },
                             contentPadding: EdgeInsets.zero,
                             dense: true,
