@@ -197,8 +197,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               WakelockPlus.disable();
               _resetLiveState();
               final started = _sessionStart;
-              Analytics.echoStop(reason ?? 'unknown',
-                  started == null ? null : DateTime.now().difference(started));
+              Analytics.echoStop(
+                reason ?? 'unknown',
+                started == null ? null : DateTime.now().difference(started),
+                _output,
+                _speakerAec,
+                freqShift: _freqShiftEnabled,
+              );
               setState(() {
                 _running = false;
                 _sessionStart = null;
@@ -539,6 +544,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _cancelLatencySample();
         WakelockPlus.disable();
         _resetLiveState();
+        // Read before the setState below clears _speakerAec.
+        final output = _output, aec = _speakerAec;
         setState(() {
           _running = false;
           _speakerAec = false;
@@ -549,7 +556,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         final started = _sessionStart;
         _sessionStart = null;
         Analytics.echoStop(
-            'user', started == null ? null : DateTime.now().difference(started));
+          'user',
+          started == null ? null : DateTime.now().difference(started),
+          output,
+          aec,
+          freqShift: _freqShiftEnabled,
+        );
         if (started != null) {
           _afterUserStop(DateTime.now().difference(started));
         }

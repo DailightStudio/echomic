@@ -78,10 +78,33 @@ class Analytics {
         'latency_bucket': latencyBucket(ms),
       });
 
+  static String durationBucket(Duration? d) {
+    if (d == null || d.isNegative) return 'invalid';
+    final s = d.inSeconds;
+    if (s < 30) return '<30s';
+    if (s < 120) return '30s-2m';
+    if (s < 300) return '2-5m';
+    if (s < 900) return '5-15m';
+    return '15m+';
+  }
+
   /// [reason]: 'user' for the in-app button, otherwise the native stop reason.
-  static void echoStop(String reason, Duration? played) => _log('echo_stop', {
+  /// [howls]: howl episodes the suppressor reported during the session.
+  static void echoStop(
+    String reason,
+    Duration? played,
+    AudioOutput output,
+    bool speakerAec, {
+    required bool freqShift,
+    int howls = 0,
+  }) =>
+      _log('echo_stop', {
+        ..._echoRoute(output, speakerAec),
         'reason': reason,
         if (played != null) 'duration_s': played.inSeconds,
+        'duration_bucket': durationBucket(played),
+        'freq_shift': freqShift ? 'on' : 'off',
+        'howl_n': howls,
       });
 
   /// [cause]: permission_denied, permission_permanent, engine, background, error.
