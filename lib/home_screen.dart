@@ -122,6 +122,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // the screen (header image filter, ten sliders) is not rebuilt each time.
   final ValueNotifier<double> _rmsLevel = ValueNotifier(0.0); // 0.0~1.0 선형
   AudioOutput _output = AudioOutput.other;
+  int _routeEvents = 0; // native route events seen, see _refreshRoute
   double? _latencyMs;
   Timer? _latencyTimer;
   StreamSubscription? _eventSub;
@@ -175,6 +176,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             _recSeconds.value = 0;
             setState(() => _recording = rec);
           } else if (type == 'route') {
+            _routeEvents++;
             _applyRoute(RouteInfo.fromMap(event));
             _refreshRouteAfterSwitch();
           } else if (type == 'state') {
@@ -273,17 +275,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
   }
 
-  Future<RouteInfo?> _refreshRoute({Timer? sample}) async {
+  // [since]: the _routeEvents count when this read was asked for; defaults to
+  // now. Delayed reads pass the count from when they were scheduled.
+  Future<RouteInfo?> _refreshRoute({Timer? sample, int? since}) async {
+    final asked = since ?? _routeEvents;
     try {
       final info = await _engine.routeInfo();
       if (sample != null && sample != _latencyTimer) return null;
       _applyRoute(info);
-      // Only this polled read settles the session's route. A raw route event
-      // (_applyRoute alone) must not: an unplug event lands before its own
-      // stop event, and the stop has to log the route the session ran on.
-      // Every later poll (the 700 ms refresh after a switch, the 2 s latency
-      // sample) keeps it current when the route or mode changes mid-session.
-      _session?.captureRoute(info.output, info.speakerAec);
+      // Only a polled read settles the session's route, and only if no route
+      // event came in since it was asked for: that event can be an unplug
+      // whose own stop event has not arrived yet, and this read may already
+      // show the phone speaker. The stop has to log the route the session ran
+      // on. A route event schedules its own read, which settles it later.
+      if (_routeEvents == asked) {
+        _session?.captureRoute(info.output, info.speakerAec);
+      }
       return info;
     } catch (e) {
       debugPrint('routeInfo failed: $e');
@@ -298,10 +305,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _scheduleLatencySample() {
     _cancelLatencySample();
+    final since = _routeEvents;
     _latencyTimer = Timer(const Duration(seconds: 2), () async {
       if (!mounted || !_running) return;
       final sample = _latencyTimer;
-      final info = await _refreshRoute(sample: sample);
+      final info = await _refreshRoute(sample: sample, since: since);
       // Stop and restart can both happen while the native query is in flight.
       if (!mounted || !_running || sample != _latencyTimer) return;
       _latencyTimer = null;
@@ -313,8 +321,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // no event when it is done, so ask again once the reopen has settled.
   void _refreshRouteAfterSwitch() {
     if (!_running) return;
+    final since = _routeEvents;
     Future.delayed(const Duration(milliseconds: 700), () {
-      if (mounted && _running) _refreshRoute();
+      if (mounted && _running) _refreshRoute(since: since);
     });
   }
 

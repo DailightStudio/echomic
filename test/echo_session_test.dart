@@ -1,4 +1,4 @@
-﻿import 'package:echomic/analytics.dart';
+import 'package:echomic/analytics.dart';
 import 'package:echomic/home_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -115,5 +115,28 @@ void main() {
     expect(stops.single['reason'], 'user');
     expect(stops.single['output'], 'wired');
     expect(stops.single['mode'], 'raw');
+  });
+
+  testWidgets('an unplug route event that lands while an earlier refresh is '
+      'due does not move the session to the speaker', (tester) async {
+    await openRunning(tester, route('speaker', aec: true));
+    nativeRoute = route('wired');
+    await send(tester, {'type': 'route', ...nativeRoute});
+    await tester.pump(const Duration(milliseconds: 800));
+
+    // A new route event schedules a refresh 700 ms out. The unplug event
+    // comes 650 ms later, so that refresh runs after it and reads the speaker
+    // while the stop event is still on its way.
+    await send(tester, {'type': 'route', ...nativeRoute});
+    await tester.pump(const Duration(milliseconds: 640));
+    nativeRoute = route('speaker', aec: true);
+    await send(tester, {'type': 'route', ...nativeRoute});
+    await tester.pump(const Duration(milliseconds: 100));
+    await send(tester, {'type': 'state', 'running': false, 'reason': 'unplug'});
+
+    expect(stops, hasLength(1));
+    expect(stops.single['output'], 'wired');
+    expect(stops.single['mode'], 'raw');
+    await tester.pump(const Duration(seconds: 1));
   });
 }
