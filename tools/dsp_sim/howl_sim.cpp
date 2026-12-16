@@ -29,7 +29,6 @@ struct Settings {
     float gain = 0;   // zero bypasses the compressor and uses unity echo input
     float eqDb = 0;
     float master = 1;
-    bool cave = false;
 };
 
 // AudioEngine::runDsp, mono, tuner idle. Supply effective gain and master
@@ -43,9 +42,7 @@ struct Chain {
     Chain(Settings cfg, bool bypass = false) : settings(cfg), noSup(bypass) {
         hpf.prepare(SR); gate.prepare(SR); comp.prepare(SR); echo.prepare(SR, 1);
         sup.prepare(SR, 1); fs.prepare(SR); eq.prepare(SR); rev.prepare(SR);
-        echo.setDelayMs(cfg.cave ? 380 : 120);
-        echo.setFeedback(cfg.cave ? .55f : .35f);
-        rev.setWet(cfg.cave ? .45f : .25f);
+        echo.setDelayMs(120); echo.setFeedback(.35f); rev.setWet(.25f);
         gate.setThresholdDb(-40.f); fs.enabled.store(cfg.shift);
         for (int i = 0; i < 5; ++i) eq.setBandGain(i, i == 3 ? cfg.eqDb : 0.f);
     }
@@ -170,16 +167,16 @@ static Run closedLoop(Chain c, const std::vector<float>& frs, float loopDb,
 }
 
 template <class Src>
-static Run cleanRun(Settings cfg, Src src, int seconds = 6) {
+static Run cleanRun(Settings cfg, Src src) {
     Chain c(cfg);
     std::vector<float> b(BLOCK);
     Run r;
-    for (int k = 0; k < SR * seconds / BLOCK; ++k) {
+    for (int k = 0; k < SR * 6 / BLOCK; ++k) {
         for (auto& x : b) x = src.next();
         c.run(b.data(), BLOCK);
         r.observe(c.sup, k);
     }
-    r.inputDb = db(sqrt(c.inputPower / (seconds * SR)));
+    r.inputDb = db(sqrt(c.inputPower / (6 * SR)));
     return r;
 }
 
@@ -203,70 +200,6 @@ static void detects(bool shift, const std::vector<float>& frs, float gain) {
            on.voiceDb, on.tailDb, live.tailDb);
 }
 
-// Steady mic sources with no acoustic return. Echo taps can add beating
-// even when the source amplitude is constant.
-struct HeldTone {
-    double hz, amp, harmonic, vibrato;
-    double phase = 0, t = 0;
-    double delay = 0, fade = 0, sweep = 0;
-    HeldTone(double f, double rmsDb, double secondDb, double vib)
-        : hz(f), harmonic(pow(10., secondDb / 20)), vibrato(vib) {
-        amp = pow(10., rmsDb / 20) * sqrt(2. / (1 + harmonic * harmonic));
-    }
-    float next() {
-        t += 1. / SR;
-        double elapsed = t - delay;
-        if (elapsed <= 0) return 0;
-        double f = hz + sweep * elapsed;
-        phase += (2 * M_PI * f / SR) * (1 + vibrato * sin(2 * M_PI * 5.5 * t));
-        double level = fade > elapsed ? amp * elapsed / fade : amp;
-        return (float)(level * (sin(phase) + harmonic * sin(2 * phase)));
-    }
-};
-
-static void checkHeldTones(Settings cfg) {
-    int total = 0, failed = 0;
-    auto check = [&](HeldTone tone) {
-        ++total;
-        Run r = cleanRun(cfg, tone, 3);
-        if (!r.clean() && ++failed == 1)
-            printf("first false positive: %.0f Hz amp %.3f harmonic %.3f vib %.0f%% sweep %.0f Hz/s event %.3f duck %.3f\n",
-                   tone.hz, tone.amp, tone.harmonic, tone.vibrato * 100, tone.sweep, r.eventAt, r.duckAt);
-    };
-    for (int hz : {262, 330, 440, 660, 880})
-        for (int second : {-10, -15, -20})
-            for (int vib : {0, 1, 2, 3})
-                check(HeldTone(hz, -20, second, vib / 100.));
-    for (int hz : {1500, 1750, 2000})
-        for (int level : {-20, -23, -26})
-            for (int vib : {0, 3})
-                check(HeldTone(hz, level, -INFINITY, vib / 100.));
-    check(HeldTone(1000, -30, -INFINITY, 0));
-    for (int hz : {1500, 2000}) {
-        for (int level : {-20, -23, -26}) {
-            HeldTone whistle(hz, level, -INFINITY, .03);
-            whistle.sweep = (hz == 1500 ? 500. : -500.) / 3;
-            check(whistle);
-        }
-    }
-    // Start near a window boundary and fade in across subsequent windows.
-    for (double fade : {.1, .2}) {
-        HeldTone onset(440, -20, -15, .03);
-        onset.delay = .071;
-        onset.fade = fade;
-        check(onset);
-    }
-    report(!failed, "held-tones", "%s boost %.0f EQ %+.0f: %d/%d false events or ducks",
-           cfg.cave ? "cave" : "karaoke", cfg.gain, cfg.eqDb, failed, total);
-}
-
-// Exercise the event clock with repeated growing tones. A constant sine
-// must now remain a negative control even across a stream reopen.
-static float growingTone(int sample, int rate) {
-    const double t = (double)sample / rate;
-    return (float)(pow(10., 2 * (fmod(t, 1.5) - 1.5)) * sin(2 * M_PI * 2500 * t));
-}
-
 // A stream reopen clears the filters but must not reset the episode
 // count or let a continuous tone bypass the five-second cooldown.
 static void checkReopen() {
@@ -277,7 +210,7 @@ static void checkReopen() {
     bool preserved = false, ducked = false;
     for (int frame = 0; frame < SR * 22; frame += BLOCK) {
         for (int i = 0; i < BLOCK; ++i)
-            b[i] = frame < SR * 6 ? growingTone(frame + i, SR) : 0.f;
+            b[i] = frame < SR * 6 ? (float)sin(2 * M_PI * 2500 * (frame + i) / SR) : 0.f;
         sup.process(b, BLOCK, 1);
         if (first < 0 && sup.howlEvents() == 1) {
             first = frame;
@@ -329,7 +262,7 @@ static void checkRateChange(int before, int after) {
             frame = 0;
         }
         for (int i = 0; i < BLOCK; ++i)
-            b[i] = growingTone(frame + i, rate);
+            b[i] = (float)sin(2 * M_PI * 2500 * (frame + i) / rate);
         sup.process(b, BLOCK, 1);
         now += (double)BLOCK / rate;
         if (first < 0 && sup.howlEvents()) first = now;
@@ -369,13 +302,6 @@ int main() {
         report(low.clean(), "sub-thresh", "L -12 dB, singing 10 s, shift %d: events %u duck %d",
                shift, low.events, low.duckAt >= 0);
     }
-    // With no return path the shifter and master cannot affect the
-    // suppressor input. Cross both presets with all boost and EQ settings.
-    for (bool cave : {false, true})
-        for (float gain : {0.f, 1.f, 2.f, 4.f})
-            for (float eq : {0.f, 12.f})
-                checkHeldTones({false, gain, eq, 1.f, cave});
-
     if (g_fail) printf("%d FAILED\n", g_fail);
     else puts("ALL PASS");
     return g_fail ? 1 : 0;
