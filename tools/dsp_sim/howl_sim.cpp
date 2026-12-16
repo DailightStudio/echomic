@@ -24,23 +24,39 @@ static void report(bool ok, const char* tag, const char* fmt, ...) {
     if (!ok) ++g_fail;
 }
 
-struct Chain {   // == AudioEngine::runDsp, mono, fresh-install defaults (copy of sim.cpp)
+struct Settings {
+    bool shift;
+    float gain = 0;   // zero bypasses the compressor and uses unity echo input
+    float eqDb = 0;
+    float master = 1;
+};
+
+// AudioEngine::runDsp, mono, tuner idle. Supply effective gain and master
+// after speaker caps (2 and 0.7) when simulating an AEC route.
+struct Chain {
     HighPassFilter hpf; NoiseGate gate; Compressor comp; EchoEffect echo;
     FeedbackSuppressor sup; FrequencyShifter fs; EQ5Band eq; ReverbEffect rev;
+    double inputPower = 0;  // energy at the suppressor input
+    Settings settings;
     bool noSup;
-    Chain(bool shift, bool bypass = false) : noSup(bypass) {
+    Chain(Settings cfg, bool bypass = false) : settings(cfg), noSup(bypass) {
         hpf.prepare(SR); gate.prepare(SR); comp.prepare(SR); echo.prepare(SR, 1);
         sup.prepare(SR, 1); fs.prepare(SR); eq.prepare(SR); rev.prepare(SR);
         echo.setDelayMs(120); echo.setFeedback(.35f); rev.setWet(.25f);
-        gate.setThresholdDb(-40.f); fs.enabled.store(shift);
-        for (int i = 0; i < 5; ++i) eq.setBandGain(i, 0.f);
+        gate.setThresholdDb(-40.f); fs.enabled.store(cfg.shift);
+        for (int i = 0; i < 5; ++i) eq.setBandGain(i, i == 3 ? cfg.eqDb : 0.f);
     }
     void run(float* b, int n) {
         hpf.process(b, n, 1); gate.process(b, n, 1);
-        echo.process(b, n, 1.f);
+        const bool boost = settings.gain > 0;
+        if (boost) comp.process(b, n, 1, true);
+        echo.process(b, n, boost ? settings.gain : 1.f);
+        for (int i = 0; i < n; ++i) inputPower += b[i] * b[i];
         if (!noSup) sup.process(b, n, 1);
         fs.process(b, n, 1); eq.process(b, n, 1);
         rev.process(b, n, 1);
+        if (settings.master < 0.9999f)
+            for (int i = 0; i < n; ++i) b[i] *= settings.master;
         comp.limit(b, n);
     }
 };
@@ -94,7 +110,7 @@ struct Room {
 
 struct Run {
     float hotAt = -1, eventAt = -1, duckAt = -1;
-    float tailDb = -240, voiceDb = -240;
+    float tailDb = -240, voiceDb = -240, inputDb = -240;
     unsigned events = 0;
 
     void observe(const FeedbackSuppressor& sup, int block) {
@@ -107,29 +123,36 @@ struct Run {
     bool clean() const { return events == 0 && duckAt < 0; }
 };
 
+enum class Scenario { SingThenStop, Continuous, Return, CloseAtTwo };
+
 // Keep the silent tail measurement separate from the live signal check.
 // With zero mic input a stable loop can decay all the way to digital zero.
 // Repeat with the singer returning at 8 s, without resetting any DSP state.
 static Run closedLoop(Chain c, const std::vector<float>& frs, float loopDb,
-                      bool continuous = false, bool returnAtEight = false) {
+                      Scenario scenario = Scenario::SingThenStop) {
     Room room(loopDb, frs, 30);
     Voice voice(0.1f, 0.02, true);
     std::vector<float> b(BLOCK), prevOut(BLOCK, 0);
     Run r;
     double win = 0, tail = 0, sung = 0;
     int hot = 0;
-    for (int k = 0; k < SR * 10 / BLOCK; ++k) {
+    const bool delayed = scenario == Scenario::CloseAtTwo;
+    const int end = (delayed ? 6 : 10) * SR;
+    for (int k = 0; k < end / BLOCK; ++k) {
         int frame = k * BLOCK;
-        bool sing = continuous || frame < SR * 2 || (returnAtEight && frame >= SR * 8);
+        bool sing = scenario == Scenario::Continuous || frame < SR * 2
+                    || (scenario == Scenario::Return && frame >= SR * 8);
+        bool feedback = !delayed || frame >= SR * 2;
         for (int i = 0; i < BLOCK; ++i)
-            b[i] = (sing ? voice.next() : 0.f) + room.push(prevOut[i]);
+            b[i] = (sing ? voice.next() : 0.f) + (feedback ? room.push(prevOut[i]) : 0.f);
+        if (frame == end - 2 * SR) c.inputPower = 0;
         c.run(b.data(), BLOCK);
         prevOut = b;
         r.observe(c.sup, k);
         double power = 0;
         for (float x : b) power += x * x;
         if (frame < SR * 2) sung += power;
-        if (frame >= SR * 8) tail += power;
+        if (frame >= end - 2 * SR) tail += power;
         win += power;
         if ((frame + BLOCK) % (SR / 10) == 0) {
             hot = db(sqrt(win / (SR / 10))) > -6 ? hot + 1 : 0;
@@ -137,14 +160,15 @@ static Run closedLoop(Chain c, const std::vector<float>& frs, float loopDb,
             win = 0;
         }
     }
+    r.inputDb = db(sqrt(c.inputPower / (2 * SR)));
     r.tailDb = db(sqrt(tail / (2 * SR)));
     r.voiceDb = db(sqrt(sung / (2 * SR)));
     return r;
 }
 
 template <class Src>
-static void noLoop(bool shift, Src src, const char* label, float peak, double vib = 0) {
-    Chain c(shift);
+static Run cleanRun(Settings cfg, Src src) {
+    Chain c(cfg);
     std::vector<float> b(BLOCK);
     Run r;
     for (int k = 0; k < SR * 6 / BLOCK; ++k) {
@@ -152,14 +176,21 @@ static void noLoop(bool shift, Src src, const char* label, float peak, double vi
         c.run(b.data(), BLOCK);
         r.observe(c.sup, k);
     }
+    r.inputDb = db(sqrt(c.inputPower / (6 * SR)));
+    return r;
+}
+
+template <class Src>
+static void noLoop(bool shift, Src src, const char* label, float peak, double vib = 0) {
+    Run r = cleanRun({shift}, src);
     report(r.clean(), "no-loop", "%s peak %.2f vib %.0f%% shift %d: events %u duck %d",
            label, peak, vib * 100, shift, r.events, r.duckAt >= 0);
 }
 
 static void detects(bool shift, const std::vector<float>& frs, float gain) {
-    Run off = closedLoop(Chain(shift, true), frs, gain);
-    Run on = closedLoop(Chain(shift), frs, gain);
-    Run live = closedLoop(Chain(shift), frs, gain, false, true);
+    Run off = closedLoop(Chain({shift}, true), frs, gain);
+    Run on = closedLoop(Chain({shift}), frs, gain);
+    Run live = closedLoop(Chain({shift}), frs, gain, Scenario::Return);
     bool timely = off.hotAt >= 0 && on.events >= 1 && on.eventAt >= off.hotAt
                   && on.eventAt <= off.hotAt + 2 && on.duckAt >= on.eventAt;
     report(timely, "detect", "shift %d %.0f/%.0f Hz L %+.0f: bypass onset %.3f, event %.3f, duck %.3f s, events %u",
@@ -194,13 +225,61 @@ static void checkReopen() {
     report(ducked && !sup.isDucking(), "release", "ducked %d, still ducking %d", ducked, sup.isDucking());
 }
 
+// Close the room only after singing stops. Any sustained 4-6 s output in
+// bypass is acoustic feedback, even if master attenuation or compression
+// keeps it below the original -6 dBFS clipping test.
+static void checkSettings(Settings cfg) {
+    Run song = cleanRun(cfg, Voice(.25f, .03, true));
+    Run speech = cleanRun(cfg, Speech(.25f));
+    // +6 dB nominal small-signal loop at the EQ center, accounting for the
+    // compressor's 12 dB makeup. Check actual runaway with the bank bypassed.
+    const float boostDb = cfg.gain ? 12.f + 20.f * log10f(cfg.gain) : 0.f;
+    const float loopDb = 6.f - boostDb - cfg.eqDb - 20.f * log10f(cfg.master);
+    Run off = closedLoop(Chain(cfg, true), {3000}, loopDb, Scenario::CloseAtTwo);
+    Run on = closedLoop(Chain(cfg), {3000}, loopDb, Scenario::CloseAtTwo);
+    // Check that the fixtures really cross the old gate in both directions.
+    const bool loudVoice = cfg.gain != 4 || song.inputDb > -6;
+    const bool quietHowl = cfg.eqDb == 0 || cfg.gain != 0 || cfg.master != 1 || off.inputDb < -6;
+    report(loudVoice && quietHowl && song.clean() && speech.clean() && off.tailDb > -20
+           && on.eventAt >= 2 && on.eventAt <= 4 && on.duckAt >= on.eventAt,
+           "settings", "shift %d comp %d g %.0f EQ %+.0f master %.1f: clean %d/%d song in %.1f bypass in/out %.1f/%.1f dBFS event %.3f duck %.3f s",
+           cfg.shift, cfg.gain > 0, cfg.gain ? cfg.gain : 1.f, cfg.eqDb, cfg.master,
+           song.clean(), speech.clean(), song.inputDb, off.inputDb, off.tailDb, on.eventAt, on.duckAt);
+}
+
+// Spend most of the cooldown at the old rate, then finish it at the new
+// rate. Reusing an FFT-hop count would add or subtract about 0.3 seconds.
+static void checkRateChange(int before, int after) {
+    FeedbackSuppressor sup;
+    sup.prepare(before, 1);
+    float b[BLOCK];
+    double first = -1, now = 0;
+    int rate = before;
+    for (int frame = 0; now < 7 && sup.howlEvents() < 2; frame += BLOCK) {
+        if (rate == before && first >= 0 && now - first >= 4) {
+            rate = after;
+            sup.prepare(rate, 1);
+            frame = 0;
+        }
+        for (int i = 0; i < BLOCK; ++i)
+            b[i] = (float)sin(2 * M_PI * 2500 * (frame + i) / rate);
+        sup.process(b, BLOCK, 1);
+        now += (double)BLOCK / rate;
+        if (first < 0 && sup.howlEvents()) first = now;
+    }
+    report(sup.howlEvents() == 2 && now - first >= 5 && now - first < 5.15,
+           "rate-change", "%d to %d Hz, gap %.3f s", before, after, now - first);
+}
+
 int main() {
+    checkRateChange(44100, 48000);
+    checkRateChange(48000, 44100);
     checkReopen();
     for (bool shift : {false, true}) {
         // Measure the bypass boundary. Exercise overflow above it, where
         // the original notch bank alone still lets feedback through.
         int first = -12;
-        while (first <= 12 && closedLoop(Chain(shift, true), {2500}, first).hotAt < 0) ++first;
+        while (first <= 12 && closedLoop(Chain({shift}, true), {2500}, first).hotAt < 0) ++first;
         report(first <= 12, "bypass", "shift %d first howling gain (1 dB grid) %+d dB", shift, first);
         // Add headroom above the measured threshold for the notches.
         if (first <= 12) detects(shift, {2500}, first + (shift ? 3 : 7));
@@ -214,7 +293,12 @@ int main() {
             }
             noLoop(shift, Speech(peak), "speech", peak);
         }
-        Run low = closedLoop(Chain(shift), {2500}, -12, true);
+        for (float gain : {0.f, 1.f, 2.f, 4.f})
+            for (float eq : {0.f, 12.f})
+                for (float master : {1.f, .7f})
+                    checkSettings({shift, gain, eq, master});
+
+        Run low = closedLoop(Chain({shift}), {2500}, -12, Scenario::Continuous);
         report(low.clean(), "sub-thresh", "L -12 dB, singing 10 s, shift %d: events %u duck %d",
                shift, low.events, low.duckAt >= 0);
     }
