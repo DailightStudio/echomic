@@ -26,7 +26,12 @@ class Analytics {
     }
   }
 
+  /// Tests read the events here; Firebase is not initialised under flutter test.
+  @visibleForTesting
+  static void Function(String name, Map<String, Object> params)? logTap;
+
   static void _log(String name, Map<String, Object> params) {
+    logTap?.call(name, params);
     final fa = _fa;
     if (fa == null) return;
     fa.logEvent(name: name, parameters: params).catchError((Object e) {

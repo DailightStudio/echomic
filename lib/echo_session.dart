@@ -1,7 +1,7 @@
 import 'audio_engine.dart';
 
-/// One echo session. The output route and speaker-AEC mode are fixed when the
-/// session starts, so every echo_stop is logged against the route it ran on.
+/// One echo session. It holds the output route and speaker-AEC mode the session
+/// is running on, so every echo_stop is logged against that route.
 /// The live route state (_output/_speakerAec in the home screen) can already
 /// have changed when a stop event arrives: on iOS the route-change event
 /// comes before the 50 ms state poll that reports the stop, so an unplug
@@ -13,7 +13,8 @@ class EchoSession {
   AudioOutput output;
   bool speakerAec;
 
-  /// Called once the route has been read after the engine started.
+  /// Called with each polled route read (see _refreshRoute in the home
+  /// screen), so a mid-session switch moves the session to the new route.
   void captureRoute(AudioOutput output, bool speakerAec) {
     this.output = output;
     this.speakerAec = speakerAec;

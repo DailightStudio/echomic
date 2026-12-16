@@ -191,7 +191,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 _status = _runningStatus();
                 _hint = null;
               });
-              _refreshRoute().then((_) => _session?.captureRoute(_output, _speakerAec));
+              _refreshRoute();
             } else if (!running && _running) {
               _engine.stop(); // make sure nothing is left capturing
               _cancelLatencySample();
@@ -278,6 +278,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final info = await _engine.routeInfo();
       if (sample != null && sample != _latencyTimer) return null;
       _applyRoute(info);
+      // Only this polled read settles the session's route. A raw route event
+      // (_applyRoute alone) must not: an unplug event lands before its own
+      // stop event, and the stop has to log the route the session ran on.
+      // Every later poll (the 700 ms refresh after a switch, the 2 s latency
+      // sample) keeps it current when the route or mode changes mid-session.
+      _session?.captureRoute(info.output, info.speakerAec);
       return info;
     } catch (e) {
       debugPrint('routeInfo failed: $e');
@@ -625,7 +631,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           await _refreshRoute();
           final session = _session;
           if (!mounted || session == null) return;
-          session.captureRoute(_output, _speakerAec);
           Analytics.echoStart(session.output, session.speakerAec);
           _scheduleLatencySample();
           _showRouteHint();
