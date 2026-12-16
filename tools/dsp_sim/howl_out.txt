@@ -1,0 +1,44 @@
+﻿sh : sim: 1 file pushed, 0 skipped. 186.8 MB/s (1619632 bytes in 0.008s)
+At line:1 char:226
++ ... v:PATH; $env:SRC='howl_sim.cpp'; sh tools/dsp_sim/run.sh 2>&1 | Out-F ...
++                                      ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (sim: 1 file pus...ytes in 0.008s):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+stages (peak 0.25 vib 1% melody 0): hpf -0.1 gate +0.0 echo -0.4 suppressor -9.7 freqshift +0.0 eq -0.0 reverb +0.0 limiter +0.0
+stages (peak 0.25 vib 3% melody 0): hpf -0.1 gate +0.0 echo +0.4 suppressor -12.6 freqshift +0.0 eq +0.0 reverb +1.2 limiter +0.0
+stages (peak 0.25 vib 1% melody 1): hpf -0.0 gate +0.0 echo -0.2 suppressor -10.2 freqshift +0.0 eq +0.0 reverb +1.3 limiter +0.0
+stages (peak 0.25 vib 3% melody 1): hpf -0.0 gate +0.0 echo +0.6 suppressor -10.5 freqshift +0.0 eq -0.0 reverb +0.9 limiter +0.0
+stages (peak 0.03 vib 2% melody 1): hpf -0.0 gate -0.0 echo +0.3 suppressor -10.3 freqshift +0.0 eq -0.0 reverb +1.5 limiter +0.0
+INFO lowest howling loop gain, sup off: shift off -4 dB, shift on +3 dB
+PASS detect-off   precondition: sup off, L -4 dB howls from 3.5 s
+PASS detect-off   L -4: first event at 0.12 s (-3.37 s after onset, need <= 2), events 1
+PASS detect-off   L -4: tail -240.0 dBFS (need < -20), ducked 1
+PASS detect-off+3 precondition: sup off, L -1 dB howls from 1.8 s
+PASS detect-off+3 L -1: first event at 0.12 s (-1.67 s after onset, need <= 2), events 1
+PASS detect-off+3 L -1: tail -240.0 dBFS (need < -20), ducked 1
+PASS detect-on    precondition: sup off, L +3 dB howls from 1.7 s
+PASS detect-on    L +3: first event at 0.12 s (-1.57 s after onset, need <= 2), events 1
+PASS detect-on    L +3: tail -240.0 dBFS (need < -20), ducked 1
+PASS detect-on+3  precondition: sup off, L +6 dB howls from 1.2 s
+PASS detect-on+3  L +6: first event at 0.12 s (-1.07 s after onset, need <= 2), events 1
+PASS detect-on+3  L +6: tail -240.0 dBFS (need < -20), ducked 1
+PASS multi-res    {2000,3000} L -2: sup-off howl at 1.5 s, events 1 (need >= 1), tail -240.0 dBFS
+PASS multi-res    {2000,3000} L +0: sup-off howl at 1.4 s, events 1 (need >= 1), tail -240.0 dBFS
+PASS multi-res    {2200,3100} L -2: sup-off howl at 1.7 s, events 1 (need >= 1), tail -240.0 dBFS
+PASS multi-res    {2200,3100} L +0: sup-off howl at 1.3 s, events 1 (need >= 1), tail -240.0 dBFS
+FAIL no-false     voice peak 0.25 vib 1% shift 0: events 2 duck 1
+FAIL no-false     voice peak 0.25 vib 3% shift 0: events 2 duck 1
+FAIL no-false     voice peak 0.03 vib 1% shift 0: events 2 duck 1
+FAIL no-false     voice peak 0.03 vib 3% shift 0: events 2 duck 1
+FAIL no-false     speech-like shift 0: events 1 duck 1
+FAIL no-false     speech-like (quiet) shift 0: events 1 duck 1
+FAIL no-false     voice peak 0.25 vib 1% shift 1: events 2 duck 1
+FAIL no-false     voice peak 0.25 vib 3% shift 1: events 2 duck 1
+FAIL no-false     voice peak 0.03 vib 1% shift 1: events 2 duck 1
+FAIL no-false     voice peak 0.03 vib 3% shift 1: events 2 duck 1
+FAIL no-false     speech-like shift 1: events 1 duck 1
+FAIL no-false     speech-like (quiet) shift 1: events 1 duck 1
+FAIL sub-thresh   L -12 dB, singing 10 s, shift 0: events 2 duck 1
+FAIL sub-thresh   L -12 dB, singing 10 s, shift 1: events 2 duck 1
+14 FAILED

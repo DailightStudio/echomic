@@ -1,8 +1,10 @@
 #ifndef ECHOMIC_FEEDBACK_SUPPRESSOR_H
 #define ECHOMIC_FEEDBACK_SUPPRESSOR_H
 
+#include <atomic>
 #include <cmath>
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
@@ -21,6 +23,12 @@
 // Notches are refreshed while the peak persists and retired after a
 // time-based hold (kHoldSeconds). The active notch bank is applied to every
 // channel via Direct Form I.
+//
+// A notch that is still re-detected after reaching full depth, or a full notch
+// bank, means the notches cannot contain the howl. If the peak also dominates
+// the spectrum (kLoneToneFraction: a lone tone, not one harmonic of a voice)
+// the whole signal is ducked by kDuckGainDb for kDuckHoldSeconds and one howl
+// episode is counted (howlEvents(), at most one per kEventMinGapSeconds).
 //
 // All working storage is pre-allocated as fixed arrays; process() performs no
 // heap allocation. Port of the iOS Swift FeedbackSuppressor.
@@ -59,6 +67,18 @@ public:
     static constexpr float kMaxNotchFraction = 0.45f;
     static constexpr int   kBinDedupRadius   = 2;
 
+    // Howl episode counter rate limit, and the broadband duck used when the
+    // notches alone cannot contain the howl.
+    static constexpr float kEventMinGapSeconds = 5.0f;
+    // Share of the total spectral power inside the peak (+-2 bins) that marks
+    // a lone tone. Sung/spoken harmonics measured 0.01-0.06, a runaway howl
+    // 0.14+ (tools/dsp_sim/howl_sim.cpp).
+    static constexpr float kLoneToneFraction   = 0.1f;
+    static constexpr float kDuckHoldSeconds    = 0.4f;
+    static constexpr float kDuckGainDb         = -9.0f;
+    static constexpr float kDuckAttackSeconds  = 0.010f;
+    static constexpr float kDuckReleaseSeconds = 1.5f;
+
     FeedbackSuppressor() {
         // Precompute Hann window.
         for (int i = 0; i < kFFTSize; i++)
@@ -79,8 +99,21 @@ public:
         // Sample-rate independent hold: a notch is retired kHoldSeconds after
         // its peak was last seen, regardless of the analysis cadence.
         holdCycles_ = (int)(kHoldSeconds * sampleRate_ / kAnalysisInterval + 0.5f);
+        eventGapCycles_ = (int)(kEventMinGapSeconds * sampleRate_ / kAnalysisInterval + 0.5f);
+        duckHoldMaxCycles_ = (int)(kDuckHoldSeconds * sampleRate_ / kAnalysisInterval + 0.5f);
+        duckTarget_ = powf(10.0f, kDuckGainDb / 20.0f);
+        duckAttackCoef_ = 1.0f - expf(-1.0f / (kDuckAttackSeconds * sampleRate_));
+        duckReleaseCoef_ = 1.0f - expf(-1.0f / (kDuckReleaseSeconds * sampleRate_));
         reset();
     }
+
+    // Howl episodes since construction. Never reset by prepare()/reset(): the
+    // Android engine calls prepare() on every stream reopen and the reader
+    // compares deltas.
+    uint32_t howlEvents() const { return howlEvents_.load(std::memory_order_relaxed); }
+
+    // True while the overflow duck is held or still releasing.
+    bool isDucking() const { return duckHoldCycles_ > 0 || duckGain_ < 1.0f; }
 
     void reset() {
         memset(ring_, 0, sizeof(ring_));
@@ -96,6 +129,9 @@ public:
         memset(x2_, 0, sizeof(x2_));
         memset(y1_, 0, sizeof(y1_));
         memset(y2_, 0, sizeof(y2_));
+        cyclesSinceEvent_ = eventGapCycles_;
+        duckHoldCycles_ = 0;
+        duckGain_ = 1.0f;
     }
 
     void process(float* ptr, int frameCount, int channels) {
@@ -140,6 +176,17 @@ public:
                 x1_[s] = lx1; x2_[s] = lx2; y1_[s] = ly1; y2_[s] = ly2;
             }
         }
+
+        // 3. Overflow duck (one-pole smoothed). Skipped entirely at unity so
+        // the clean path stays bit-exact.
+        const float target = (duckHoldCycles_ > 0) ? duckTarget_ : 1.0f;
+        if (duckGain_ != 1.0f || target != 1.0f) {
+            for (int f = 0; f < frameCount; f++) {
+                duckGain_ += (target < duckGain_ ? duckAttackCoef_ : duckReleaseCoef_) * (target - duckGain_);
+                for (int ch = 0; ch < chCount; ch++) ptr[f * channels + ch] *= duckGain_;
+            }
+            if (target == 1.0f && duckGain_ > 0.9999f) duckGain_ = 1.0f;
+        }
     }
 
 private:
@@ -165,6 +212,16 @@ private:
 
     float sampleRate_{48000};
     int   holdCycles_{131};       // recomputed in prepare()
+    int   eventGapCycles_{937};   // recomputed in prepare()
+    int   duckHoldMaxCycles_{75}; // recomputed in prepare()
+    float duckTarget_{0.3548f};   // recomputed in prepare()
+    float duckAttackCoef_{0.002f};   // recomputed in prepare()
+    float duckReleaseCoef_{1.4e-5f}; // recomputed in prepare()
+
+    std::atomic<uint32_t> howlEvents_{0};  // single writer (audio thread)
+    int   cyclesSinceEvent_{937};
+    int   duckHoldCycles_{0};
+    float duckGain_{1.0f};
 
     float window_[kFFTSize];
     float windowed_[kFFTSize];
@@ -368,7 +425,7 @@ private:
         for (int i = 0; i < kMaxNotches; i++) {
             if (!notches_[i].active) { slot = i; break; }
         }
-        if (slot < 0) return;
+        if (slot < 0) { overflow(bin); return; }
 
         // New notch enters softly (stage 1) and only deepens if the howl is
         // re-detected, limiting damage when the detector is briefly fooled.
@@ -404,9 +461,29 @@ private:
         }
         // Re-detection while already notched -> the cut is not deep enough
         // yet; step the depth up one stage (capped at full notch).
-        int stage = std::min(notches_[slot].depthStage + 1, 3);
+        const int prevStage = notches_[slot].depthStage;
+        int stage = std::min(prevStage + 1, 3);
         setNotchCoeffs(slot, smoothed, stage);
         notches_[slot].cyclesSinceStepUp = 0;
+
+        // Still re-detected at full depth: the notch cannot contain it.
+        if (prevStage == 3) overflow(bin);
+    }
+
+    // The notches cannot contain the howl at `bin`: if it is a lone dominant
+    // tone, duck the output and count one episode (rate limited).
+    void overflow(int bin) {
+        const int half = kFFTSize / 2;
+        float total = 0.0f, peak = 0.0f;
+        for (int i = 1; i < half; i++) total += magnitudes_[i];
+        for (int i = std::max(1, bin - 2); i <= std::min(half - 1, bin + 2); i++) peak += magnitudes_[i];
+        if (peak < kLoneToneFraction * total) return;
+
+        duckHoldCycles_ = duckHoldMaxCycles_;
+        if (cyclesSinceEvent_ >= eventGapCycles_) {
+            howlEvents_.store(howlEvents_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            cyclesSinceEvent_ = 0;
+        }
     }
 
     // Sub-bin peak frequency estimate: fit a parabola through the
@@ -436,6 +513,8 @@ private:
     // down one stage (3->2->1->0) per hold period, deactivating only once
     // stage 0 is reached. A re-detection during the ramp steps it back up.
     void ageNotches() {
+        if (cyclesSinceEvent_ < eventGapCycles_) cyclesSinceEvent_++;
+        if (duckHoldCycles_ > 0) duckHoldCycles_--;
         for (int i = 0; i < kMaxNotches; i++) {
             if (!notches_[i].active) continue;
             notches_[i].cyclesSinceRefresh++;
