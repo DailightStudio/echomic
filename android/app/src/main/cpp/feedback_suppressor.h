@@ -24,9 +24,9 @@
 // time-based hold (kHoldSeconds). The active notch bank is applied to every
 // channel via Direct Form I.
 //
-// Count a full-depth notch only when a narrow band dominates the spectrum
-// persistently. Re-detection at full depth or a saturated bank also triggers
-// a short broadband duck. Quiet harmonics still use the original notch path.
+// Count a full-depth notch only when a persistent narrow band has grown
+// in power or in its share of the spectrum. A full notch or a saturated
+// bank can then trigger a short broadband duck.
 //
 // All working storage is pre-allocated as fixed arrays; process() performs no
 // heap allocation. Port of the iOS Swift FeedbackSuppressor.
@@ -74,6 +74,9 @@ public:
     static constexpr float kPeakPowerFraction  = 0.1f;
     static constexpr float kHowlShare          = 0.8f;
     static constexpr int   kMaxShareRadius     = 6;
+    static constexpr float kGrowthWindowSeconds = 0.08f;
+    static constexpr int   kGrowthHistory       = 10;  // completed windows
+    static constexpr int   kGrowthSlots         = kGrowthHistory + 1;
     static constexpr float kDuckHoldSeconds    = 0.4f;
     static constexpr float kDuckGainDb         = -9.0f;
     static constexpr float kDuckAttackSeconds  = 0.010f;
@@ -101,6 +104,7 @@ public:
         holdCycles_ = (int)(kHoldSeconds * sampleRate_ / kAnalysisInterval + 0.5f);
         analysisSeconds_ = kAnalysisInterval / (double)sampleRate_;
         duckHoldMaxCycles_ = (int)(kDuckHoldSeconds * sampleRate_ / kAnalysisInterval + 0.5f);
+        growthWindowCycles_ = std::max(1, (int)std::round(kGrowthWindowSeconds / analysisSeconds_));
         shareCoef_ = 1.0f - expf(-kAnalysisInterval / (kShareSeconds * sampleRate_));
         duckTarget_ = powf(10.0f, kDuckGainDb / 20.0f);
         duckAttackCoef_ = 1.0f - expf(-1.0f / (kDuckAttackSeconds * sampleRate_));
@@ -130,6 +134,8 @@ public:
         memset(x2_, 0, sizeof(x2_));
         memset(y1_, 0, sizeof(y1_));
         memset(y2_, 0, sizeof(y2_));
+        memset(powerHistory_, 0, sizeof(powerHistory_));
+        powerWrite_ = powerCycles_ = 0;
         memset(binShare_, 0, sizeof(binShare_));
         lastHowlBin_ = 0;
         duckHoldCycles_ = 0;
@@ -218,6 +224,12 @@ private:
     int   duckHoldMaxCycles_{0};
     float shareCoef_{0}, framePower_{0};
     int lastHowlBin_{0};
+    int growthWindowCycles_{1}, powerWrite_{0}, powerCycles_{0};
+    struct PowerWindow {
+        float bins[kFFTSize / 2];
+        float total;
+    };
+    PowerWindow powerHistory_[kGrowthSlots];
     float binShare_[kFFTSize / 2];
     float duckTarget_{1}, duckAttackCoef_{0}, duckReleaseCoef_{0};
 
@@ -297,8 +309,16 @@ private:
         // Normalize before smoothing so a loud syllable cannot outweigh
         // every subsequent frame. Avoid reciprocal overflow in silence.
         const float invPower = framePower_ > 1e-30f ? 1.0f / framePower_ : 0.0f;
-        for (int i = 1; i < half; i++)
+        for (int i = 1; i < half; i++) {
             binShare_[i] += shareCoef_ * (magnitudes_[i] * invPower - binShare_[i]);
+            powerHistory_[powerWrite_].bins[i] += magnitudes_[i];
+        }
+        powerHistory_[powerWrite_].total += framePower_;
+        if (++powerCycles_ >= growthWindowCycles_) {
+            powerCycles_ = 0;
+            powerWrite_ = (powerWrite_ + 1) % kGrowthSlots;
+            memset(&powerHistory_[powerWrite_], 0, sizeof(PowerWindow));
+        }
         if (secondsSinceEvent_ < kEventMinGapSeconds) secondsSinceEvent_ += analysisSeconds_;
         detectAndArm(half);
         ageNotches();
@@ -485,6 +505,50 @@ private:
         if (stage == 3) confirmHowl(bin, prevStage == 3);
     }
 
+    // Check completed, equal-duration windows only. A level step followed
+    // by a steady tone is not a feedback build-up. Keep the rise in history
+    // while a compressor or limiter flattens the top of a genuine howl.
+    bool grewRecently(int bin, int radius) const {
+        // Measure a wider region so the sweep of a whistle across a band
+        // edge is not mistaken for a growing tone.
+        const int first = std::max(1, bin - 2 * radius);
+        const int last = std::min(kFFTSize / 2 - 1, bin + 2 * radius);
+        float previous = 0, previousShare = 0, start = 0, startShare = 0;
+        int rises = 0, windows = 0, shareRises = 0;
+        for (int w = 1; w <= kGrowthHistory; ++w) {
+            const auto& window = powerHistory_[(powerWrite_ + w) % kGrowthSlots];
+            if (window.total <= 0) {
+                windows = rises = shareRises = 0;
+                continue;
+            }
+            ++windows;
+            float power = 0;
+            for (int i = first; i <= last; ++i) power += window.bins[i];
+            const float share = power / window.total;
+
+            // Allow the attack to settle. Require three successive rises
+            // of about 1 dB and at least 6 dB of growth overall.
+            if (windows >= 4 && previous > 0 && power > previous * 1.25f) {
+                if (rises == 0) start = previous;
+                if (++rises >= 3 && power > start * 4) return true;
+            } else {
+                rises = 0;
+            }
+            // Compression can limit amplitude while the resonance takes
+            // over the spectrum. Require two consecutive rises and a gain
+            // of 30 percentage points from below half the total power.
+            if (windows >= 3 && share > previousShare + 0.05f) {
+                if (shareRises == 0) startShare = previousShare;
+                if (++shareRises >= 2 && share > startShare + 0.3f && startShare < 0.5f) return true;
+            } else {
+                shareRises = 0;
+            }
+            previous = power;
+            previousShare = share;
+        }
+        return false;
+    }
+
     void confirmHowl(int bin, bool overflow) {
         // A weak neighboring peak must not borrow a dominant tone's history.
         const float peak = magnitudes_[bin - 1] + magnitudes_[bin] + magnitudes_[bin + 1];
@@ -494,19 +558,25 @@ private:
         // one harmonic spacing so low voices do not pool several harmonics.
         const int radius = std::clamp(bin / kMaxHarmonicOrder, 1, kMaxShareRadius);
         float share = 0.0f;
+        const int first = std::max(1, bin - radius);
         const int last = std::min(kFFTSize / 2 - 1, bin + radius);
-        for (int i = std::max(1, bin - radius); i <= last; i++) share += binShare_[i];
+        for (int i = first; i <= last; i++) share += binShare_[i];
+        const bool returning = isDucking() && std::abs(bin - lastHowlBin_) <= radius;
         if (share < kHowlShare) {
             // During release catch a returning feedback tone in the same
             // band before it has time to build up again.
-            if (overflow && isDucking() && std::abs(bin - lastHowlBin_) <= radius)
+            if (overflow && returning)
                 duckHoldCycles_ = duckHoldMaxCycles_;
             return;
         }
+        // Only a proven rise can start an episode. Once the loop is limited
+        // the tone can stay flat while the existing duck is still needed.
+        const bool growing = grewRecently(bin, radius);
+        if (!growing && !returning && duckHoldCycles_ == 0) return;
         lastHowlBin_ = bin;
 
         if (overflow) duckHoldCycles_ = duckHoldMaxCycles_;
-        if (secondsSinceEvent_ >= kEventMinGapSeconds) {
+        if (growing && secondsSinceEvent_ >= kEventMinGapSeconds) {
             howlEvents_.store(howlEvents_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             secondsSinceEvent_ = 0.0;
         }
