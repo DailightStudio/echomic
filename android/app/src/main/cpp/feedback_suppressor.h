@@ -1,8 +1,10 @@
 #ifndef ECHOMIC_FEEDBACK_SUPPRESSOR_H
 #define ECHOMIC_FEEDBACK_SUPPRESSOR_H
 
+#include <atomic>
 #include <cmath>
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
@@ -21,6 +23,10 @@
 // Notches are refreshed while the peak persists and retired after a
 // time-based hold (kHoldSeconds). The active notch bank is applied to every
 // channel via Direct Form I.
+//
+// Count a full-depth notch only when a prominent tone is driving a sustained
+// high level. Re-detection at full depth or a saturated bank also triggers
+// a short broadband duck. Quiet harmonics still use the original notch path.
 //
 // All working storage is pre-allocated as fixed arrays; process() performs no
 // heap allocation. Port of the iOS Swift FeedbackSuppressor.
@@ -59,6 +65,20 @@ public:
     static constexpr float kMaxNotchFraction = 0.45f;
     static constexpr int   kBinDedupRadius   = 2;
 
+    // Howl episode counter rate limit, and the broadband duck used when the
+    // notches alone cannot contain the howl.
+    static constexpr float kEventMinGapSeconds = 5.0f;
+    // Match the simulator's runaway level and time scale. Once ducking,
+    // hold down a persistent tone until it falls below the tail target.
+    static constexpr float kHowlLevelDb        = -6.0f;
+    static constexpr float kHowlLevelSeconds   = 0.3f;
+    static constexpr float kHowlTailDb         = -20.0f;
+    static constexpr float kPeakPowerFraction  = 0.1f;
+    static constexpr float kDuckHoldSeconds    = 0.4f;
+    static constexpr float kDuckGainDb         = -9.0f;
+    static constexpr float kDuckAttackSeconds  = 0.010f;
+    static constexpr float kDuckReleaseSeconds = 1.5f;
+
     FeedbackSuppressor() {
         // Precompute Hann window.
         for (int i = 0; i < kFFTSize; i++)
@@ -79,8 +99,27 @@ public:
         // Sample-rate independent hold: a notch is retired kHoldSeconds after
         // its peak was last seen, regardless of the analysis cadence.
         holdCycles_ = (int)(kHoldSeconds * sampleRate_ / kAnalysisInterval + 0.5f);
+        eventGapCycles_ = (int)ceilf(kEventMinGapSeconds * sampleRate_ / kAnalysisInterval);
+        duckHoldMaxCycles_ = (int)(kDuckHoldSeconds * sampleRate_ / kAnalysisInterval + 0.5f);
+        // Positive-frequency power of the unscaled FFT, periodic Hann
+        // (mean square 3/8), excluding DC and Nyquist.
+        constexpr float powerScale = kFFTSize * kFFTSize * (3.0f / 16.0f);
+        howlPower_ = powerScale * powf(10.0f, kHowlLevelDb / 10.0f);
+        tailPower_ = powerScale * powf(10.0f, kHowlTailDb / 10.0f);
+        levelCoef_ = 1.0f - expf(-kAnalysisInterval / (kHowlLevelSeconds * sampleRate_));
+        duckTarget_ = powf(10.0f, kDuckGainDb / 20.0f);
+        duckAttackCoef_ = 1.0f - expf(-1.0f / (kDuckAttackSeconds * sampleRate_));
+        duckReleaseCoef_ = 1.0f - expf(-1.0f / (kDuckReleaseSeconds * sampleRate_));
         reset();
     }
+
+    // Howl episodes since construction. Never reset by prepare()/reset(): the
+    // Android engine calls prepare() on every stream reopen and the reader
+    // compares deltas.
+    uint32_t howlEvents() const { return howlEvents_.load(std::memory_order_relaxed); }
+
+    // Audio thread only: true during hold and release.
+    bool isDucking() const { return duckHoldCycles_ > 0 || duckGain_ < 1.0f; }
 
     void reset() {
         memset(ring_, 0, sizeof(ring_));
@@ -96,6 +135,9 @@ public:
         memset(x2_, 0, sizeof(x2_));
         memset(y1_, 0, sizeof(y1_));
         memset(y2_, 0, sizeof(y2_));
+        smoothedPower_ = 0.0f;
+        duckHoldCycles_ = 0;
+        duckGain_ = 1.0f;
     }
 
     void process(float* ptr, int frameCount, int channels) {
@@ -140,6 +182,17 @@ public:
                 x1_[s] = lx1; x2_[s] = lx2; y1_[s] = ly1; y2_[s] = ly2;
             }
         }
+
+        // 3. Overflow duck (one-pole smoothed). Skipped entirely at unity so
+        // the clean path stays bit-exact.
+        const float target = (duckHoldCycles_ > 0) ? duckTarget_ : 1.0f;
+        if (duckGain_ != 1.0f || target != 1.0f) {
+            for (int f = 0; f < frameCount; f++) {
+                duckGain_ += (target < duckGain_ ? duckAttackCoef_ : duckReleaseCoef_) * (target - duckGain_);
+                for (int ch = 0; ch < chCount; ch++) ptr[f * channels + ch] *= (float)duckGain_;
+            }
+            if (target == 1.0f && duckGain_ > 0.9999f) duckGain_ = 1.0f;
+        }
     }
 
 private:
@@ -165,6 +218,16 @@ private:
 
     float sampleRate_{48000};
     int   holdCycles_{131};       // recomputed in prepare()
+    int   eventGapCycles_{0};
+    int   duckHoldMaxCycles_{0};
+    float howlPower_{0}, tailPower_{0}, levelCoef_{0};
+    float framePower_{0}, smoothedPower_{0};
+    float duckTarget_{1}, duckAttackCoef_{0}, duckReleaseCoef_{0};
+
+    std::atomic<uint32_t> howlEvents_{0};  // single writer (audio thread)
+    int   cyclesSinceEvent_{INT32_MAX};    // preserve the cooldown across reopen
+    int   duckHoldCycles_{0};
+    double duckGain_{1.0};  // a float stalls below unity during the long release
 
     float window_[kFFTSize];
     float windowed_[kFFTSize];
@@ -232,6 +295,9 @@ private:
         for (int i = 0; i < half; i++)
             magnitudes_[i] = re_[i] * re_[i] + im_full[i] * im_full[i];
 
+        framePower_ = 0.0f;
+        for (int i = 1; i < half; i++) framePower_ += magnitudes_[i];
+        smoothedPower_ += levelCoef_ * (framePower_ - smoothedPower_);
         detectAndArm(half);
         ageNotches();
     }
@@ -368,7 +434,10 @@ private:
         for (int i = 0; i < kMaxNotches; i++) {
             if (!notches_[i].active) { slot = i; break; }
         }
-        if (slot < 0) return;
+        if (slot < 0) {
+            confirmHowl(bin, true);
+            return;
+        }
 
         // New notch enters softly (stage 1) and only deepens if the howl is
         // re-detected, limiting damage when the detector is briefly fooled.
@@ -404,9 +473,32 @@ private:
         }
         // Re-detection while already notched -> the cut is not deep enough
         // yet; step the depth up one stage (capped at full notch).
-        int stage = std::min(notches_[slot].depthStage + 1, 3);
+        const int prevStage = notches_[slot].depthStage;
+        int stage = std::min(prevStage + 1, 3);
         setNotchCoeffs(slot, smoothed, stage);
         notches_[slot].cyclesSinceStepUp = 0;
+
+        // A notch may reach full depth while the loop is still quiet.
+        // Recheck at the next eligible refresh if the tone keeps growing.
+        if (stage == 3) confirmHowl(bin, prevStage == 3);
+    }
+
+    void confirmHowl(int bin, bool overflow) {
+        // A large share of a quiet frame can be a single sung harmonic.
+        // Hysteresis sustains an existing duck but cannot count a new event.
+        const bool hot = smoothedPower_ >= howlPower_;
+        if (!hot && !(overflow && isDucking() && framePower_ >= tailPower_)) return;
+
+        float peak = 0.0f;
+        const int last = std::min(kFFTSize / 2 - 1, bin + kBinDedupRadius);
+        for (int i = std::max(1, bin - kBinDedupRadius); i <= last; i++) peak += magnitudes_[i];
+        if (peak < kPeakPowerFraction * framePower_) return;
+
+        if (overflow) duckHoldCycles_ = duckHoldMaxCycles_;
+        if (hot && cyclesSinceEvent_ >= eventGapCycles_) {
+            howlEvents_.store(howlEvents_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            cyclesSinceEvent_ = 0;
+        }
     }
 
     // Sub-bin peak frequency estimate: fit a parabola through the
@@ -436,6 +528,8 @@ private:
     // down one stage (3->2->1->0) per hold period, deactivating only once
     // stage 0 is reached. A re-detection during the ramp steps it back up.
     void ageNotches() {
+        if (cyclesSinceEvent_ < eventGapCycles_) cyclesSinceEvent_++;
+        if (duckHoldCycles_ > 0) duckHoldCycles_--;
         for (int i = 0; i < kMaxNotches; i++) {
             if (!notches_[i].active) continue;
             notches_[i].cyclesSinceRefresh++;
