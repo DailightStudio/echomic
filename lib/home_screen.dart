@@ -13,6 +13,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'ads.dart';
 import 'analytics.dart';
 import 'audio_engine.dart';
+import 'echo_session.dart';
 import 'engagement.dart';
 import 'recordings_screen.dart';
 import 'reminder.dart';
@@ -88,7 +89,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final AudioEngine _engine = AudioEngine.instance;
 
   bool _running = false;
-  DateTime? _sessionStart;
+  EchoSession? _session;
   bool _busy = false;
   bool _recording = false;
   DateTime? _recStart;
@@ -184,29 +185,32 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             final byUser = reason == 'user';
             if (running && !_running) {
               WakelockPlus.enable();
-              _sessionStart ??= DateTime.now();
+              _session ??= EchoSession(DateTime.now(), _output, _speakerAec);
               setState(() {
                 _running = true;
                 _status = _runningStatus();
                 _hint = null;
               });
-              _refreshRoute();
+              _refreshRoute().then((_) => _session?.captureRoute(_output, _speakerAec));
             } else if (!running && _running) {
               _engine.stop(); // make sure nothing is left capturing
               _cancelLatencySample();
               WakelockPlus.disable();
               _resetLiveState();
-              final started = _sessionStart;
+              // The route comes from the session, not _output/_speakerAec: a
+              // route event can arrive before this stop event and has already
+              // moved them (unplug reads as speaker).
+              final session = _session;
               Analytics.echoStop(
                 reason ?? 'unknown',
-                started == null ? null : DateTime.now().difference(started),
-                _output,
-                _speakerAec,
+                session?.elapsed(DateTime.now()),
+                session?.output ?? _output,
+                session?.speakerAec ?? _speakerAec,
                 freqShift: _freqShiftEnabled,
               );
               setState(() {
                 _running = false;
-                _sessionStart = null;
+                _session = null;
                 _latencyMs = null;
                 _status = byUser ? '정지됨' : '멈춤';
                 _hint = byUser
@@ -544,8 +548,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _cancelLatencySample();
         WakelockPlus.disable();
         _resetLiveState();
-        // Read before the setState below clears _speakerAec.
-        final output = _output, aec = _speakerAec;
         setState(() {
           _running = false;
           _speakerAec = false;
@@ -553,18 +555,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           _status = '정지됨';
           _hint = null;
         });
-        final started = _sessionStart;
-        _sessionStart = null;
+        final session = _session;
+        _session = null;
+        final played = session?.elapsed(DateTime.now());
         Analytics.echoStop(
           'user',
-          started == null ? null : DateTime.now().difference(started),
-          output,
-          aec,
+          played,
+          session?.output ?? _output,
+          session?.speakerAec ?? false,
           freqShift: _freqShiftEnabled,
         );
-        if (started != null) {
-          _afterUserStop(DateTime.now().difference(started));
-        }
+        if (played != null) _afterUserStop(played);
       } else {
         final PermissionStatus mic = await Permission.microphone.request();
         if (!mic.isGranted) {
@@ -620,10 +621,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         engineStarted = ok;
         if (ok) {
           WakelockPlus.enable();
-          _sessionStart = DateTime.now();
+          _session = EchoSession(DateTime.now(), _output, _speakerAec);
           await _refreshRoute();
-          if (!mounted || _sessionStart == null) return;
-          Analytics.echoStart(_output, _speakerAec);
+          final session = _session;
+          if (!mounted || session == null) return;
+          session.captureRoute(_output, _speakerAec);
+          Analytics.echoStart(session.output, session.speakerAec);
           _scheduleLatencySample();
           _showRouteHint();
         } else {
