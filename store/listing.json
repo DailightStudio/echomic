@@ -42,5 +42,8 @@
     ],
     "play_icon": "../assets/icon/play_icon_512.png",
     "play_feature": "../assets/play/feature_1024x500.png"
+  },
+  "age_rating": {
+    "advertising": true
   }
 }
