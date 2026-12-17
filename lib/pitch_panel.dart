@@ -1,0 +1,165 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+
+import 'pitch.dart';
+import 'ui_colors.dart';
+
+/// Number of semitones shown above and below the graph centre.
+const double kPitchGraphSpan = 12;
+
+/// Y centre of the graph: median of the voiced values, or null if none.
+double? pitchGraphCenter(List<double?> values) {
+  final voiced = values.whereType<double>().toList()..sort();
+  if (voiced.isEmpty) return null;
+  return voiced[voiced.length ~/ 2];
+}
+
+/// Polyline segments in pixel space for [values] (oldest first); an unvoiced
+/// (null) sample ends the current segment so the line has a gap there.
+/// The newest sample sits at the right edge, so a part-filled history grows in
+/// from the right.
+List<List<Offset>> pitchGraphSegments(
+    List<double?> values, int capacity, Size size) {
+  final center = pitchGraphCenter(values);
+  if (center == null) return const [];
+  final segments = <List<Offset>>[];
+  var current = <Offset>[];
+  final offset = capacity - values.length;
+  for (var i = 0; i < values.length; i++) {
+    final v = values[i];
+    if (v == null) {
+      if (current.isNotEmpty) segments.add(current);
+      current = <Offset>[];
+      continue;
+    }
+    final x = (offset + i) / (capacity - 1) * size.width;
+    final t = ((v - center) / kPitchGraphSpan).clamp(-1.0, 1.0);
+    current.add(Offset(x, size.height / 2 - t * size.height / 2));
+  }
+  if (current.isNotEmpty) segments.add(current);
+  return segments;
+}
+
+/// Current sung note (도레미 + letter) and a graph of the last few seconds.
+class PitchPanel extends StatelessWidget {
+  const PitchPanel({
+    super.key,
+    required this.current,
+    required this.history,
+    required this.tick,
+  });
+
+  /// Smoothed fractional MIDI note, null when nothing is being sung.
+  final ValueListenable<double?> current;
+  final PitchHistory history;
+
+  /// Notifies when [history] changed.
+  final Listenable tick;
+
+  @override
+  Widget build(BuildContext context) {
+    final tt = Theme.of(context).textTheme;
+    return Card(
+      margin: const EdgeInsets.symmetric(horizontal: 16),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 88,
+              child: ValueListenableBuilder<double?>(
+                valueListenable: current,
+                builder: (_, midi, __) {
+                  final note = noteFromMidi(midi);
+                  return Semantics(
+                    label: note == null ? '음정 없음' : '현재 음 ${note.display}',
+                    excludeSemantics: true,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(note?.korean ?? '–',
+                            key: const Key('pitchKorean'),
+                            style: tt.headlineLarge
+                                ?.copyWith(fontWeight: FontWeight.w700)),
+                        Text(
+                            note == null ? ' ' : '${note.letter}${note.octave}',
+                            key: const Key('pitchLetter'),
+                            style: tt.bodyMedium),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+            Expanded(
+              child: SizedBox(
+                height: 72,
+                child: ExcludeSemantics(
+                  child: CustomPaint(
+                    key: const Key('pitchGraph'),
+                    painter: PitchGraphPainter(history, repaint: tick),
+                    size: Size.infinite,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+@visibleForTesting
+class PitchGraphPainter extends CustomPainter {
+  PitchGraphPainter(this.history, {required Listenable repaint})
+      : super(repaint: repaint);
+
+  final PitchHistory history;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final values = history.values;
+    final center = pitchGraphCenter(values);
+    final grid = Paint()
+      ..color = Colors.white.withValues(alpha: 0.08)
+      ..strokeWidth = 1;
+    final cGrid = Paint()
+      ..color = Colors.white.withValues(alpha: 0.22)
+      ..strokeWidth = 1;
+    if (center == null) {
+      canvas.drawLine(Offset(0, size.height / 2),
+          Offset(size.width, size.height / 2), grid);
+      return;
+    }
+    final perSemitone = size.height / 2 / kPitchGraphSpan;
+    final first = (center - kPitchGraphSpan).ceil();
+    final last = (center + kPitchGraphSpan).floor();
+    for (var m = first; m <= last; m++) {
+      final y = size.height / 2 - (m - center) * perSemitone;
+      canvas.drawLine(
+          Offset(0, y), Offset(size.width, y), m % 12 == 0 ? cGrid : grid);
+    }
+    final line = Paint()
+      ..color = kNeonA
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.5
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    for (final seg in pitchGraphSegments(values, history.capacity, size)) {
+      if (seg.length == 1) {
+        canvas.drawCircle(seg.first, 1.5, line..style = PaintingStyle.fill);
+        line.style = PaintingStyle.stroke;
+        continue;
+      }
+      final path = Path()..moveTo(seg.first.dx, seg.first.dy);
+      for (final p in seg.skip(1)) {
+        path.lineTo(p.dx, p.dy);
+      }
+      canvas.drawPath(path, line);
+    }
+  }
+
+  @override
+  bool shouldRepaint(PitchGraphPainter old) => old.history != history;
+}

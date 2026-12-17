@@ -15,6 +15,8 @@ import 'analytics.dart';
 import 'audio_engine.dart';
 import 'echo_session.dart';
 import 'engagement.dart';
+import 'pitch.dart';
+import 'pitch_panel.dart';
 import 'purchases.dart';
 import 'recordings_screen.dart';
 import 'remove_ads_sheet.dart';
@@ -57,6 +59,7 @@ const bool _kDefaultSpeakerAec = true;
 const String _kSpeakerHint = '스피커로 쓰면 스피커 모드가 자동으로 켜져 하울링을 줄입니다. 이어폰을 쓰면 더 또렷합니다.';
 
 const String _kGuideShownKey = 'guideShown';
+const String _kPitchViewKey = 'pitchView';
 
 // EQ bands, low to high: 100 Hz, 400 Hz, 1 kHz, 3 kHz, 8 kHz (native order).
 const List<String> _kEqBands = ['저음', '중저음', '중음', '중고음', '고음'];
@@ -123,6 +126,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // Level updates arrive every 50 ms; only the meter listens so the rest of
   // the screen (header image filter, ten sliders) is not rebuilt each time.
   final ValueNotifier<double> _rmsLevel = ValueNotifier(0.0); // 0.0~1.0 선형
+  // Pitch panel: the same level events carry the detected Hz while the native
+  // monitor is on; only the panel listens.
+  final PitchSmoother _pitchSmoother = PitchSmoother();
+  final PitchHistory _pitchHistory = PitchHistory(100); // ~5 s at 50 ms
+  final ValueNotifier<double?> _pitch = ValueNotifier(null);
+  final ValueNotifier<int> _pitchTick = ValueNotifier(0);
+  bool _pitchView = true;
   AudioOutput _output = AudioOutput.other;
   int _routeEvents = 0; // native route events seen, see _refreshRoute
   double? _latencyMs;
@@ -146,6 +156,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           if (type == 'level') {
             final rms = (event['rms'] as double? ?? 0.0).clamp(0.0, 1.0);
             if ((rms - _rmsLevel.value).abs() > 0.005) _rmsLevel.value = rms;
+            if (_pitchView) {
+              final m = _pitchSmoother
+                  .add((event['hz'] as num?)?.toDouble() ?? 0);
+              _pitch.value = m;
+              _pitchHistory.add(m);
+              _pitchTick.value++;
+            }
             final recStart = _recStart;
             if (recStart != null) {
               _recSeconds.value = DateTime.now().difference(recStart).inSeconds;
@@ -196,6 +213,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 _hint = null;
               });
               _refreshRoute();
+              _setPitchMonitor(_pitchView);
             } else if (!running && _running) {
               _engine.stop(); // make sure nothing is left capturing
               _cancelLatencySample();
@@ -257,6 +275,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _cancelLatencySample();
     _eventSub?.cancel();
     _rmsLevel.dispose();
+    _pitch.dispose();
+    _pitchTick.dispose();
     _recSeconds.dispose();
     for (final t in _pendingSend.values) {
       t.cancel();
@@ -393,7 +413,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
       _freqShiftEnabled = p.getBool(_kFreqShiftKey) ?? _kDefaultFreqShift;
       _speakerAecAuto = p.getBool(_kSpeakerAecKey) ?? _kDefaultSpeakerAec;
+      _pitchView = p.getBool(_kPitchViewKey) ?? true;
     });
+    if (_running) _setPitchMonitor(_pitchView);
     _showFirstRunGuide(p);
   }
 
@@ -412,6 +434,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     await p.setBool(_kFreqShiftKey, _freqShiftEnabled);
     await p.setBool(_kSpeakerAecKey, _speakerAecAuto);
+    await p.setBool(_kPitchViewKey, _pitchView);
   }
 
   // One tap sets echo length, repeats and reverb together.
@@ -543,6 +566,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void _resetLiveState() {
     if (_tuneOn) _setTune(pressed: false, latched: false);
     _rmsLevel.value = 0.0;
+    _setPitchMonitor(false);
+    _pitchSmoother.reset();
+    _pitchHistory.clear();
+    _pitch.value = null;
+    _pitchTick.value++;
+  }
+
+  // Fire-and-forget like the other engine setters; the panel just stays empty
+  // if the native side is unavailable.
+  void _setPitchMonitor(bool on) {
+    _engine.setPitchMonitor(on).catchError((Object e) {
+      debugPrint('setPitchMonitor failed: $e');
+    });
   }
 
   Future<void> _afterUserStop(Duration played) async {
@@ -648,6 +684,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           Analytics.echoStart(session.output, session.speakerAec);
           _scheduleLatencySample();
           _showRouteHint();
+          _setPitchMonitor(_pitchView);
         } else {
           Analytics.startFailed('engine');
         }
@@ -733,6 +770,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           style: tt.bodyMedium?.copyWith(color: cs.error),
                         ),
                       ),
+                    if (_running && _pitchView) ...[
+                      PitchPanel(
+                          current: _pitch,
+                          history: _pitchHistory,
+                          tick: _pitchTick),
+                      const SizedBox(height: 12),
+                    ],
                     Card(
                       margin: const EdgeInsets.symmetric(horizontal: 16),
                       child: Padding(
@@ -921,6 +965,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               _engine.setSpeakerAec(v);
                               _savePrefs();
                               _refreshRouteAfterSwitch();
+                            },
+                            contentPadding: EdgeInsets.zero,
+                            dense: true,
+                          ),
+                          SwitchListTile(
+                            title: const Text('음정 표시'),
+                            subtitle: const Text('노래하는 음과 최근 5초 음정 그래프를 보여줍니다'),
+                            value: _pitchView,
+                            onChanged: (v) {
+                              setState(() => _pitchView = v);
+                              if (_running) _setPitchMonitor(v);
+                              if (!v) {
+                                _pitchSmoother.reset();
+                                _pitchHistory.clear();
+                                _pitch.value = null;
+                              }
+                              _savePrefs();
                             },
                             contentPadding: EdgeInsets.zero,
                             dense: true,
