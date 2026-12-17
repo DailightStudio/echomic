@@ -38,3 +38,27 @@ Checked against in_app_purchase 3.3.2 / _android 0.5.5 / _storekit 0.4.17+1.
    Platform.isAndroid=false at line 49 keeps all 12 tests green. Fix: inject the platform check
    and add tests for launch restore (incl. after entitlement), empty restore, unavailable store
    then restore, pending -> restore, ack failure retry. Each must fail if its logic is removed.
+
+# Re-review of 84c1468 — findings 1, 2, 4 fixed; 3, 5 fixed but caused new defects. Fix A-C.
+
+A. [Medium] lib/purchases.dart:177-187 — pending -> purchased in the same session is logged as
+   iap_restore{restored, launch}, never iap_success, because purchasedHere requires state==busy and
+   the state is pending by then (Android slow payment, iOS Ask to Buy; also via the resume-restore
+   waiter branch). Regression vs 8d4373f.
+   Fix: per-session `_buyInFlight` set in buy(), cleared at a final status (purchased/error/
+   canceled); use it instead of state==busy for iap_success.
+
+B. [Medium] lib/home_screen.dart:300 + lib/purchases.dart:30-32, 76-79, 148 — every resume on iOS
+   wipes Ask to Buy pending. init() runs _restore(launch:true); SK2 currentEntitlements never
+   includes an unapproved Ask to Buy, so result 'none' -> state ready -> second buy() allowed ->
+   duplicate approval request to the parent. Returning from the system purchase sheet can fire
+   `resumed` immediately.
+   Fix: on iOS never leave pending because a restore came back empty (accept 'none' as lapsed
+   only on Android), or skip the resume restore while pending on iOS.
+
+C. [Low] lib/purchases.dart:151-153 — every cold launch (and resume while listing unavailable) of an
+   already-entitled user logs iap_restore{restored, launch}.
+   Fix: log a launch restore only if Ads.enabled was true before it started (entitlement newly
+   granted).
+
+Each fix needs a test that fails when the fix is removed.
