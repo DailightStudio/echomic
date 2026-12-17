@@ -196,13 +196,16 @@ public:
     void reset() {
         det_.reset();
         for (int c = 0; c < 2; ++c) std::fill(dl_[c].begin(), dl_[c].end(), 0.f);
-        w_ = 0;
+        w_ = 0; monitorHop_ = 0;
         wet_ = 0.f; active_ = false;
         resetShifter();
         lastHz_.store(0.f); lastRatio_.store(1.f);
     }
 
     void setHold(bool on) { hold_.store(on, std::memory_order_relaxed); }
+    // Control thread: when on, bypass also estimates pitch (every kMonitorDiv hops)
+    // and publishes it via lastDetectedHz(). Output stays untouched.
+    void setMonitor(bool on) { monitor_.store(on, std::memory_order_relaxed); }
     void setScaleMask(uint16_t mask12 = 0xFFF) { mask_.store(mask12 & 0xFFF, std::memory_order_relaxed); }
     void setRetuneMs(float ms) { retuneMs_.store(ms < 0.f ? 0.f : ms, std::memory_order_relaxed); }
 
@@ -215,13 +218,20 @@ public:
         const int nch = channels < channels_ ? channels : channels_;
         const int mask = dlSize_ - 1;
 
-        if (!active_ && !hold) {               // bypass: keep history only
+        if (!active_ && !hold) {               // bypass: keep history (+ optional monitor)
+            const bool monitor = monitor_.load(std::memory_order_relaxed);
             for (int f = 0; f < frames; ++f) {
                 const float* fr = buf + f * channels;
                 for (int c = 0; c < nch; ++c) dl_[c][w_] = fr[c];
                 w_ = (w_ + 1) & mask;
                 det_.push(fr[0]);
+                if (monitor && det_.tick() && ++monitorHop_ >= kMonitorDiv) {
+                    monitorHop_ = 0;
+                    det_.analyze();
+                    lastHz_.store(det_.hz(), std::memory_order_relaxed);   // 0 when unvoiced
+                }
             }
+            if (!monitor) lastHz_.store(0.f, std::memory_order_relaxed);
             return;
         }
         if (!active_) {                        // press: start fresh
@@ -290,6 +300,7 @@ private:
     static constexpr int kTable = 1024;
     static constexpr float kFadeMs = 20.f;
     static constexpr float kMinWsum = 0.1f;
+    static constexpr int kMonitorDiv = 4;      // 4 hops ~= 21 ms @ 48 kHz
 
     void resetShifter() {
         nGrains_ = 0;
@@ -365,8 +376,10 @@ private:
     float ratio_ = 1.f, targetRatio_ = 1.f;
     float wet_ = 0.f, fadeStep_ = 1.f / 960.f;
     bool active_ = false;
+    int monitorHop_ = 0;
 
     std::atomic<bool> hold_{false};
+    std::atomic<bool> monitor_{false};
     std::atomic<uint16_t> mask_{0xFFF};
     std::atomic<float> retuneMs_{5.f};
     std::atomic<float> lastHz_{0.f}, lastRatio_{1.f};
