@@ -97,3 +97,28 @@ in tearDown (expose a @visibleForTesting reset). Surviving mutations to kill: _e
 pending (:165), token reset in _endBuy (:101), _buyInFlight guards (:120,:122,:186,:189), stream error
 while pending (:51), waiter identity (:207), _restoreWaiter in init gate (:35), restore awaiting init
 (:127), !Ads.enabled in buy (:112), unspecified-state mapping (:275).
+
+# Round 4 (1ee9868) — R1-R7 and rounds 1-2 hold; money/entitlement safe on late results
+# (late purchase still granted + acked, no double charge). Two defects remain; fix both.
+
+S1. [Medium-High] lib/purchases.dart:97-101,213-218,328-330,341-358,52-53 — attribution (`_order`) is
+    the same object as the UI lock, and every new exit (2-min sheet timer, 24 h expiry, resume
+    re-query) drops both. Reproduced: >2 min checkout (adding a card/3DS) then pay ->
+    iap_start, iap_fail{timeout}, iap_restore (no iap_success); slow then cancel -> no iap_cancel;
+    Play pending paid after 24 h -> iap_restore; iOS Ask to Buy deferred after 2 min -> no marker
+    written -> after relaunch state ready -> second buy() -> duplicate parent request (R2 again).
+    Fix: separate the UI lock from the attempt record. On timeout release the lock but keep a
+    persisted attempt with its start time; attribute a later purchased/pending to it by comparing
+    purchase time (Android billingClientPurchase.purchaseTime, iOS transactionDate) to the start
+    time. Do not log terminal iap_fail{timeout} while the sheet may still be open. A deferred iOS
+    order must always write the pending marker.
+S2. [Medium, regression] :192, 278-283 — buy goes through runWithClientNonRetryable and every query is
+    gated on isAvailable() (also non-retryable), so after a failed startConnection or a dropped
+    connection nothing reconnects until process restart. Reproduced: setup fails at launch then
+    clears -> init()/restore() 'error' forever; drop after listing -> every buy() logs
+    iap_fail{serviceDisconnected}, no sheet, 0 reconnects.
+    Fix: launchBillingFlow via runWithClient (keep the _order guard and 10 s timeout); when
+    isAvailable() is false on Android make one time-bounded retryable call before 'error'.
+Also: cap marker `expires` to now+24h when read (clock moved back / corrupted value blocks buy());
+use wall-clock (persisted start time) for the 24 h exit, not only an in-process timer.
+Tests for S1/S2 and the cap must fail when the fix is removed.
