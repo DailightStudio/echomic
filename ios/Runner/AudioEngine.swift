@@ -280,6 +280,12 @@ final class AudioEngine: NSObject {
     /// Momentary auto-tune: atomic flag, the C++ side crossfades over 20 ms.
     func setAutotuneHold(_ on: Bool) { pc_set_hold(tuner, on) }
 
+    /// Bypass pitch estimation for the UI tuner (output untouched). Atomic flag.
+    func setPitchMonitor(_ on: Bool) { pc_set_monitor(tuner, on) }
+
+    /// Last detected Hz (0 = unvoiced). Atomic read, safe from the main thread.
+    var pitchHz: Float { pc_last_hz(tuner) }
+
     deinit { pc_destroy(tuner) }
 
     func setSpeakerAec(_ auto: Bool) {

@@ -99,6 +99,10 @@ final class AudioEnginePlugin: NSObject {
             let on = (call.arguments as? [String: Any])?["on"] as? Bool ?? false
             engine.setAutotuneHold(on)
             result(nil)
+        case "setPitchMonitor":
+            let on = (call.arguments as? [String: Any])?["on"] as? Bool ?? false
+            engine.setPitchMonitor(on)
+            result(nil)
         case "recordingsDir":
             if let dir = recordingsDir() {
                 result(dir.path)
@@ -194,7 +198,7 @@ final class AudioEnginePlugin: NSObject {
             }
             // 레벨 이벤트 (Float -> Double: StandardMessageCodec 는 Double 만 직렬화)
             if running {
-                sink(["type": "level", "rms": Double(self.engine.currentRMSLevel)])
+                sink(["type": "level", "rms": Double(self.engine.currentRMSLevel), "hz": Double(self.engine.pitchHz)])
             }
             // 녹음 상태 변화: engine stops it on its own (cap, engine stop)
             let recording = self.engine.isRecording

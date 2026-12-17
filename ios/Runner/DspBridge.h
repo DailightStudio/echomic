@@ -20,6 +20,8 @@ void pc_prepare(PitchCorrectorHandle* _Nonnull h, float sampleRate, int channels
 void pc_reset(PitchCorrectorHandle* _Nonnull h);
 // Any thread (atomic).
 void pc_set_hold(PitchCorrectorHandle* _Nonnull h, bool on);
+void pc_set_monitor(PitchCorrectorHandle* _Nonnull h, bool on);
+float pc_last_hz(const PitchCorrectorHandle* _Nonnull h);
 // Render thread: interleaved in-place, no allocation/locking.
 void pc_process(PitchCorrectorHandle* _Nonnull h, float* _Nonnull buf, int frames, int channels);
 

@@ -19,6 +19,10 @@ void pc_reset(PitchCorrectorHandle* h) { h->pc.reset(); }
 
 void pc_set_hold(PitchCorrectorHandle* h, bool on) { h->pc.setHold(on); }
 
+void pc_set_monitor(PitchCorrectorHandle* h, bool on) { h->pc.setMonitor(on); }
+
+float pc_last_hz(const PitchCorrectorHandle* h) { return h->pc.lastDetectedHz(); }
+
 void pc_process(PitchCorrectorHandle* h, float* buf, int frames, int channels) {
     h->pc.process(buf, frames, channels);
 }
