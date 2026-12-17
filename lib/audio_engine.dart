@@ -16,7 +16,8 @@ class AudioEngine {
       EventChannel('com.dailightstudio.echomic/events');
 
   /// Stream of native audio events. Emits level updates (`{'type': 'level',
-  /// 'rms': <linear RMS>}`) roughly every 50 ms while running, state
+  /// 'rms': <linear RMS>, 'hz': <input pitch in Hz, 0 = unvoiced/monitor off>}`)
+  /// roughly every 50 ms while running, state
   /// changes (`{'type': 'state', 'running': false, 'reason': 'unplug' |
   /// 'interruption'}`, reason absent when unknown) when the engine stops
   /// unexpectedly, and route changes (`{'type': 'route', ...}` with the same
@@ -108,6 +109,11 @@ class AudioEngine {
   Future<void> setAutotuneHold(bool on) async {
     await _channel.invokeMethod<void>('setAutotuneHold', {'on': on});
   }
+
+  /// Pitch estimation for the on-screen tuner. While on, `level` events carry
+  /// `'hz'` (0 = unvoiced/silent). Costs a little CPU; turn off when hidden.
+  Future<void> setPitchMonitor(bool on) =>
+      _channel.invokeMethod<void>('setPitchMonitor', {'on': on});
 
   /// Folder (app-private) where the native engine writes recordings.
   Future<String> recordingsDir() async {

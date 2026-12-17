@@ -134,6 +134,18 @@ Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeSetAutotuneHold(
     if (gEngine) gEngine->setAutotuneHold(on == JNI_TRUE);
 }
 
+JNIEXPORT void JNICALL
+Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeSetPitchMonitor(
+    JNIEnv * /*env*/, jobject /*thiz*/, jboolean on) {
+    if (gEngine) gEngine->setPitchMonitor(on == JNI_TRUE);
+}
+
+JNIEXPORT jfloat JNICALL
+Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeGetPitchHz(
+    JNIEnv * /*env*/, jobject /*thiz*/) {
+    return gEngine ? static_cast<jfloat>(gEngine->getPitchHz()) : 0.0f;
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeIsSpeakerAecActive(
     JNIEnv * /*env*/, jobject /*thiz*/) {

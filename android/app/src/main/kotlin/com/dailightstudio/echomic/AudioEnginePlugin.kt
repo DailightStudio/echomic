@@ -178,6 +178,10 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
                 nativeSetAutotuneHold(call.argument<Boolean>("on") ?: false)
                 result.success(null)
             }
+            "setPitchMonitor" -> {
+                nativeSetPitchMonitor(call.argument<Boolean>("on") ?: false)
+                result.success(null)
+            }
             "recordingsDir" -> result.success(recordingsDir().absolutePath)
             "startRecording" -> {
                 val dir = recordingsDir()
@@ -220,7 +224,13 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
                 // 레벨 이벤트
                 if (running) {
                     val rms = nativeGetRmsLevel()
-                    sink.success(mapOf("type" to "level", "rms" to rms.toDouble()))
+                    sink.success(
+                        mapOf(
+                            "type" to "level",
+                            "rms" to rms.toDouble(),
+                            "hz" to nativeGetPitchHz().toDouble(),
+                        )
+                    )
                 }
                 // 녹음 상태 변화: native stops it on its own (cap, engine stop)
                 val recording = nativeIsRecording()
@@ -383,6 +393,8 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
     private external fun nativeSetFrequencyShift(enabled: Boolean)
     private external fun nativeSetSpeakerAec(on: Boolean)
     private external fun nativeSetAutotuneHold(on: Boolean)
+    private external fun nativeSetPitchMonitor(on: Boolean)
+    private external fun nativeGetPitchHz(): Float
     private external fun nativeIsSpeakerAecActive(): Boolean
     private external fun nativeStartRecording(path: String, maxSeconds: Int): Boolean
     private external fun nativeStopRecording()

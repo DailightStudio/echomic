@@ -58,6 +58,7 @@ public:
     void setEQBand(int band, float gainDb)   { eq_.setBandGain(band, gainDb); }
     void setFrequencyShiftEnabled(bool en)   { freqShifter_.enabled.store(en); }
     void setAutotuneHold(bool on)            { tuner_.setHold(on); }
+    void setPitchMonitor(bool on)            { tuner_.setMonitor(on); }
     // Records the post-limiter output to a WAV at `path`. Ends on
     // stopRecording(), maxSeconds, or any closeStreams() (reason "engine").
     bool startRecording(const char *path, int maxSeconds);
@@ -70,6 +71,7 @@ public:
     void setSpeakerAecDesired(bool on);
     bool isSpeakerAecActive() const   { return speakerAecActive_.load(); }
     float getRmsLevel() const         { return rmsLevel_.load(); }
+    float getPitchHz() const          { return tuner_.lastDetectedHz(); }
     bool isRunning() const            { return running_.load(); }
     // Mic -> callback -> speaker round-trip estimate in ms (input + output
     // stream latency as Oboe reports them); < 0 while not running.
