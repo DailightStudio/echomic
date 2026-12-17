@@ -6,7 +6,8 @@
 //   e cpu      : us per 192-frame block (informational)
 //   f monitor  : hold off + setMonitor(true): bypass stays bit-exact, lastDetectedHz()
 //                tracks 226 Hz / a melody, reads 0 on silence and when monitor is off,
-//                worst block < 25 % of the real-time budget
+//                monitor-on minus monitor-off block cost (per-block min over repeats,
+//                jitter-free) averages < MON_CPU_FRAC of the real-time budget
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -16,6 +17,9 @@
 #include "pitch_corrector.h"
 
 static const int SR = 48000, BLOCK = 192;
+// Monitor analysis (every kMonitorDiv=4 hops) measures ~19 us/block on the emulator; kMonitorDiv=1
+// would be ~76. 1 % of the budget (40 us) sits between and is far under any real-time risk.
+static const double MON_CPU_FRAC = 0.01;
 
 // Sung vowel (copy of sim.cpp Voice + base pitch and envelope switch).
 struct Voice {
@@ -192,6 +196,28 @@ static std::vector<float> makeVoice(Voice v, double seconds) {
     return x;
 }
 
+// Cost of the monitor analysis alone: run the same voice with monitor off and on `reps` times;
+// the per-block minimum over repeats drops emulator scheduler jitter (blocks are deterministic),
+// so on_min - off_min is what det_.analyze() adds to each block. mean = amortised us/block,
+// worst = most expensive block.
+static void monitorCost(double* mean, double* worst) {
+    const int reps = 9;
+    auto x = makeVoice(Voice(0.5f, 0.01, true, 220.0, true), 4.0);
+    std::vector<double> mn[2];
+    for (int on = 0; on < 2; ++on)
+        for (int r = 0; r < reps; ++r) {
+            std::vector<double> t; runMonitor(x, nullptr, &t, on);
+            if (mn[on].empty()) mn[on] = t;
+            else for (size_t k = 0; k < t.size(); ++k) mn[on][k] = std::min(mn[on][k], t[k]);
+        }
+    *mean = 0; *worst = 0;
+    for (size_t k = 0; k < mn[0].size(); ++k) {
+        double d = std::max(0.0, mn[1][k] - mn[0][k]);
+        *mean += d; *worst = std::max(*worst, d);
+    }
+    *mean /= mn[0].size();
+}
+
 static void testMonitor(double* us, double* usP99, double* usMax) {
     // bypass-exact with monitor on (voice, so analyze() really runs)
     {
@@ -264,8 +290,12 @@ int main() {
     testLatency();
     double musUs = 0, musP99 = 0, musMax = 0;
     testMonitor(&musUs, &musP99, &musMax);
-    report(musP99 < 0.25 * 1e6 * BLOCK / SR, "mon-cpu", "monitor p99 block %.1f us (need < 25%% of budget, avg %.1f us)",
-           musP99, musUs);
+    double monMean = 0, monWorst = 0;
+    monitorCost(&monMean, &monWorst);
+    const double budget = 1e6 * BLOCK / SR;
+    report(monMean < MON_CPU_FRAC * budget, "mon-cpu", "monitor analysis adds %.1f us/block avg (need < %.0f us)",
+           monMean, MON_CPU_FRAC * budget);
+    printf("INFO cpu       monitor analysis worst block +%.1f us\n", monWorst);
     printf("INFO cpu       hold on: %.1f us avg, %.1f us max per %d-frame block (budget %.0f us)\n",
            us, usMax, BLOCK, 1e6 * BLOCK / SR);
     printf("INFO cpu       bypass+monitor: %.1f us avg, %.1f us p99, %.1f us max per %d-frame block\n",
