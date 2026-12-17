@@ -1,11 +1,12 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:in_app_purchase/in_app_purchase.dart';
 import 'package:in_app_purchase_android/billing_client_wrappers.dart';
 import 'package:in_app_purchase_android/in_app_purchase_android.dart';
+import 'package:in_app_purchase_platform_interface/in_app_purchase_platform_interface.dart'
+    show InAppPurchasePlatform;
 
 import 'ads.dart';
 import 'analytics.dart';
@@ -19,36 +20,61 @@ class Purchases {
   static final state = ValueNotifier(StoreState.loading);
   static ProductDetails? product;
   static Future<void>? _initialization;
+  static StreamSubscription<List<PurchaseDetails>>? _subscription;
   static Completer<String>? _restoreWaiter;
+  static final _acknowledgments = <String, Future<void>>{};
 
-  static Future<void> init() => _initialization ??= _init();
+  /// Also called on resume to recover from offline startup or a lapsed order.
+  static Future<void> init() {
+    if (_initialization != null) return _initialization!;
+    if (state.value == StoreState.ready ||
+        state.value == StoreState.busy ||
+        _restoreWaiter != null) return Future.value();
+    return _initialization = _init().whenComplete(() {
+      _initialization = null;
+    });
+  }
 
-  static Future<void> _init() async {
+  static void _listen(InAppPurchase store) {
+    _subscription ??= store.purchaseStream.listen((updates) {
+      if (updates.isEmpty) _signalRestore('none');
+      for (final purchase in updates) {
+        unawaited(handle(purchase));
+      }
+    }, onError: (Object error) {
+      if (_restoreWaiter != null) {
+        _signalRestore('error');
+      } else if (state.value == StoreState.busy ||
+          state.value == StoreState.pending) {
+        _buyFailed(_errorCode(error));
+      }
+    });
+  }
+
+  static Future<void> _loadProduct(InAppPurchase store) async {
+    if (product != null) return;
     try {
-      final store = InAppPurchase.instance;
-      // Keep listening for the lifetime of the app, including during startup.
-      store.purchaseStream.listen((updates) {
-        if (updates.isEmpty && Platform.isAndroid) _signalRestore('none');
-        for (final purchase in updates) {
-          unawaited(handle(purchase));
-        }
-      }, onError: (Object error) {
-        if (_restoreWaiter != null) {
-          _signalRestore('error');
-        } else if (state.value == StoreState.busy ||
-            state.value == StoreState.pending) {
-          _buyFailed(_errorCode(error));
-        }
-      });
-      if (!await store.isAvailable()) return;
       final response = await store.queryProductDetails({productId});
       if (response.error == null) {
         product =
             response.productDetails.where((p) => p.id == productId).firstOrNull;
       }
-      if (Platform.isAndroid &&
-          Ads.enabled &&
-          state.value != StoreState.pending) {
+    } catch (e) {
+      // Restoring an existing purchase does not require a product listing.
+      debugPrint('product query failed: $e');
+    }
+  }
+
+  static Future<void> _init() async {
+    if (state.value != StoreState.pending) state.value = StoreState.loading;
+    try {
+      final store = InAppPurchase.instance;
+      _listen(store);
+      if (!await store.isAvailable()) return;
+      await _loadProduct(store);
+      // Even entitled Play users may have an unacknowledged purchase.
+      if (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS) {
         await _restore(launch: true);
       }
     } catch (e) {
@@ -87,26 +113,40 @@ class Purchases {
     }
   }
 
-  static Future<String> restore() => _restore(launch: false);
+  static Future<String> restore() async {
+    if (_initialization != null) await _initialization;
+    return _restore(launch: false);
+  }
 
   static Future<String> _restore({required bool launch}) async {
-    if (!launch && state.value != StoreState.ready) return 'error';
+    if (_restoreWaiter != null || state.value == StoreState.busy) {
+      return 'error';
+    }
+    final wasPending = state.value == StoreState.pending;
     // The stream can deliver the restored transaction before the call returns.
     final waiter = Completer<String>();
     _restoreWaiter = waiter;
     state.value = StoreState.busy;
-    String result;
+    var result = 'error';
     try {
-      await InAppPurchase.instance.restorePurchases();
+      final store = InAppPurchase.instance;
+      if (!launch) {
+        _listen(store);
+        await _loadProduct(store);
+      }
+      await store.restorePurchases();
       result = await waiter.future.timeout(
         const Duration(seconds: 5),
         onTimeout: () => 'none',
       );
     } catch (e) {
-      result = 'error';
+      debugPrint('store restore failed: $e');
     } finally {
       _restoreWaiter = null;
-      if (state.value == StoreState.busy) state.value = _idle;
+      if (state.value == StoreState.busy) {
+        state.value =
+            wasPending && result == 'error' ? StoreState.pending : _idle;
+      }
     }
     if (!launch || result == 'restored') {
       Analytics.iapRestore(result, launch ? 'launch' : 'button');
@@ -134,10 +174,17 @@ class Purchases {
     final waiter = _restoreWaiter;
     if (status == PurchaseStatus.purchased ||
         status == PurchaseStatus.restored) {
+      final purchasedHere = status == PurchaseStatus.purchased &&
+          state.value == StoreState.busy &&
+          waiter == null &&
+          Ads.enabled;
       await Ads.grantRemoveAds();
-      if (status == PurchaseStatus.purchased) Analytics.iapSuccess();
-      if (status == PurchaseStatus.restored && waiter == _restoreWaiter) {
+      if (purchasedHere) {
+        Analytics.iapSuccess();
+      } else if (waiter != null && waiter == _restoreWaiter) {
         _signalRestore('restored');
+      } else if (status == PurchaseStatus.purchased) {
+        Analytics.iapRestore('restored', 'launch');
       }
     } else {
       if (status == PurchaseStatus.canceled) {
@@ -150,6 +197,37 @@ class Purchases {
     if (state.value == StoreState.pending ||
         (state.value == StoreState.busy && _restoreWaiter == null)) {
       state.value = _idle;
+    }
+  }
+
+  static Future<void> _complete(PurchaseDetails purchase) async {
+    final platform = InAppPurchasePlatform.instance;
+    if (purchase is GooglePlayPurchaseDetails &&
+        platform is InAppPurchaseAndroidPlatform) {
+      final token = purchase.billingClientPurchase.purchaseToken;
+      // A live update and a restore can deliver the same order concurrently.
+      await (_acknowledgments[token] ??=
+          _acknowledge(platform, purchase).whenComplete(() {
+        _acknowledgments.remove(token);
+      }));
+    } else {
+      await platform.completePurchase(purchase);
+    }
+  }
+
+  // The generic API discards Play's non-throwing billing result. Retry here,
+  // then let the next launch query recover any order still outstanding.
+  static Future<void> _acknowledge(InAppPurchaseAndroidPlatform platform,
+      GooglePlayPurchaseDetails purchase) async {
+    for (var attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) await Future<void>.delayed(Duration(seconds: attempt));
+      try {
+        final result = await platform.completePurchase(purchase);
+        if (result.responseCode == BillingResponse.ok) return;
+        debugPrint('Play acknowledgment failed: ${result.responseCode}');
+      } catch (e) {
+        debugPrint('Play acknowledgment failed: $e');
+      }
     }
   }
 
@@ -178,7 +256,7 @@ class Purchases {
     } finally {
       if (purchase.pendingCompletePurchase) {
         try {
-          await (complete ?? InAppPurchase.instance.completePurchase)(purchase);
+          await (complete ?? _complete)(purchase);
         } catch (e) {
           debugPrint('complete purchase failed: $e');
         }

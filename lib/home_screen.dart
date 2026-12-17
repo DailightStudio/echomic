@@ -15,6 +15,7 @@ import 'analytics.dart';
 import 'audio_engine.dart';
 import 'echo_session.dart';
 import 'engagement.dart';
+import 'purchases.dart';
 import 'recordings_screen.dart';
 import 'reminder.dart';
 import 'ui_colors.dart';
@@ -243,7 +244,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) Reminder.cancelIfReturned();
+    if (state == AppLifecycleState.resumed) {
+      Reminder.cancelIfReturned();
+      Purchases.init();
+    }
   }
 
   @override

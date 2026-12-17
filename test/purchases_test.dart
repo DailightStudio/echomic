@@ -10,11 +10,18 @@ import 'package:in_app_purchase_android/in_app_purchase_android.dart';
 import 'package:in_app_purchase_platform_interface/in_app_purchase_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-class _Store extends InAppPurchasePlatform {
+class _Store extends InAppPurchasePlatform
+    implements InAppPurchaseAndroidPlatform {
   final updates = StreamController<List<PurchaseDetails>>.broadcast();
   int subscriptions = 0;
   int starts = 0;
   bool canStart = true;
+  bool available = true;
+  bool listingFails = false;
+  int queries = 0;
+  int restores = 0;
+  final acknowledgments = <PurchaseDetails>[];
+  final responses = <BillingResponse>[];
   Future<void> Function()? onRestore;
 
   @override
@@ -24,10 +31,28 @@ class _Store extends InAppPurchasePlatform {
   }
 
   @override
-  Future<bool> isAvailable() async => true;
+  Future<bool> isAvailable() async => available;
+
+  @override
+  BillingClientManager get billingClientManager => throw UnimplementedError();
+
+  @override
+  Future<String> getCountryCode() => throw UnimplementedError();
+
+  @override
+  Future<BillingResultWrapper> completePurchase(
+      PurchaseDetails purchase) async {
+    acknowledgments.add(purchase);
+    return BillingResultWrapper(
+      responseCode:
+          responses.isEmpty ? BillingResponse.ok : responses.removeAt(0),
+    );
+  }
 
   @override
   Future<ProductDetailsResponse> queryProductDetails(Set<String> ids) async {
+    queries++;
+    if (listingFails) throw StateError('listing offline');
     return ProductDetailsResponse(
       productDetails: [
         ProductDetails(
@@ -52,6 +77,7 @@ class _Store extends InAppPurchasePlatform {
 
   @override
   Future<void> restorePurchases({String? applicationUserName}) async {
+    restores++;
     await onRestore?.call();
   }
 }
@@ -73,12 +99,30 @@ PurchaseDetails _purchase(
   )..pendingCompletePurchase = needsCompletion;
 }
 
+GooglePlayPurchaseDetails _playRestore(PurchaseStateWrapper state) {
+  final order = PurchaseWrapper(
+    orderId: '',
+    packageName: 'echomic',
+    purchaseTime: 0,
+    purchaseToken: 'test-token',
+    signature: '',
+    products: const [Purchases.productId],
+    isAutoRenewing: false,
+    originalJson: '',
+    isAcknowledged: false,
+    purchaseState: state,
+  );
+  return GooglePlayPurchaseDetails.fromPurchase(order).single
+    ..status = PurchaseStatus.restored;
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final store = _Store();
   final events = <String>[];
   final params = <Map<String, Object>>[];
   final completed = <PurchaseDetails>[];
+  late ProductDetails product;
 
   Future<void> handle(PurchaseDetails purchase) => Purchases.handle(
         purchase,
@@ -94,6 +138,7 @@ void main() {
     expect(store.subscriptions, 1);
     expect(Purchases.state.value, StoreState.ready);
     expect(Purchases.product?.price, '₩4,400');
+    product = Purchases.product!;
   });
 
   tearDownAll(store.updates.close);
@@ -105,6 +150,12 @@ void main() {
     completed.clear();
     store.starts = 0;
     store.canStart = true;
+    store.available = true;
+    store.listingFails = false;
+    store.queries = 0;
+    store.restores = 0;
+    store.acknowledgments.clear();
+    store.responses.clear();
     store.onRestore = null;
     Analytics.logTap = (name, values) {
       events.add(name);
@@ -113,9 +164,164 @@ void main() {
   });
 
   tearDown(() {
+    debugDefaultTargetPlatformOverride = null;
     Analytics.logTap = null;
     Ads.removed.value = false;
+    Purchases.product = product;
     Purchases.state.value = StoreState.ready;
+  });
+
+  Future<void> launch(TargetPlatform platform) async {
+    Purchases.product = null;
+    Purchases.state.value = StoreState.loading;
+    debugDefaultTargetPlatformOverride = platform;
+    try {
+      await Purchases.init();
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  }
+
+  test('Android launch completes a paid order even after entitlement was saved',
+      () async {
+    Ads.removed.value = true;
+    final order = _playRestore(PurchaseStateWrapper.purchased);
+    store.onRestore = () async => store.updates.add([order]);
+    await launch(TargetPlatform.android);
+    await Future<void>.delayed(Duration.zero);
+    expect(store.restores, 1);
+    expect(store.acknowledgments, [order]);
+    expect(Ads.enabled, isFalse);
+    expect(store.subscriptions, 1);
+  });
+
+  testWidgets('Play retries non-OK acknowledgments and stops at OK',
+      (tester) async {
+    final order = _playRestore(PurchaseStateWrapper.purchased);
+    store.responses.addAll([BillingResponse.networkError, BillingResponse.ok]);
+    final completion = Purchases.handle(order);
+    await tester.pump();
+    expect(store.acknowledgments, [order]);
+    await tester.pump(const Duration(seconds: 1));
+    expect(store.acknowledgments, [order, order]);
+    await tester.pump(const Duration(seconds: 3));
+    await completion;
+    expect(store.acknowledgments, hasLength(2));
+  });
+
+  testWidgets('concurrent Play deliveries share one bounded retry sequence',
+      (tester) async {
+    final order = _playRestore(PurchaseStateWrapper.purchased);
+    store.responses.addAll(List.filled(3, BillingResponse.serviceUnavailable));
+    final deliveries = Future.wait([
+      Purchases.handle(order),
+      Purchases.handle(order),
+    ]);
+    await tester.pump();
+    expect(store.acknowledgments, hasLength(1));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 2));
+    await deliveries;
+    expect(store.acknowledgments, hasLength(3));
+    // Later delivery of the unacknowledged order must be able to try again.
+    await Purchases.handle(order);
+    expect(store.acknowledgments, hasLength(4));
+  });
+
+  test('offline launch can restore after reconnecting without a restart',
+      () async {
+    store.available = false;
+    await launch(TargetPlatform.android);
+    expect(Purchases.state.value, StoreState.unavailable);
+    store.available = true;
+    store.onRestore = () async {
+      store.updates
+          .add([_purchase(PurchaseStatus.restored, needsCompletion: false)]);
+    };
+    expect(await Purchases.restore(), 'restored');
+    expect(store.queries, 1);
+    expect(Purchases.state.value, StoreState.ready);
+    expect(Ads.enabled, isFalse);
+  });
+
+  test('product lookup failures do not block restore or later init', () async {
+    store.listingFails = true;
+    store.onRestore = () async => store.updates.add([]);
+    await launch(TargetPlatform.android);
+    expect(Purchases.state.value, StoreState.unavailable);
+    expect(store.restores, 1);
+    expect(await Purchases.restore(), 'none');
+    expect(store.restores, 2);
+    store.listingFails = false;
+    await Purchases.init();
+    expect(Purchases.state.value, StoreState.ready);
+    expect(Purchases.product?.id, Purchases.productId);
+    expect(store.subscriptions, 1);
+  });
+
+  test('empty restore clears a lapsed pending order and permits a new buy',
+      () async {
+    await handle(_playRestore(PurchaseStateWrapper.pending));
+    store.onRestore = () async => store.updates.add([]);
+    expect(await Purchases.restore(), 'none');
+    expect(Purchases.state.value, StoreState.ready);
+    await Purchases.buy();
+    expect(store.starts, 1);
+  });
+
+  test('a failed recheck keeps the pending order until the next resume',
+      () async {
+    await handle(_playRestore(PurchaseStateWrapper.pending));
+    store.onRestore = () async => store.updates.addError(StateError('offline'));
+    expect(await Purchases.restore(), 'error');
+    expect(Purchases.state.value, StoreState.pending);
+    store.onRestore = () async => store.updates.add([]);
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    await Purchases.init();
+    expect(Purchases.state.value, StoreState.ready);
+    expect(store.subscriptions, 1);
+  });
+
+  test('iOS launch silently restores and logs the launch trigger', () async {
+    store.onRestore = () async {
+      store.updates
+          .add([_purchase(PurchaseStatus.restored, needsCompletion: false)]);
+    };
+    await launch(TargetPlatform.iOS);
+    expect(store.restores, 1);
+    expect(Ads.enabled, isFalse);
+    expect(events, ['iap_restore']);
+    expect(params.single,
+        {'restore_result': 'restored', 'restore_trigger': 'launch'});
+  });
+
+  test('empty iOS restore returns without the five-second fallback', () async {
+    store.onRestore = () async => store.updates.add([]);
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    await Purchases.restore().timeout(const Duration(seconds: 1));
+    expect(
+        params.single, {'restore_result': 'none', 'restore_trigger': 'button'});
+  });
+
+  test('a replayed purchase is attributed to restore instead of a sale',
+      () async {
+    await handle(_purchase(PurchaseStatus.purchased));
+    expect(Ads.enabled, isFalse);
+    expect(events, ['iap_restore']);
+    expect(params.single,
+        {'restore_result': 'restored', 'restore_trigger': 'launch'});
+  });
+
+  test('a purchased update during button restore counts only that restore',
+      () async {
+    store.onRestore = () async {
+      store.updates
+          .add([_purchase(PurchaseStatus.purchased, needsCompletion: false)]);
+    };
+    expect(await Purchases.restore(), 'restored');
+    expect(events, ['iap_restore']);
+    expect(params.single,
+        {'restore_result': 'restored', 'restore_trigger': 'button'});
   });
 
   test('one purchase at a time, grant and complete exactly once', () async {
@@ -175,20 +381,7 @@ void main() {
   });
 
   test('unpaid Play orders returned by restore stay pending', () async {
-    const order = PurchaseWrapper(
-      orderId: '',
-      packageName: 'echomic',
-      purchaseTime: 0,
-      purchaseToken: 'pending',
-      signature: '',
-      products: [Purchases.productId],
-      isAutoRenewing: false,
-      originalJson: '',
-      isAcknowledged: false,
-      purchaseState: PurchaseStateWrapper.pending,
-    );
-    final purchase = GooglePlayPurchaseDetails.fromPurchase(order).single
-      ..status = PurchaseStatus.restored;
+    final purchase = _playRestore(PurchaseStateWrapper.pending);
     await handle(purchase);
     expect(Ads.enabled, isTrue);
     expect(Purchases.state.value, StoreState.pending);
