@@ -17,6 +17,7 @@ import 'echo_session.dart';
 import 'engagement.dart';
 import 'purchases.dart';
 import 'recordings_screen.dart';
+import 'remove_ads_sheet.dart';
 import 'reminder.dart';
 import 'ui_colors.dart';
 
@@ -687,6 +688,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         title: const Text('에코마이크'),
         centerTitle: true,
         actions: [
+          ValueListenableBuilder<bool>(
+            valueListenable: Ads.removed,
+            builder: (_, removed, __) => removed
+                ? const SizedBox.shrink()
+                : IconButton(
+                    icon: const Icon(Icons.block),
+                    tooltip: '광고 제거',
+                    onPressed:
+                        _running ? null : () => showRemoveAdsSheet(context),
+                  ),
+          ),
           IconButton(
             icon: const Icon(Icons.library_music),
             tooltip: '녹음 목록',
