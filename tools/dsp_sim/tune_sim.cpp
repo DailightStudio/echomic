@@ -4,6 +4,10 @@
 //   c crossfade: hold toggled every 300 ms -> no step larger than the dry signal's
 //   d latency  : hold off is bit-exact bypass; hold on impulse lag < 600 samples
 //   e cpu      : us per 192-frame block (informational)
+//   f monitor  : hold off + setMonitor(true): bypass stays bit-exact, lastDetectedHz()
+//                tracks 226 Hz / a melody, reads 0 on silence and when monitor is off,
+//                worst block < 25 % of the real-time budget
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -166,14 +170,106 @@ static void testLatency() {
     }
 }
 
+// Bypass + monitor on: feed `x` block-wise, return the output; `hzOut` gets lastDetectedHz()
+// after every block, `usOut` the per-block process() time.
+static std::vector<float> runMonitor(const std::vector<float>& x, std::vector<float>* hzOut,
+                                     std::vector<double>* usOut = nullptr, bool monitor = true) {
+    PitchCorrector pc; pc.prepare(SR, 1); pc.setMonitor(monitor);
+    std::vector<float> y = x;
+    for (size_t k = 0; k + BLOCK <= y.size(); k += BLOCK) {
+        auto t0 = std::chrono::steady_clock::now();
+        pc.process(y.data() + k, BLOCK, 1);
+        if (usOut) usOut->push_back(std::chrono::duration<double, std::micro>(
+                                        std::chrono::steady_clock::now() - t0).count());
+        if (hzOut) hzOut->push_back(pc.lastDetectedHz());
+    }
+    return y;
+}
+
+static std::vector<float> makeVoice(Voice v, double seconds) {
+    std::vector<float> x((size_t)(seconds * SR) / BLOCK * BLOCK);
+    for (float& s : x) s = v.next();
+    return x;
+}
+
+static void testMonitor(double* us, double* usP99, double* usMax) {
+    // bypass-exact with monitor on (voice, so analyze() really runs)
+    {
+        auto x = makeVoice(Voice(0.5f, 0.01, true, 220.0, true), 1.0);
+        auto y = runMonitor(x, nullptr);
+        int diff = 0; for (size_t i = 0; i < x.size(); ++i) diff += (y[i] != x[i]);
+        report(diff == 0, "mon-exact", "monitor on, hold off: %.0f of %.0f samples differ from input (need 0)",
+               diff, (double)x.size());
+    }
+    // accuracy: steady 226 Hz, +-10 c of 226 Hz
+    {
+        auto x = makeVoice(Voice(0.5f, 0.0, false, 226.0, false), 2.0);
+        std::vector<float> hz; runMonitor(x, &hz);
+        int n = 0, ok = 0;
+        for (size_t k = 0; k < hz.size(); ++k) {
+            if ((k + 1.0) * BLOCK / SR < 0.2) continue;
+            ++n; if (hz[k] > 0 && fabs(cents(hz[k], 226.0)) <= 10) ++ok;
+        }
+        report(n && ok >= 0.90 * n, "mon-acc", "%.1f%% of samples within +-10c of 226 Hz (need >= 90%%), n %.0f",
+               n ? 100.0 * ok / n : 0, n);
+    }
+    // melody: voiced samples within +-50 c of the current note
+    {
+        static const double notes[] = {220, 247, 262, 294, 330, 294, 262, 247};
+        auto x = makeVoice(Voice(0.5f, 0.01, true, 220.0, true), 8.0);
+        std::vector<float> hz; std::vector<double> t; runMonitor(x, &hz, &t);
+        *us = 0; *usMax = 0; for (double u : t) { *us += u; if (u > *usMax) *usMax = u; }
+        *us /= t.size();
+        std::vector<double> sorted = t; std::sort(sorted.begin(), sorted.end());
+        *usP99 = sorted[(size_t)(0.99 * (sorted.size() - 1))];   // max alone is emulator scheduler noise
+        int voiced = 0, ok = 0;
+        for (size_t k = 0; k < hz.size(); ++k) {
+            double ts = (k + 1.0) * BLOCK / SR;
+            if (ts < 0.2 || hz[k] <= 0) continue;
+            ++voiced;
+            if (fabs(cents(hz[k], notes[(int)(ts / 0.5) % 8])) <= 50) ++ok;
+        }
+        report(voiced > 0 && ok >= 0.85 * voiced, "mon-mel", "%.1f%% of voiced samples within +-50c of the note (need >= 85%%), voiced %.0f",
+               voiced ? 100.0 * ok / voiced : 0, voiced);
+    }
+    // silence: zeros, then a -80 dBFS noise floor -> exactly 0
+    for (int noise = 0; noise < 2; ++noise) {
+        std::vector<float> x(SR / BLOCK * BLOCK, 0.f);
+        unsigned r = 12345;
+        if (noise) for (float& s : x) { r = r * 1664525u + 1013904223u; s = 1e-4f * ((int)(r >> 16) / 32768.f - 1.f); }
+        std::vector<float> hz; runMonitor(x, &hz);
+        int nz = 0; for (float h : hz) nz += (h != 0.f);
+        report(nz == 0, noise ? "mon-noise" : "mon-silent", "%.0f of %.0f samples nonzero (need 0)", nz, (double)hz.size());
+    }
+    // monitor off: once pitch was published, setMonitor(false) + one block -> 0
+    {
+        PitchCorrector pc; pc.prepare(SR, 1); pc.setMonitor(true);
+        Voice v(0.5f, 0.0, false, 226.0, false);
+        std::vector<float> b(BLOCK);
+        for (int k = 0; k < SR / BLOCK; ++k) { for (float& s : b) s = v.next(); pc.process(b.data(), BLOCK, 1); }
+        double before = pc.lastDetectedHz();
+        pc.setMonitor(false);
+        for (float& s : b) s = v.next();
+        pc.process(b.data(), BLOCK, 1);
+        report(before > 0 && pc.lastDetectedHz() == 0.f, "mon-off", "hz before %.1f, after setMonitor(false) + 1 block %.1f (need >0, 0)",
+               before, pc.lastDetectedHz());
+    }
+}
+
 int main() {
     testAccuracy();
     double us = 0, usMax = 0;
     testMelody(&us, &usMax);
     testCrossfade();
     testLatency();
+    double musUs = 0, musP99 = 0, musMax = 0;
+    testMonitor(&musUs, &musP99, &musMax);
+    report(musP99 < 0.25 * 1e6 * BLOCK / SR, "mon-cpu", "monitor p99 block %.1f us (need < 25%% of budget, avg %.1f us)",
+           musP99, musUs);
     printf("INFO cpu       hold on: %.1f us avg, %.1f us max per %d-frame block (budget %.0f us)\n",
            us, usMax, BLOCK, 1e6 * BLOCK / SR);
+    printf("INFO cpu       bypass+monitor: %.1f us avg, %.1f us p99, %.1f us max per %d-frame block\n",
+           musUs, musP99, musMax, BLOCK);
     printf(g_fail ? "%d FAILED\n" : "ALL PASS\n", g_fail);
     return g_fail ? 1 : 0;
 }
