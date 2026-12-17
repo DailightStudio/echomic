@@ -22,6 +22,9 @@ class Purchases {
   static Future<void>? _initialization;
   static StreamSubscription<List<PurchaseDetails>>? _subscription;
   static Completer<String>? _restoreWaiter;
+  // A pending payment can finish while a resume query owns the busy state.
+  static bool _buyInFlight = false;
+  static String? _pendingPlayToken;
   static final _acknowledgments = <String, Future<void>>{};
 
   /// Also called on resume to recover from offline startup or a lapsed order.
@@ -93,7 +96,13 @@ class Purchases {
     return 'unknown';
   }
 
+  static void _endBuy() {
+    _buyInFlight = false;
+    _pendingPlayToken = null;
+  }
+
   static void _buyFailed(String code) {
+    _endBuy();
     Analytics.iapFail(code);
     state.value = _idle;
   }
@@ -101,15 +110,16 @@ class Purchases {
   static Future<void> buy() async {
     final item = product;
     if (state.value != StoreState.ready || item == null || !Ads.enabled) return;
+    _buyInFlight = true;
     state.value = StoreState.busy;
     Analytics.iapStart();
     try {
       final started = await InAppPurchase.instance.buyNonConsumable(
         purchaseParam: PurchaseParam(productDetails: item),
       );
-      if (!started && state.value == StoreState.busy) _buyFailed('not_started');
+      if (!started && _buyInFlight) _buyFailed('not_started');
     } catch (e) {
-      if (state.value == StoreState.busy) _buyFailed(_errorCode(e));
+      if (_buyInFlight) _buyFailed(_errorCode(e));
     }
   }
 
@@ -123,6 +133,8 @@ class Purchases {
       return 'error';
     }
     final wasPending = state.value == StoreState.pending;
+    final wasBuying = _buyInFlight;
+    final hadAds = Ads.enabled;
     // The stream can deliver the restored transaction before the call returns.
     final waiter = Completer<String>();
     _restoreWaiter = waiter;
@@ -144,11 +156,19 @@ class Purchases {
     } finally {
       _restoreWaiter = null;
       if (state.value == StoreState.busy) {
-        state.value =
-            wasPending && result == 'error' ? StoreState.pending : _idle;
+        // StoreKit omits unapproved Ask to Buy orders from currentEntitlements.
+        final buyFinished = wasBuying && !_buyInFlight;
+        final emptyOnIOS =
+            result == 'none' && defaultTargetPlatform == TargetPlatform.iOS;
+        final stillPending =
+            wasPending && !buyFinished && (emptyOnIOS || result == 'error');
+        if (wasPending && !stillPending) _endBuy();
+        state.value = stillPending ? StoreState.pending : _idle;
       }
     }
-    if (!launch || result == 'restored') {
+    // A local purchase can satisfy a restore waiter. Count the sale only once.
+    if (result == 'purchased') return 'restored';
+    if (!launch || (hadAds && result == 'restored')) {
       Analytics.iapRestore(result, launch ? 'launch' : 'button');
     }
     return result;
@@ -163,27 +183,33 @@ class Purchases {
       PurchaseDetails purchase, PurchaseStatus status) async {
     // Play can omit the product ID when the billing dialog closes without an order.
     final dialogFailure = purchase.productID.isEmpty &&
-        state.value == StoreState.busy &&
-        _restoreWaiter == null &&
+        _buyInFlight &&
         (status == PurchaseStatus.canceled || status == PurchaseStatus.error);
     if (purchase.productID != productId && !dialogFailure) return;
     if (status == PurchaseStatus.pending) {
+      if (_buyInFlight && purchase is GooglePlayPurchaseDetails) {
+        _pendingPlayToken = purchase.billingClientPurchase.purchaseToken;
+      }
       state.value = StoreState.pending;
       return;
     }
     final waiter = _restoreWaiter;
+    // Play labels even a just-paid pending order as restored on re-query.
+    final samePlayOrder = purchase is GooglePlayPurchaseDetails &&
+        purchase.billingClientPurchase.purchaseToken == _pendingPlayToken;
+    final purchasedHere =
+        _buyInFlight && (status == PurchaseStatus.purchased || samePlayOrder);
+    _endBuy();
     if (status == PurchaseStatus.purchased ||
         status == PurchaseStatus.restored) {
-      final purchasedHere = status == PurchaseStatus.purchased &&
-          state.value == StoreState.busy &&
-          waiter == null &&
-          Ads.enabled;
+      final hadAds = Ads.enabled;
       await Ads.grantRemoveAds();
-      if (purchasedHere) {
-        Analytics.iapSuccess();
-      } else if (waiter != null && waiter == _restoreWaiter) {
-        _signalRestore('restored');
-      } else if (status == PurchaseStatus.purchased) {
+      if (purchasedHere) Analytics.iapSuccess();
+      if (waiter != null && waiter == _restoreWaiter) {
+        _signalRestore(purchasedHere ? 'purchased' : 'restored');
+      } else if (!purchasedHere &&
+          hadAds &&
+          status == PurchaseStatus.purchased) {
         Analytics.iapRestore('restored', 'launch');
       }
     } else {

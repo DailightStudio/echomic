@@ -193,6 +193,7 @@ void main() {
     expect(store.acknowledgments, [order]);
     expect(Ads.enabled, isFalse);
     expect(store.subscriptions, 1);
+    expect(events, isEmpty);
   });
 
   testWidgets('Play retries non-OK acknowledgments and stops at OK',
@@ -261,12 +262,15 @@ void main() {
 
   test('empty restore clears a lapsed pending order and permits a new buy',
       () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    await Purchases.buy();
     await handle(_playRestore(PurchaseStateWrapper.pending));
     store.onRestore = () async => store.updates.add([]);
     expect(await Purchases.restore(), 'none');
     expect(Purchases.state.value, StoreState.ready);
     await Purchases.buy();
-    expect(store.starts, 1);
+    expect(store.starts, 2);
+    await handle(_purchase(PurchaseStatus.canceled));
   });
 
   test('a failed recheck keeps the pending order until the next resume',
@@ -310,6 +314,94 @@ void main() {
     expect(events, ['iap_restore']);
     expect(params.single,
         {'restore_result': 'restored', 'restore_trigger': 'launch'});
+  });
+
+  test('a pending local payment is counted as a sale exactly once', () async {
+    await Purchases.buy();
+    await handle(_purchase(PurchaseStatus.pending, needsCompletion: false));
+    expect(Purchases.state.value, StoreState.pending);
+    final paid = _purchase(PurchaseStatus.purchased);
+    await handle(paid);
+    expect(Purchases.state.value, StoreState.ready);
+    expect(Ads.enabled, isFalse);
+    expect(completed, [paid]);
+    await handle(paid);
+    expect(events, ['iap_start', 'iap_success']);
+  });
+
+  test('a purchased update during resume finishes the pending local sale',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    await Purchases.buy();
+    await handle(_purchase(PurchaseStatus.pending, needsCompletion: false));
+    store.onRestore = () async {
+      await handle(_purchase(PurchaseStatus.purchased));
+    };
+    await Purchases.init().timeout(const Duration(seconds: 1));
+    expect(Purchases.state.value, StoreState.ready);
+    expect(events, ['iap_start', 'iap_success']);
+  });
+
+  test('Play re-query matches a paid order to the pending local token',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    await Purchases.buy();
+    await handle(_playRestore(PurchaseStateWrapper.pending));
+    store.onRestore =
+        () => handle(_playRestore(PurchaseStateWrapper.purchased));
+    await Purchases.init();
+    expect(Purchases.state.value, StoreState.ready);
+    expect(events, ['iap_start', 'iap_success']);
+  });
+
+  test('iOS empty resume preserves Ask to Buy and blocks a duplicate request',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    await Purchases.buy();
+    await handle(_purchase(PurchaseStatus.pending, needsCompletion: false));
+    store.onRestore = () async => store.updates.add([]);
+    await Purchases.init();
+    expect(Purchases.state.value, StoreState.pending);
+    await Purchases.buy();
+    expect(store.starts, 1);
+    expect(events, ['iap_start']);
+    await handle(_purchase(PurchaseStatus.purchased));
+    expect(events, ['iap_start', 'iap_success']);
+  });
+
+  for (final status in [PurchaseStatus.canceled, PurchaseStatus.error]) {
+    test('a $status ends the local buy before another device pays', () async {
+      await Purchases.buy();
+      await handle(_purchase(PurchaseStatus.pending, needsCompletion: false));
+      await handle(_purchase(status));
+      await handle(_purchase(PurchaseStatus.purchased));
+      expect(events.last, 'iap_restore');
+      expect(events, isNot(contains('iap_success')));
+    });
+  }
+
+  test('a declined Ask to Buy during resume releases the pending state',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    await Purchases.buy();
+    await handle(_purchase(PurchaseStatus.pending, needsCompletion: false));
+    store.onRestore = () => handle(_purchase(PurchaseStatus.canceled));
+    await Purchases.init();
+    expect(Purchases.state.value, StoreState.ready);
+    expect(events, ['iap_start', 'iap_cancel']);
+  });
+
+  test('an owned iOS launch is silent but a button restore still logs',
+      () async {
+    Ads.removed.value = true;
+    store.onRestore = () => handle(_purchase(PurchaseStatus.restored));
+    await launch(TargetPlatform.iOS);
+    expect(store.restores, 1);
+    expect(events, isEmpty);
+    expect(await Purchases.restore(), 'restored');
+    expect(events, ['iap_restore']);
+    expect(params.single,
+        {'restore_result': 'restored', 'restore_trigger': 'button'});
   });
 
   test('a purchased update during button restore counts only that restore',
