@@ -23,11 +23,14 @@ dependencies:
   in_app_review: ^2.0.12
   flutter_local_notifications: ^22.3.3
   timezone: ^0.11.2
+  in_app_purchase: ^3.3.2
+  in_app_purchase_android: ^0.5.5
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^3.0.0
+  in_app_purchase_platform_interface: ^1.4.1
 
 flutter:
   uses-material-design: true

@@ -128,6 +128,16 @@ class Analytics {
   static void recordingDelete() => _log('recording_delete', {});
   static void adInterstitialShown() => _log('ad_interstitial_shown', {});
 
+  static void iapShown() => _log('iap_shown', {});
+  static void iapStart() => _log('iap_start', {});
+  static void iapSuccess() => _log('iap_success', {});
+  static void iapCancel() => _log('iap_cancel', {});
+  static void iapFail(String code) => _log('iap_fail', {'error_code': code});
+
+  /// [result]: 'restored' | 'none' | 'error'; [trigger]: 'button' | 'launch'.
+  static void iapRestore(String result, String trigger) =>
+      _log('iap_restore', {'restore_result': result, 'restore_trigger': trigger});
+
   /// requestReview() gives no feedback on whether the OS displayed the prompt.
   static void reviewPromptShown(String trigger) =>
       _log('review_prompt_shown', {'review_trigger': trigger});

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'ads.dart';
 import 'analytics.dart';
 import 'home_screen.dart';
+import 'purchases.dart';
 import 'reminder.dart';
 import 'ui_colors.dart';
 
@@ -10,6 +11,7 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Analytics.init();
   await Ads.loadEntitlement();
+  Purchases.init();
   await Reminder.init();
   runApp(const EchomicApp());
 }
