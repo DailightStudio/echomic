@@ -9,7 +9,8 @@ const double kPitchGraphSpan = 12;
 
 /// Y centre of the graph: median of the voiced values, or null if none.
 double? pitchGraphCenter(List<double?> values) {
-  final voiced = values.whereType<double>().toList()..sort();
+  final voiced = values.whereType<double>().where((v) => v.isFinite).toList()
+    ..sort();
   if (voiced.isEmpty) return null;
   return voiced[voiced.length ~/ 2];
 }
@@ -20,6 +21,7 @@ double? pitchGraphCenter(List<double?> values) {
 /// from the right.
 List<List<Offset>> pitchGraphSegments(
     List<double?> values, int capacity, Size size) {
+  assert(capacity > 1);
   final center = pitchGraphCenter(values);
   if (center == null) return const [];
   final segments = <List<Offset>>[];
@@ -27,7 +29,7 @@ List<List<Offset>> pitchGraphSegments(
   final offset = capacity - values.length;
   for (var i = 0; i < values.length; i++) {
     final v = values[i];
-    if (v == null) {
+    if (v == null || !v.isFinite) {
       if (current.isNotEmpty) segments.add(current);
       current = <Offset>[];
       continue;
@@ -59,6 +61,7 @@ class PitchPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tt = Theme.of(context).textTheme;
+    final koreanStyle = tt.headlineLarge?.copyWith(fontWeight: FontWeight.w700);
     return Card(
       margin: const EdgeInsets.symmetric(horizontal: 16),
       child: Padding(
@@ -77,14 +80,39 @@ class PitchPanel extends StatelessWidget {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Text(note?.korean ?? '–',
-                            key: const Key('pitchKorean'),
-                            style: tt.headlineLarge
-                                ?.copyWith(fontWeight: FontWeight.w700)),
-                        Text(
-                            note == null ? ' ' : '${note.letter}${note.octave}',
-                            key: const Key('pitchLetter'),
-                            style: tt.bodyMedium),
+                        // Scaled to fit the column; the invisible "도#" fixes
+                        // the scale so the card height does not change per
+                        // note at large text sizes.
+                        FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Stack(
+                            alignment: Alignment.center,
+                            children: [
+                              Opacity(
+                                  opacity: 0,
+                                  child: Text('도#',
+                                      maxLines: 1,
+                                      softWrap: false,
+                                      style: koreanStyle)),
+                              Text(note?.korean ?? '–',
+                                  key: const Key('pitchKorean'),
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: koreanStyle),
+                            ],
+                          ),
+                        ),
+                        FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(
+                              note == null
+                                  ? ' '
+                                  : '${note.letter}${note.octave}',
+                              key: const Key('pitchLetter'),
+                              maxLines: 1,
+                              softWrap: false,
+                              style: tt.bodyMedium),
+                        ),
                       ],
                     ),
                   );
@@ -95,10 +123,12 @@ class PitchPanel extends StatelessWidget {
               child: SizedBox(
                 height: 72,
                 child: ExcludeSemantics(
-                  child: CustomPaint(
-                    key: const Key('pitchGraph'),
-                    painter: PitchGraphPainter(history, repaint: tick),
-                    size: Size.infinite,
+                  child: RepaintBoundary(
+                    child: CustomPaint(
+                      key: const Key('pitchGraph'),
+                      painter: PitchGraphPainter(history, repaint: tick),
+                      size: Size.infinite,
+                    ),
                   ),
                 ),
               ),

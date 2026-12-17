@@ -159,9 +159,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             if (_pitchView) {
               final m = _pitchSmoother
                   .add((event['hz'] as num?)?.toDouble() ?? 0);
+              // Nothing to redraw while silent: skip the 20 Hz repaint.
+              final changed =
+                  m != null || _pitchHistory.values.any((v) => v != null);
               _pitch.value = m;
               _pitchHistory.add(m);
-              _pitchTick.value++;
+              if (changed) _pitchTick.value++;
             }
             final recStart = _recStart;
             if (recStart != null) {
@@ -266,6 +269,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       Reminder.cancelIfReturned();
       Purchases.init();
+      if (_running && _pitchView) {
+        _clearPitch();
+        _setPitchMonitor(true);
+      }
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      // The engine keeps running in the background; nobody sees the panel.
+      _setPitchMonitor(false);
     }
   }
 
@@ -567,6 +578,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (_tuneOn) _setTune(pressed: false, latched: false);
     _rmsLevel.value = 0.0;
     _setPitchMonitor(false);
+    _clearPitch();
+  }
+
+  void _clearPitch() {
     _pitchSmoother.reset();
     _pitchHistory.clear();
     _pitch.value = null;
@@ -976,11 +991,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             onChanged: (v) {
                               setState(() => _pitchView = v);
                               if (_running) _setPitchMonitor(v);
-                              if (!v) {
-                                _pitchSmoother.reset();
-                                _pitchHistory.clear();
-                                _pitch.value = null;
-                              }
+                              if (!v) _clearPitch();
                               _savePrefs();
                             },
                             contentPadding: EdgeInsets.zero,
