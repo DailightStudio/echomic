@@ -46,6 +46,15 @@ void main() {
     });
   });
 
+  group('NoteInfo', () {
+    test('octave floors for negative MIDI', () {
+      expect(const NoteInfo(-1, 0).octave, -2);
+      expect(const NoteInfo(-1, 0).letter, 'B');
+      expect(const NoteInfo(0, 0).octave, -1);
+      expect(const NoteInfo(12, 0).octave, 0);
+    });
+  });
+
   group('PitchSmoother', () {
     test('single voiced frame is hidden, second shows value', () {
       final s = PitchSmoother();
@@ -71,6 +80,46 @@ void main() {
       expect(s.add(0), isNull);
       // After a full drop the onset debounce applies again.
       expect(s.add(440), isNull);
+      expect(s.add(440), closeTo(69, 1e-9));
+    });
+
+    test('onset needs consecutive voiced frames: [440,0,440] stays null', () {
+      final s = PitchSmoother();
+      expect(s.add(440), isNull);
+      expect(s.add(0), isNull);
+      expect(s.add(440), isNull);
+    });
+
+    test('scattered detections never show a sustained note', () {
+      for (final seq in <List<double>>[
+        [300, 0, 0, 500, 0, 0, 700, 0, 0, 300, 0, 0, 500],
+        [440, 0, 0, 440, 0, 0, 440, 0, 0, 440, 0, 0, 440],
+      ]) {
+        final s = PitchSmoother();
+        for (final hz in seq) {
+          expect(s.add(hz), isNull, reason: '$hz in $seq');
+        }
+      }
+    });
+
+    test('onset with disagreeing frames [440,880] shows nothing', () {
+      final s = PitchSmoother();
+      expect(s.add(440), isNull);
+      expect(s.add(880), isNull);
+    });
+
+    test('octave spike as first frame [880,440,440] settles on 69', () {
+      final s = PitchSmoother();
+      expect(s.add(880), isNull);
+      expect(s.add(440), isNull);
+      expect(s.add(440), closeTo(69, 1e-9));
+    });
+
+    test('brief dropout while a note is shown keeps it without new onset', () {
+      final s = PitchSmoother()
+        ..add(440)
+        ..add(440);
+      expect(s.add(0), closeTo(69, 1e-9));
       expect(s.add(440), closeTo(69, 1e-9));
     });
 

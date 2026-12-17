@@ -16,7 +16,8 @@ class AudioEngine {
       EventChannel('com.dailightstudio.echomic/events');
 
   /// Stream of native audio events. Emits level updates (`{'type': 'level',
-  /// 'rms': <linear RMS>, 'hz': <input pitch in Hz, 0 = unvoiced/monitor off>}`)
+  /// 'rms': <linear RMS>, 'hz': <input pitch in Hz; 0 = unvoiced, or monitor
+  /// off while auto-tune is idle (auto-tune hold also publishes Hz)>}`)
   /// roughly every 50 ms while running, state
   /// changes (`{'type': 'state', 'running': false, 'reason': 'unplug' |
   /// 'interruption'}`, reason absent when unknown) when the engine stops

@@ -51,7 +51,7 @@ class NoteInfo {
 
   String get letter => _letters[midi % 12];
   String get korean => _korean[midi % 12];
-  int get octave => midi ~/ 12 - 1;
+  int get octave => (midi / 12).floor() - 1;
 
   /// e.g. `라 · A4`.
   String get display => '$korean · $letter$octave';
@@ -67,12 +67,15 @@ NoteInfo? noteFromMidi(double? midi) {
 
 /// Smooths raw per-event Hz into a fractional MIDI value.
 ///
-/// Median of the last 3 voiced values, 2-frame onset debounce, and a hold of
-/// up to 2 unvoiced frames before reporting null.
+/// Onset needs 2 consecutive voiced frames that agree within a semitone (any
+/// unvoiced frame restarts the count). Once a note is shown, it is the median
+/// of the last 3 voiced values and up to 2 unvoiced frames are held before
+/// reporting null.
 class PitchSmoother {
   static const int _window = 3;
   static const int _onsetFrames = 2;
   static const int _holdFrames = 2;
+  static const double _onsetAgreeSemitones = 1;
 
   final List<double> _recent = <double>[];
   int _voicedRun = 0;
@@ -82,10 +85,14 @@ class PitchSmoother {
   double? add(double hz) {
     final midi = midiFromHz(hz);
     if (midi == null) {
-      _unvoicedRun++;
-      if (_unvoicedRun > _holdFrames) {
+      _voicedRun = 0;
+      if (_last == null) {
         _recent.clear();
-        _voicedRun = 0;
+        return null;
+      }
+      if (++_unvoicedRun > _holdFrames) {
+        _recent.clear();
+        _unvoicedRun = 0;
         _last = null;
       }
       return _last;
@@ -94,9 +101,18 @@ class PitchSmoother {
     _voicedRun++;
     if (_recent.length == _window) _recent.removeAt(0);
     _recent.add(midi);
-    if (_voicedRun < _onsetFrames) return null;
+    if (_last == null) {
+      if (_voicedRun < _onsetFrames) return null;
+      final n = _recent.length;
+      if ((_recent[n - 1] - _recent[n - 2]).abs() > _onsetAgreeSemitones) {
+        return null;
+      }
+    }
     final sorted = List<double>.of(_recent)..sort();
-    return _last = sorted[sorted.length ~/ 2];
+    final m = sorted.length ~/ 2;
+    // Even count (only at onset, where both values agree): mean of the middle.
+    return _last =
+        sorted.length.isOdd ? sorted[m] : (sorted[m - 1] + sorted[m]) / 2;
   }
 
   void reset() {
