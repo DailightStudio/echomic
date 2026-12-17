@@ -77,6 +77,8 @@ class _Attempt {
 
   bool matches(PurchaseDetails purchase, String? playToken, bool locked) {
     if (!local || (token != null && token != playToken)) return false;
+    // A matching Play token identifies the order even after the UI unlocks.
+    if (token != null || (locked && playToken != null)) return true;
     final time = purchase is GooglePlayPurchaseDetails
         ? purchase.billingClientPurchase.purchaseTime
         : int.tryParse(purchase.transactionDate ?? '');
@@ -87,7 +89,8 @@ class _Attempt {
           (defaultTargetPlatform == TargetPlatform.iOS &&
               purchase.status == PurchaseStatus.pending);
     }
-    return time >= started;
+    const clockAllowance = Duration(minutes: 10);
+    return time >= started - clockAllowance.inMilliseconds;
   }
 }
 

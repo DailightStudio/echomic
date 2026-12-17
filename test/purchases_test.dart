@@ -415,14 +415,16 @@ void main() {
     expect(events, ['iap_start', 'iap_restore']);
   });
 
-  test('a released Play order cannot claim an undated delivery', () async {
+  test(
+      'a released Play order cannot claim an undated delivery of another token',
+      () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     await Purchases.buy();
     await handle(_playRestore(PurchaseStateWrapper.pending));
     emptyRestore();
     await Purchases.init();
     expect(Purchases.state.value, StoreState.ready);
-    await handle(_playRestore(PurchaseStateWrapper.purchased)
+    await handle(_playRestore(PurchaseStateWrapper.purchased, token: 'other')
       ..status = PurchaseStatus.purchased);
     expect(events, ['iap_start', 'iap_restore']);
     Ads.removed.value = false;
@@ -697,21 +699,39 @@ void main() {
     });
   }
 
-  for (final play in [true, false]) {
-    test('an earlier transaction cannot claim a new sale (Play: $play)',
-        () async {
-      debugDefaultTargetPlatformOverride =
-          play ? TargetPlatform.android : TargetPlatform.iOS;
-      elapsed(Duration.zero);
-      await Purchases.buy();
-      await handle(play
-          ? (_playRestore(PurchaseStateWrapper.purchased, time: started - 1)
-            ..status = PurchaseStatus.purchased)
-          : _purchase(PurchaseStatus.purchased, time: started - 1));
-      expect(events, ['iap_start', 'iap_restore']);
-      expect(Ads.enabled, isFalse);
-    });
-  }
+  test('iOS attributes a sale when the device clock is 30 seconds ahead',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    elapsed(const Duration(seconds: 30));
+    await Purchases.buy();
+    await handle(_purchase(PurchaseStatus.purchased, time: started + 8000));
+    expect(events, ['iap_start', 'iap_success']);
+  });
+
+  test('iOS restores a transaction older than the clock allowance', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    elapsed(Duration.zero);
+    await Purchases.buy();
+    await handle(_purchase(PurchaseStatus.purchased,
+        time: started - const Duration(minutes: 10).inMilliseconds - 1));
+    expect(events, ['iap_start', 'iap_restore']);
+    expect(Ads.enabled, isFalse);
+  });
+
+  test('Play tracks a locked checkout and the same token despite clock skew',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    elapsed(const Duration(minutes: 11));
+    await Purchases.buy();
+    await handle(
+        _playRestore(PurchaseStateWrapper.pending, time: started + 8000));
+    await Purchases.resetForTesting();
+    elapsed(const Duration(hours: 25));
+    store.onRestore = () => handle(
+        _playRestore(PurchaseStateWrapper.purchased, time: started + 8000));
+    await launch(TargetPlatform.android);
+    expect(events, ['iap_start', 'iap_success']);
+  });
 
   for (final older in [false, true]) {
     testWidgets('late Play pending checks the attempt time (older: $older)',
@@ -720,7 +740,9 @@ void main() {
       await Purchases.buy();
       await tester.pump(const Duration(minutes: 3));
       await handle(_playRestore(PurchaseStateWrapper.pending,
-          time: older ? started - 1 : started));
+          time: older
+              ? started - const Duration(minutes: 10).inMilliseconds - 1
+              : started));
       expect(Purchases.state.value, StoreState.pending);
       await Purchases.resetForTesting();
       elapsed(const Duration(hours: 25));
