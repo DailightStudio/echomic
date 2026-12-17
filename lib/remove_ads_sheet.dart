@@ -51,8 +51,14 @@ class _RemoveAdsSheetState extends State<RemoveAdsSheet> {
   }
 
   void _finish(String message) {
-    if (mounted && ModalRoute.isCurrentOf(context) == true) {
+    if (!mounted) return;
+    final sheet = ModalRoute.of(context);
+    if (sheet == null || !sheet.isActive) return;
+    if (sheet.isCurrent) {
       Navigator.of(context).pop(message);
+    } else {
+      // A dialog may cover the sheet when the store delivers the result.
+      Navigator.of(context).removeRoute(sheet, message);
     }
   }
 
@@ -66,8 +72,11 @@ class _RemoveAdsSheetState extends State<RemoveAdsSheet> {
     if (_restoring) return;
     _restoring = true;
     final result = await Purchases.restore();
+    _restoring = false;
     // The entitlement listener handles success before restore() completes.
     if (!mounted || Ads.removed.value) return;
+    // StoreKit omits unapproved Ask to Buy requests from restored purchases.
+    if (Purchases.state.value == StoreState.pending) return;
     _finish(result == 'none' ? '복원할 구매가 없습니다.' : '스토어에 연결하지 못했습니다.');
   }
 

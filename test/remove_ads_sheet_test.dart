@@ -162,6 +162,60 @@ void main() {
     expect(find.text('광고가 제거되었습니다.'), findsOneWidget);
   });
 
+  testWidgets('empty Ask to Buy restore stays pending and can be retried',
+      (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    try {
+      await openSheet(tester);
+      await tester.tap(find.byType(FilledButton));
+      await tester.pump();
+      await Purchases.handle(store.order(PurchaseStatus.pending));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('구매 복원'));
+      await tester.pumpAndSettle();
+      expect(store.restores, 1);
+      expect(find.textContaining('결제 대기 중입니다.'), findsOneWidget);
+      expect(find.byType(SnackBar), findsNothing);
+      expectActions(tester, buy: false, restore: true);
+
+      store.owned = true;
+      await tester.tap(find.text('구매 복원'));
+      await tester.pumpAndSettle();
+      expect(store.restores, 2);
+      expect(find.byType(RemoveAdsSheet), findsNothing);
+      expect(find.text('광고 제거를 복원했습니다.'), findsOneWidget);
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  testWidgets('entitlement closes only the sheet below a dialog',
+      (tester) async {
+    await openSheet(tester);
+    showDialog<void>(
+      context: tester.element(find.byType(RemoveAdsSheet)),
+      builder: (context) => AlertDialog(
+        title: const Text('이렇게 쓰세요'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('알겠어요'),
+          ),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    await Ads.grantRemoveAds();
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsOneWidget);
+    await tester.tap(find.text('알겠어요'));
+    await tester.pumpAndSettle();
+    expect(find.byType(RemoveAdsSheet), findsNothing);
+    expect(find.text('열기'), findsOneWidget);
+    expect(find.text('광고가 제거되었습니다.'), findsOneWidget);
+  });
+
   for (final (result, message) in [
     ('restored', '광고 제거를 복원했습니다.'),
     ('none', '복원할 구매가 없습니다.'),
