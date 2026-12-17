@@ -62,3 +62,38 @@ C. [Low] lib/purchases.dart:151-153 — every cold launch (and resume while list
    granted).
 
 Each fix needs a test that fails when the fix is removed.
+
+# Round 3 (f73785f) — A-C and 1-6 hold. New confirmed defects R1-R6. Patching one edge at a time keeps
+# opening new ones, so this round: restructure the purchase state machine so no state can get stuck.
+
+Principle for the fix: every non-idle state (busy, pending, restoring) must have an exit that does not
+depend on a store callback arriving — bounded timeouts on every store call, and a resume/launch
+re-query that is allowed from busy/pending. Persist the in-flight/pending marker so a sale that
+completes in a later process is still counted as iap_success.
+
+R1. [High] lib/purchases.dart:126-129,145-149 (+ _loadProduct :60) — button restore has no
+    isAvailable() gate and no timeout around queryProductDetails/restorePurchases; with Play Billing
+    unconnectable, runWithClient reconnects without bound -> state stuck busy, later restore 'error'.
+    Fix: 'error' when !isAvailable(); timeout every store call.
+R2. [Medium] :159-166 — declined iOS Ask to Buy: SK2 emits no cancel, round-2 fix B keeps pending on
+    every empty iOS restore -> buy() blocked until app kill. The test models decline as `canceled`,
+    which the plugin cannot produce. Fix: pending lapses after a time bound / N empty checks (iOS),
+    or allow buy() from pending on iOS and handle storekit_duplicate_product_object.
+R3. [Medium, analytics] :199-202,171-172 — approved Ask to Buy first seen as `restored` by the resume
+    restore during a tracked buy is logged as restore. Fix: on iOS, restored during an in-flight buy
+    counts as that buy's success.
+R4. [Low] :26,199-201,210-213 — _buyInFlight/_pendingPlayToken are memory-only; pending completed
+    after app restart logs iap_restore. Fix: persist the marker (SharedPreferences).
+R5. [Low] :219,93-97,120-122 — iap_fail.error_code is always 'purchase_error' on Android (real code
+    is in error.message), dropped for `not_started`, unbounded string on iOS. itemAlreadyOwned on buy
+    neither grants nor restores. Fix: map billing response / whitelist + truncate; restore on
+    itemAlreadyOwned.
+R6. [Medium if hit] :188,33-35,132-134 — busy has no exit if no terminal update (Play OK with empty
+    list, or no callback after launchBillingFlow). Fix: on resume while busy with no restore waiter,
+    re-query then return to idle.
+Also fix: R7 ack retry only ~3 s — on resume re-query when an ack is outstanding.
+Tests: cover R1-R7 with tests that fail when the fix is removed; reset _buyInFlight/_pendingPlayToken
+in tearDown (expose a @visibleForTesting reset). Surviving mutations to kill: _endBuy after lapsed
+pending (:165), token reset in _endBuy (:101), _buyInFlight guards (:120,:122,:186,:189), stream error
+while pending (:51), waiter identity (:207), _restoreWaiter in init gate (:35), restore awaiting init
+(:127), !Ads.enabled in buy (:112), unspecified-state mapping (:275).
