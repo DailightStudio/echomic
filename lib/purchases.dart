@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' show min;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -32,30 +33,61 @@ class _Query {
 
 /// Only an attempt started here can count as a sale. Pending orders discovered
 /// on another device still block a second checkout, but never claim attribution.
-class _Order {
-  _Order(this.expires, {required this.local, this.pending = false, this.token});
+class _Attempt {
+  _Attempt(this.started,
+      {required this.local, this.pending = false, this.token});
 
-  final DateTime expires;
+  final int started;
   final bool local;
   final bool pending;
   final String? token;
 
+  static int _limit(bool pending) =>
+      (pending ? Purchases._pendingLimit : Purchases._checkoutLimit)
+          .inMilliseconds;
+
+  int get expires => started + _limit(pending);
+
   List<String> get marker => [
         pending ? 'pending' : 'buying',
-        expires.millisecondsSinceEpoch.toString(),
+        started.toString(),
         token ?? '',
+        local ? 'local' : 'external',
       ];
 
-  static _Order? read(List<String>? marker) {
-    if (marker == null || marker.length != 3) return null;
-    final millis = int.tryParse(marker[1]);
-    if (millis == null || millis <= DateTime.now().millisecondsSinceEpoch)
+  static _Attempt? read(List<String>? marker, int now) {
+    if (marker == null || (marker.length != 3 && marker.length != 4))
       return null;
     if (marker.first != 'pending' && marker.first != 'buying') return null;
-    return _Order(DateTime.fromMillisecondsSinceEpoch(millis),
-        local: true,
-        pending: marker.first == 'pending',
-        token: marker.last.isEmpty ? null : marker.last);
+    final pending = marker.first == 'pending';
+    final legacy = marker.length == 3;
+    final millis = int.tryParse(marker[1]);
+    if (millis == null || millis <= 0) return null;
+    // Old markers saved the lock deadline. Keep the start even after expiry,
+    // and cap it once on disk so a clock rollback cannot renew the lock.
+    final started = legacy ? millis - _limit(pending) : millis;
+    if (started <= 0 ||
+        (!legacy && marker.last != 'local' && marker.last != 'external'))
+      return null;
+    return _Attempt(min(started, now),
+        local: legacy || marker.last == 'local',
+        pending: pending,
+        token: marker[2].isEmpty ? null : marker[2]);
+  }
+
+  bool matches(PurchaseDetails purchase, String? playToken, bool locked) {
+    if (!local || (token != null && token != playToken)) return false;
+    final time = purchase is GooglePlayPurchaseDetails
+        ? purchase.billingClientPurchase.purchaseTime
+        : int.tryParse(purchase.transactionDate ?? '');
+    // StoreKit sends no transaction date for a deferred Ask to Buy. A
+    // dateless *payment* can only be attributed during an active checkout.
+    if (time == null || time <= 0) {
+      return locked ||
+          (defaultTargetPlatform == TargetPlatform.iOS &&
+              purchase.status == PurchaseStatus.pending);
+    }
+    return time >= started;
   }
 }
 
@@ -72,8 +104,15 @@ class Purchases {
   static final state = ValueNotifier(StoreState.loading);
   static ProductDetails? product;
   static StreamSubscription<List<PurchaseDetails>>? _subscription;
-  static _Order? _order;
+  // Only the timer owns the UI lock. A later stream update can still match
+  // the persisted attempt after the timer or a resume query releases it.
+  static _Attempt? _attempt;
   static Timer? _expiry;
+  static _Attempt? get _order => _expiry == null ? null : _attempt;
+  @visibleForTesting
+  static DateTime? nowForTesting;
+  static int get _millis =>
+      (nowForTesting ?? DateTime.now()).millisecondsSinceEpoch;
   static _Query? _query;
   static final _acknowledgments = <String, Future<void>>{};
   static final _unacknowledged = <String>{};
@@ -90,26 +129,34 @@ class Purchases {
     }
   }
 
-  static void _track(_Order? next) {
+  static void _unlock() {
     _expiry?.cancel();
-    _order = next;
-    if (next != null) {
-      _expiry = Timer(next.expires.difference(DateTime.now()), () {
-        if (_order != next) return;
-        if (!next.pending) Analytics.iapFail('timeout');
-        unawaited(_setOrder(null));
-      });
-    }
+    _expiry = null;
     _publish();
   }
 
-  static Future<void> _setOrder(_Order? next) async {
-    _track(next);
+  // Timers can stop advancing while the app is suspended.
+  static void _checkDeadline() {
+    if (_order != null && _order!.expires <= _millis) _unlock();
+  }
+
+  static Future<void> _setAttempt(_Attempt? next) async {
+    _expiry?.cancel();
+    _attempt = next;
+    final remaining = next == null ? 0 : next.expires - _millis;
+    _expiry = remaining > 0
+        ? Timer(Duration(milliseconds: remaining), _unlock)
+        : null;
+    _publish();
     try {
       final prefs = await SharedPreferences.getInstance();
-      if (_order != next) return;
-      if (next != null && next.local) {
-        await prefs.setStringList(_markerKey, next.marker);
+      if (_attempt != next) return;
+      if (next != null &&
+          (next.local || defaultTargetPlatform == TargetPlatform.iOS)) {
+        final marker = next.marker;
+        if (!listEquals(prefs.getStringList(_markerKey), marker)) {
+          await prefs.setStringList(_markerKey, marker);
+        }
       } else {
         await prefs.remove(_markerKey);
       }
@@ -118,15 +165,12 @@ class Purchases {
     }
   }
 
-  static Future<void> _readOrder() async {
+  static Future<void> _readAttempt() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final saved = _Order.read(prefs.getStringList(_markerKey));
-      if (saved != null && Ads.enabled && _order == null) {
-        _track(saved);
-      } else if (prefs.containsKey(_markerKey) && _order == null) {
-        await prefs.remove(_markerKey);
-      }
+      if (_attempt != null || !prefs.containsKey(_markerKey)) return;
+      final saved = _Attempt.read(prefs.getStringList(_markerKey), _millis);
+      await _setAttempt(Ads.enabled ? saved : null);
     } catch (e) {
       debugPrint('purchase marker read failed: $e');
     }
@@ -135,7 +179,7 @@ class Purchases {
   static Future<void> _listen(InAppPurchase store) async {
     if (_subscription != null) return;
     // Buffer startup deliveries until their persisted origin is known.
-    final marker = _readOrder();
+    final marker = _readAttempt();
     _subscription = store.purchaseStream.listen((updates) {
       if (updates.isEmpty) _query?.signal(_Outcome.none);
       for (final purchase in updates) {
@@ -160,11 +204,14 @@ class Purchases {
       await active.done.future;
       return;
     }
-    if (state.value == StoreState.ready && _unacknowledged.isEmpty) return;
+    if (state.value == StoreState.ready &&
+        _attempt == null &&
+        _unacknowledged.isEmpty) return;
     await _checkStore(launch: true);
   }
 
   static Future<String> restore() async {
+    _checkDeadline();
     final active = _query;
     if (active != null && active.launch) await active.done.future;
     if (_query != null || state.value == StoreState.busy) return 'error';
@@ -186,10 +233,40 @@ class Purchases {
     }
   }
 
+  static BillingClientManager? get _play {
+    final platform = InAppPurchasePlatform.instance;
+    if (platform is! InAppPurchaseAndroidPlatform) return null;
+    // ignore: invalid_use_of_visible_for_testing_member
+    return platform.billingClientManager;
+  }
+
+  static Future<bool> _available(InAppPurchase store) async {
+    if (await store.isAvailable()) return true;
+    if (defaultTargetPlatform != TargetPlatform.android) return false;
+    final manager = _play;
+    if (manager == null) return false;
+    // isAvailable only reads isReady. Ask the manager to reconnect once,
+    // then stop even if setup failed again (runWithClient retries recursively).
+    var retried = false;
+    final result = await manager.runWithClient((client) async {
+      if (await client.isReady()) {
+        return const BillingResultWrapper(responseCode: BillingResponse.ok);
+      }
+      if (!retried) {
+        retried = true;
+        return const BillingResultWrapper(
+            responseCode: BillingResponse.serviceDisconnected);
+      }
+      return const BillingResultWrapper(
+          responseCode: BillingResponse.serviceUnavailable);
+    });
+    return result.responseCode == BillingResponse.ok;
+  }
+
   static Future<_Outcome> _lookup(_Query query) async {
     final store = InAppPurchase.instance;
     await _listen(store);
-    if (!await store.isAvailable().timeout(_storeLimit)) return _Outcome.error;
+    if (!await _available(store).timeout(_storeLimit)) return _Outcome.error;
     await _loadProduct(store);
     if (query.launch &&
         defaultTargetPlatform != TargetPlatform.android &&
@@ -210,12 +287,13 @@ class Purchases {
     } catch (e) {
       debugPrint('store query failed: $e');
     }
+    _checkDeadline();
     final order = _order;
     // Release a checkout that never delivered a status. Only an empty Play
     // query can also clear a pending order: StoreKit omits Ask to Buy.
     final lapsed = outcome == _Outcome.none &&
         defaultTargetPlatform == TargetPlatform.android;
-    if (order != null && (!order.pending || lapsed)) await _setOrder(null);
+    if (order != null && (!order.pending || lapsed)) _unlock();
     final result = switch (outcome) {
       _Outcome.restored || _Outcome.purchased => 'restored',
       _Outcome.none || _Outcome.pending => 'none',
@@ -257,48 +335,60 @@ class Purchases {
   static Future<void> _failed(String code) async {
     final query = _query;
     Analytics.iapFail(code);
-    await _setOrder(null);
+    await _setAttempt(null);
     query?.signal(_Outcome.error);
     if (code == BillingResponse.itemAlreadyOwned.name &&
         query == null &&
         _query == null &&
-        _order == null &&
+        _attempt == null &&
         Ads.enabled) {
       await _checkStore(launch: true);
     }
   }
 
-  static Future<String?> _launch(ProductDetails item, _Order order) async {
-    final platform = InAppPurchasePlatform.instance;
-    if (platform is InAppPurchaseAndroidPlatform &&
-        item is GooglePlayProductDetails) {
+  static Future<String?> _launch(ProductDetails item, _Attempt order) async {
+    final manager = _play;
+    if (manager != null && item is GooglePlayProductDetails) {
       // buyNonConsumable reduces BillingResult to a bool. Use the plugin's
       // existing connection so a failed launch retains its actual response.
-      // ignore: invalid_use_of_visible_for_testing_member
-      final manager = platform.billingClientManager;
-      final result = await manager.runWithClientNonRetryable((client) {
-        if (_order != order) throw TimeoutException('checkout ended');
-        return client.launchBillingFlow(
-            product: item.id, offerToken: item.offerToken);
-      }).timeout(_storeLimit);
-      return result.responseCode == BillingResponse.ok
-          ? null
-          : result.responseCode.name;
+      var launching = false;
+      return manager
+          .runWithClient((client) async {
+            if (_order != order) throw TimeoutException('checkout ended');
+            launching = true;
+            final result = await client.launchBillingFlow(
+                product: item.id, offerToken: item.offerToken);
+            launching = false;
+            return result;
+          })
+          .then<String?>((result) => result.responseCode == BillingResponse.ok
+              ? null
+              : result.responseCode.name)
+          .timeout(_storeLimit, onTimeout: () {
+            // A stalled reconnect cannot have opened a sheet. A stalled launch
+            // may have, so leave its result to the purchase stream.
+            if (!launching) return 'timeout';
+            if (_order == order) _unlock();
+            return null;
+          });
     }
-    final started = await InAppPurchase.instance
+    // StoreKit may wait for the user. The stream still delivers the outcome
+    // after we stop waiting for the native call.
+    return InAppPurchase.instance
         .buyNonConsumable(
           purchaseParam: PurchaseParam(productDetails: item),
         )
-        .timeout(_checkoutLimit);
-    return started ? null : 'not_started';
+        .then<String?>((started) => started ? null : 'not_started')
+        .timeout(_checkoutLimit, onTimeout: () => null);
   }
 
   static Future<void> buy() async {
+    _checkDeadline();
     final item = product;
     if (!Ads.enabled || item == null || state.value != StoreState.ready) return;
-    final order = _Order(DateTime.now().add(_checkoutLimit), local: true);
+    final order = _Attempt(_millis, local: true);
     Analytics.iapStart();
-    await _setOrder(order);
+    await _setAttempt(order);
     if (_order != order) return;
     String? failure;
     try {
@@ -307,47 +397,51 @@ class Purchases {
       failure = _errorCode(e);
     }
     // A stream event may have already paid, canceled or deferred this order.
-    if (_order == order && failure != null) await _failed(failure);
+    if (_attempt == order && failure != null) await _failed(failure);
   }
 
   static Future<void> _apply(PurchaseDetails purchase, PurchaseStatus status,
       Future<void> Function() grant) async {
-    final order = _order;
+    final attempt = _attempt;
     final dialogFailure = purchase.productID.isEmpty &&
-        order?.local == true &&
+        attempt?.local == true &&
         (status == PurchaseStatus.canceled || status == PurchaseStatus.error);
     if (purchase.productID != productId && !dialogFailure) return;
     final query = _query;
     final token = purchase is GooglePlayPurchaseDetails
         ? purchase.billingClientPurchase.purchaseToken
         : null;
+    final matches = attempt?.matches(purchase, token, _order != null) ?? false;
     switch (status) {
       case PurchaseStatus.pending:
         // A re-query must neither extend the deadline nor change a locally
         // tracked token to that of a different order.
-        if (order == null || !order.pending) {
-          await _setOrder(_Order(DateTime.now().add(_pendingLimit),
-              local: order?.local ?? false, pending: true, token: token));
+        if (attempt == null || !attempt.pending) {
+          await _setAttempt(_Attempt(matches ? attempt!.started : _millis,
+              local: matches, pending: true, token: token));
+        } else if (_order == null &&
+            attempt.token == token &&
+            attempt.expires > _millis) {
+          // Play can report the same pending order after an empty query.
+          await _setAttempt(attempt);
         }
         query?.signal(_Outcome.pending);
       case PurchaseStatus.canceled:
         Analytics.iapCancel();
-        await _setOrder(null);
+        await _setAttempt(null);
         query?.signal(_Outcome.error);
       case PurchaseStatus.error:
         await _failed(_errorCode(purchase.error));
       case PurchaseStatus.purchased:
       case PurchaseStatus.restored:
         final hadAds = Ads.enabled;
-        final matches = order?.token == null || order!.token == token;
-        final purchasedHere = order?.local == true &&
-            matches &&
+        final purchasedHere = matches &&
             (status == PurchaseStatus.purchased ||
                 defaultTargetPlatform == TargetPlatform.iOS ||
                 token != null);
         // Clear the in-memory attempt before another delivery can claim it.
         final savingEntitlement = grant();
-        await _setOrder(null);
+        await _setAttempt(null);
         await savingEntitlement;
         if (purchasedHere) Analytics.iapSuccess();
         if (query != null) {
@@ -440,7 +534,8 @@ class Purchases {
     _subscription = null;
     _expiry?.cancel();
     _expiry = null;
-    _order = null;
+    _attempt = null;
+    nowForTesting = null;
     _query = null;
     _acknowledgments.clear();
     _unacknowledged.clear();
