@@ -14,6 +14,34 @@ import 'analytics.dart';
 class Ads {
   Ads._();
 
+  static const _removedKey = 'adsRemoved';
+
+  /// True once the user owns remove_ads. Listened to by AdBanner.
+  static final ValueNotifier<bool> removed = ValueNotifier(false);
+  static bool get enabled => !removed.value;
+
+  /// Call before runApp so entitled users never start ad initialization.
+  static Future<void> loadEntitlement() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      removed.value = prefs.getBool(_removedKey) ?? false;
+    } catch (e) {
+      debugPrint('loading ad entitlement failed: $e');
+    }
+  }
+
+  /// Suppress ads immediately and save the entitlement for the next launch.
+  static Future<void> grantRemoveAds() async {
+    removed.value = true;
+    StopInterstitial._discard();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_removedKey, true);
+    } catch (e) {
+      debugPrint('saving ad entitlement failed: $e');
+    }
+  }
+
   // AdMob account pub-3035772295627652, apps "에코마이크 Android/iOS".
   static const _bannerAndroid = 'ca-app-pub-3035772295627652/2012207743';
   static const _bannerIos = 'ca-app-pub-3035772295627652/1888170381';
@@ -41,12 +69,14 @@ class Ads {
 
   /// Idempotent. Resolves once ads may be requested (consent gathered or not
   /// required). Never throws — a consent/SDK failure just means no banner.
-  static Future<void> init() => _ready ??= _init();
+  static Future<void> init() => enabled ? (_ready ??= _init()) : Future.value();
 
   static Future<void> _init() async {
     try {
       await _gatherConsent();
-      if (await ConsentInformation.instance.canRequestAds()) {
+      if (!enabled) return;
+      final canRequestAds = await ConsentInformation.instance.canRequestAds();
+      if (canRequestAds && enabled) {
         await MobileAds.instance.initialize();
       }
     } catch (e) {
@@ -58,7 +88,13 @@ class Ads {
     final done = Completer<void>();
     ConsentInformation.instance.requestConsentInfoUpdate(
       ConsentRequestParameters(),
-      () => ConsentForm.loadAndShowConsentFormIfRequired((_) => done.complete()),
+      () {
+        if (enabled) {
+          ConsentForm.loadAndShowConsentFormIfRequired((_) => done.complete());
+        } else {
+          done.complete();
+        }
+      },
       (_) => done.complete(),
     );
     return done.future;
@@ -85,6 +121,23 @@ class _AdBannerState extends State<AdBanner> {
   int _failures = 0;
 
   @override
+  void initState() {
+    super.initState();
+    Ads.removed.addListener(_onEntitlementChanged);
+  }
+
+  void _onEntitlementChanged() {
+    if (!Ads.enabled) _discard();
+  }
+
+  void _discard() {
+    _retry?.cancel();
+    final ad = _ad;
+    _ad = null;
+    ad?.dispose();
+  }
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     // One request per screen. _ad is only set after several awaits, so checking
@@ -100,9 +153,11 @@ class _AdBannerState extends State<AdBanner> {
 
   Future<void> _load(int width) async {
     await Ads.init();
-    if (!mounted || !await ConsentInformation.instance.canRequestAds()) return;
+    if (!mounted || !Ads.enabled) return;
+    if (!await ConsentInformation.instance.canRequestAds()) return;
+    if (!mounted || !Ads.enabled) return;
     final size = await AdSize.getLargeAnchoredAdaptiveBannerAdSize(width);
-    if (!mounted || size == null) return;
+    if (!mounted || !Ads.enabled || size == null) return;
     setState(() => _size = size);
     _request(size);
   }
@@ -113,17 +168,23 @@ class _AdBannerState extends State<AdBanner> {
   // after [_maxRetries], and wait while the app is not on screen: a session
   // can run in the background for a long time and nobody sees the banner.
   void _request(AdSize size) {
+    if (!Ads.enabled) return;
     _ad = BannerAd(
       adUnitId: Ads.bannerUnitId,
       size: size,
       request: Ads.request,
       listener: BannerAdListener(
-        onAdLoaded: (_) => mounted ? setState(() => _loaded = true) : null,
+        onAdLoaded: (ad) {
+          if (mounted && Ads.enabled && identical(_ad, ad)) {
+            setState(() => _loaded = true);
+          }
+        },
         onAdFailedToLoad: (ad, err) {
+          if (!identical(_ad, ad)) return;
           debugPrint('banner failed: $err');
           ad.dispose();
           _ad = null;
-          if (mounted && _failures < _maxRetries) {
+          if (mounted && Ads.enabled && _failures < _maxRetries) {
             _retry = Timer(_retryBase * (1 << _failures++), () => _retryWhenVisible(size));
           }
         },
@@ -132,7 +193,7 @@ class _AdBannerState extends State<AdBanner> {
   }
 
   void _retryWhenVisible(AdSize size) {
-    if (!mounted) return;
+    if (!mounted || !Ads.enabled) return;
     if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
       _request(size);
     } else {
@@ -145,22 +206,25 @@ class _AdBannerState extends State<AdBanner> {
 
   @override
   void dispose() {
-    _retry?.cancel();
-    _ad?.dispose();
+    Ads.removed.removeListener(_onEntitlementChanged);
+    _discard();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) {
-    final size = _size;
-    if (size == null) return const SizedBox.shrink();
-    final ad = _ad;
-    return SizedBox(
-      width: size.width.toDouble(),
-      height: size.height.toDouble(),
-      child: _loaded && ad != null ? AdWidget(ad: ad) : null,
-    );
-  }
+  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
+    valueListenable: Ads.removed,
+    builder: (context, removed, child) {
+      final size = _size;
+      if (removed || size == null) return const SizedBox.shrink();
+      final ad = _ad;
+      return SizedBox(
+        width: size.width.toDouble(),
+        height: size.height.toDouble(),
+        child: _loaded && ad != null ? AdWidget(ad: ad) : null,
+      );
+    },
+  );
 }
 
 /// Full-screen ad at a natural break: right after the user stops singing.
@@ -180,10 +244,18 @@ class StopInterstitial {
   static bool _loading = false;
   static DateTime? _lastShown;
 
+  static void _discard() {
+    _ad?.dispose();
+    _ad = null;
+  }
+
   static Future<void> preload() async {
+    if (!Ads.enabled) return;
     if (_ad != null || _loading) return;
     await Ads.init();
+    if (!Ads.enabled) return;
     if (!await ConsentInformation.instance.canRequestAds()) return;
+    if (!Ads.enabled || _ad != null || _loading) return;
     _loading = true;
     await InterstitialAd.load(
       adUnitId: Ads.interstitialUnitId,
@@ -191,6 +263,10 @@ class StopInterstitial {
       adLoadCallback: InterstitialAdLoadCallback(
         onAdLoaded: (ad) {
           _loading = false;
+          if (!Ads.enabled) {
+            ad.dispose();
+            return;
+          }
           _ad = ad;
         },
         onAdFailedToLoad: (err) {
@@ -204,13 +280,16 @@ class StopInterstitial {
   /// Call after the audio engine has stopped.
   /// Returns true when the ad has been handed off to the SDK for display.
   static Future<bool> maybeShow(Duration session) async {
+    if (!Ads.enabled) return false;
     if (session < _minSession) {
       if (_ad == null) preload();
       return false;
     }
     final p = await SharedPreferences.getInstance();
+    if (!Ads.enabled) return false;
     final sessions = (p.getInt(_sessionsKey) ?? 0) + 1;
     await p.setInt(_sessionsKey, sessions);
+    if (!Ads.enabled) return false;
     final ad = _ad;
     final last = _lastShown;
     if (ad == null ||
