@@ -4,17 +4,46 @@ import 'package:echomic/ads.dart';
 import 'package:echomic/analytics.dart';
 import 'package:echomic/purchases.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:in_app_purchase_android/billing_client_wrappers.dart';
 import 'package:in_app_purchase_android/in_app_purchase_android.dart';
 import 'package:in_app_purchase_platform_interface/in_app_purchase_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+class _PlayClient extends Fake implements BillingClient {
+  BillingResponse response = BillingResponse.ok;
+
+  @override
+  Future<BillingResultWrapper> launchBillingFlow({
+    required String product,
+    String? offerToken,
+    String? accountId,
+    String? obfuscatedProfileId,
+    String? oldProduct,
+    String? purchaseToken,
+    ReplacementMode? replacementMode,
+  }) async {
+    expect(product, Purchases.productId);
+    return BillingResultWrapper(responseCode: response);
+  }
+}
+
+class _PlayManager extends Fake implements BillingClientManager {
+  final checkout = _PlayClient();
+
+  @override
+  Future<R> runWithClientNonRetryable<R>(
+          Future<R> Function(BillingClient) action) =>
+      action(checkout);
+}
+
 class _Store extends InAppPurchasePlatform
     implements InAppPurchaseAndroidPlatform {
   final updates = StreamController<List<PurchaseDetails>>.broadcast();
   int subscriptions = 0;
   int starts = 0;
+  String? startedProduct;
   bool canStart = true;
   bool available = true;
   bool listingFails = false;
@@ -22,6 +51,10 @@ class _Store extends InAppPurchasePlatform
   int restores = 0;
   final acknowledgments = <PurchaseDetails>[];
   final responses = <BillingResponse>[];
+  Future<bool> Function()? onBuy;
+  Future<bool> Function()? onAvailable;
+  Future<void> Function()? onQuery;
+  Future<void> Function()? onComplete;
   Future<void> Function()? onRestore;
 
   @override
@@ -31,10 +64,11 @@ class _Store extends InAppPurchasePlatform
   }
 
   @override
-  Future<bool> isAvailable() async => available;
+  Future<bool> isAvailable() async =>
+      onAvailable == null ? available : await onAvailable!();
 
   @override
-  BillingClientManager get billingClientManager => throw UnimplementedError();
+  final _PlayManager billingClientManager = _PlayManager();
 
   @override
   Future<String> getCountryCode() => throw UnimplementedError();
@@ -43,6 +77,7 @@ class _Store extends InAppPurchasePlatform
   Future<BillingResultWrapper> completePurchase(
       PurchaseDetails purchase) async {
     acknowledgments.add(purchase);
+    await onComplete?.call();
     return BillingResultWrapper(
       responseCode:
           responses.isEmpty ? BillingResponse.ok : responses.removeAt(0),
@@ -52,6 +87,7 @@ class _Store extends InAppPurchasePlatform
   @override
   Future<ProductDetailsResponse> queryProductDetails(Set<String> ids) async {
     queries++;
+    await onQuery?.call();
     if (listingFails) throw StateError('listing offline');
     return ProductDetailsResponse(
       productDetails: [
@@ -70,9 +106,9 @@ class _Store extends InAppPurchasePlatform
 
   @override
   Future<bool> buyNonConsumable({required PurchaseParam purchaseParam}) async {
-    expect(purchaseParam.productDetails.id, Purchases.productId);
+    startedProduct = purchaseParam.productDetails.id;
     starts++;
-    return canStart;
+    return onBuy == null ? canStart : await onBuy!();
   }
 
   @override
@@ -99,12 +135,13 @@ PurchaseDetails _purchase(
   )..pendingCompletePurchase = needsCompletion;
 }
 
-GooglePlayPurchaseDetails _playRestore(PurchaseStateWrapper state) {
+GooglePlayPurchaseDetails _playRestore(PurchaseStateWrapper state,
+    {String token = 'test-token'}) {
   final order = PurchaseWrapper(
     orderId: '',
     packageName: 'echomic',
     purchaseTime: 0,
-    purchaseToken: 'test-token',
+    purchaseToken: token,
     signature: '',
     products: const [Purchases.productId],
     isAutoRenewing: false,
@@ -130,6 +167,7 @@ void main() {
       );
 
   setUpAll(() async {
+    SharedPreferences.setMockInitialValues({});
     // Avoid registering a native billing platform in the Flutter test runner.
     debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     InAppPurchasePlatform.instance = store;
@@ -139,16 +177,26 @@ void main() {
     expect(Purchases.state.value, StoreState.ready);
     expect(Purchases.product?.price, '₩4,400');
     product = Purchases.product!;
+    await Purchases.resetForTesting();
   });
 
   tearDownAll(store.updates.close);
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    Purchases.product = product;
+    Purchases.state.value = StoreState.ready;
+    store.subscriptions = 0;
+    store.billingClientManager.checkout.response = BillingResponse.ok;
+    store.onAvailable = null;
+    store.onBuy = null;
+    store.onQuery = null;
+    store.onComplete = null;
     events.clear();
     params.clear();
     completed.clear();
     store.starts = 0;
+    store.startedProduct = null;
     store.canStart = true;
     store.available = true;
     store.listingFails = false;
@@ -163,12 +211,11 @@ void main() {
     };
   });
 
-  tearDown(() {
+  tearDown(() async {
     debugDefaultTargetPlatformOverride = null;
     Analytics.logTap = null;
     Ads.removed.value = false;
-    Purchases.product = product;
-    Purchases.state.value = StoreState.ready;
+    await Purchases.resetForTesting();
   });
 
   Future<void> launch(TargetPlatform platform) async {
@@ -181,6 +228,393 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     }
   }
+
+  void emptyRestore() {
+    store.onRestore = () async => store.updates.add([]);
+  }
+
+  test('unavailable billing rejects restore before lookup and permits retry',
+      () async {
+    store.available = false;
+    Purchases.product = null;
+    expect(await Purchases.restore(), 'error');
+    expect(Purchases.state.value, StoreState.unavailable);
+    expect(store.queries, 0);
+    expect(store.restores, 0);
+    store.available = true;
+    emptyRestore();
+    expect(await Purchases.restore(), 'none');
+    expect(Purchases.state.value, StoreState.ready);
+  });
+
+  for (final call in ['availability', 'product', 'restore']) {
+    testWidgets('a stalled $call call cannot lock restore', (tester) async {
+      emptyRestore();
+      switch (call) {
+        case 'availability':
+          store.onAvailable = () => Completer<bool>().future;
+        case 'product':
+          Purchases.product = null;
+          store.onQuery = () => Completer<void>().future;
+        case 'restore':
+          store.onRestore = () => Completer<void>().future;
+      }
+      String? result;
+      final request = Purchases.restore().then((value) => result = value);
+      await tester.pump();
+      expect(Purchases.state.value, StoreState.busy);
+      await tester.pump(const Duration(seconds: 11));
+      expect(result, call == 'product' ? 'none' : 'error');
+      expect(Purchases.state.value, isNot(StoreState.busy));
+      await request;
+      store.onAvailable = null;
+      store.onQuery = null;
+      emptyRestore();
+      expect(await Purchases.restore(), 'none');
+    });
+  }
+
+  testWidgets('button restore waits for initialization and resume joins it',
+      (tester) async {
+    final listing = Completer<void>();
+    final response = Completer<void>();
+    Purchases.product = null;
+    Purchases.state.value = StoreState.loading;
+    store.onQuery = () => listing.future;
+    store.onRestore = () async {
+      if (store.restores == 2) await response.future;
+      store.updates.add([]);
+    };
+    final launch = Purchases.init();
+    await tester.pump();
+    String? result;
+    final button = Purchases.restore().then((value) => result = value);
+    await tester.pump();
+    expect(store.restores, 0);
+    expect(result, isNull);
+    listing.complete();
+    await tester.pump();
+    await launch;
+    expect(store.restores, 2);
+    final resume = Purchases.init();
+    await tester.pump();
+    expect(store.restores, 2);
+    expect(await Purchases.restore(), 'error');
+    response.complete();
+    await tester.pump();
+    await resume;
+    expect(await button, 'none');
+    expect(events, ['iap_restore']);
+  });
+
+  testWidgets('silent Ask to Buy decline expires without a store callback',
+      (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    try {
+      await Purchases.buy();
+      await handle(_purchase(PurchaseStatus.pending, needsCompletion: false));
+      emptyRestore();
+      await Purchases.init();
+      expect(Purchases.state.value, StoreState.pending);
+      await tester.pump(const Duration(hours: 23));
+      await Purchases.init();
+      expect(Purchases.state.value, StoreState.pending);
+      await tester.pump(const Duration(hours: 1, seconds: 1));
+      expect(Purchases.state.value, StoreState.ready);
+      await Purchases.buy();
+      expect(store.starts, 2);
+      await handle(_purchase(PurchaseStatus.canceled));
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  testWidgets('late delivery cannot satisfy the next restore waiter',
+      (tester) async {
+    final save = Completer<void>();
+    late Future<void> delivery;
+    store.onRestore = () async {
+      delivery = Purchases.handle(
+        _purchase(PurchaseStatus.restored, needsCompletion: false),
+        grant: () => save.future,
+      );
+    };
+    final first = Purchases.restore();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 5));
+    expect(await first, 'none');
+
+    store.onRestore = null;
+    String? result;
+    final second = Purchases.restore().then((value) => result = value);
+    await tester.pump();
+    save.complete();
+    await tester.pump();
+    await delivery;
+    expect(result, isNull);
+    store.updates.add([]);
+    await tester.pump();
+    expect(await second, 'none');
+  });
+
+  test('iOS approval first delivered as restored counts as one local sale',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    await Purchases.buy();
+    await handle(_purchase(PurchaseStatus.pending, needsCompletion: false));
+    store.onRestore = () => handle(_purchase(PurchaseStatus.restored));
+    await Purchases.init();
+    expect(events, ['iap_start', 'iap_success']);
+    expect(Ads.enabled, isFalse);
+  });
+
+  for (final pending in [false, true]) {
+    test('a local order survives process restart (pending: $pending)',
+        () async {
+      await Purchases.buy();
+      if (pending) await handle(_playRestore(PurchaseStateWrapper.pending));
+      await Purchases.resetForTesting();
+      store.onRestore =
+          () => handle(_playRestore(PurchaseStateWrapper.purchased));
+      await launch(TargetPlatform.android);
+      expect(events, ['iap_start', 'iap_success']);
+      expect(Ads.enabled, isFalse);
+      await Purchases.resetForTesting();
+      Ads.removed.value = false;
+      await launch(TargetPlatform.android);
+      expect(events, ['iap_start', 'iap_success', 'iap_restore']);
+    });
+  }
+
+  test('a persisted Play token cannot claim a different order', () async {
+    await Purchases.buy();
+    await handle(_playRestore(PurchaseStateWrapper.pending));
+    await Purchases.resetForTesting();
+    store.onRestore = () => handle(
+        _playRestore(PurchaseStateWrapper.purchased, token: 'different'));
+    await launch(TargetPlatform.android);
+    expect(events, ['iap_start', 'iap_restore']);
+  });
+
+  test('an expired Play order cannot claim a later delivery', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    await Purchases.buy();
+    await handle(_playRestore(PurchaseStateWrapper.pending));
+    emptyRestore();
+    await Purchases.init();
+    expect(Purchases.state.value, StoreState.ready);
+    await handle(_playRestore(PurchaseStateWrapper.purchased)
+      ..status = PurchaseStatus.purchased);
+    expect(events, ['iap_start', 'iap_restore']);
+    Ads.removed.value = false;
+    await Purchases.buy();
+    await handle(_playRestore(PurchaseStateWrapper.purchased, token: 'new'));
+    expect(events.last, 'iap_success');
+  });
+
+  test('Play purchase errors carry the actual billing response', () async {
+    final failed = _purchase(PurchaseStatus.error)
+      ..error = IAPError(
+          source: 'google_play',
+          code: 'purchase_error',
+          message: 'BillingResponse.networkError');
+    await handle(failed);
+    expect(params.single, {'error_code': 'networkError'});
+    failed.error = IAPError(
+        source: 'google_play', code: 'purchase_error', message: 'private text');
+    await handle(failed);
+    expect(params.last, {'error_code': 'purchase_error'});
+  });
+
+  test('store exception codes are bounded and sanitized', () async {
+    store.onBuy = () async => throw PlatformException(code: 'x! ' * 50);
+    await Purchases.buy();
+    expect(
+        params.last['error_code'], matches(RegExp(r'^[a-zA-Z0-9_.-]{1,40}$')));
+    expect(Purchases.state.value, StoreState.ready);
+  });
+
+  test('Play billing launch retains itemAlreadyOwned and restores ownership',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    Purchases.product = GooglePlayProductDetails.fromProductDetails(
+      const ProductDetailsWrapper(
+        description: '',
+        name: 'remove ads',
+        productId: Purchases.productId,
+        productType: ProductType.inapp,
+        title: 'remove ads',
+        oneTimePurchaseOfferDetails: OneTimePurchaseOfferDetailsWrapper(
+            formattedPrice: '₩4,400',
+            priceAmountMicros: 4400000000,
+            priceCurrencyCode: 'KRW'),
+      ),
+    ).single;
+    store.billingClientManager.checkout.response =
+        BillingResponse.itemAlreadyOwned;
+    store.onRestore =
+        () => handle(_playRestore(PurchaseStateWrapper.purchased));
+    await Purchases.buy();
+    expect(events, ['iap_start', 'iap_fail', 'iap_restore']);
+    expect(params[1], {'error_code': 'itemAlreadyOwned'});
+    expect(store.restores, 1);
+    expect(Ads.enabled, isFalse);
+  });
+
+  test('an already-owned error alone cannot grant without a matching restore',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    emptyRestore();
+    await Purchases.buy();
+    final failed =
+        _purchase(PurchaseStatus.error, id: '', needsCompletion: false)
+          ..error = IAPError(
+              source: 'google_play',
+              code: 'purchase_error',
+              message: 'BillingResponse.itemAlreadyOwned');
+    await handle(failed);
+    expect(store.restores, 1);
+    expect(Purchases.state.value, StoreState.ready);
+    expect(Ads.enabled, isTrue);
+  });
+
+  test('resume exits a checkout with no callback and no owned item', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    emptyRestore();
+    await Purchases.buy();
+    await handle(
+        _purchase(PurchaseStatus.purchased, id: '', needsCompletion: false));
+    expect(Ads.enabled, isTrue);
+    await Purchases.init();
+    expect(store.restores, 1);
+    expect(Purchases.state.value, StoreState.ready);
+    await handle(_purchase(PurchaseStatus.purchased));
+    expect(events.last, 'iap_restore');
+  });
+
+  test('failed resume query also releases a checkout without a callback',
+      () async {
+    await Purchases.buy();
+    store.available = false;
+    await Purchases.init();
+    expect(Purchases.state.value, StoreState.ready);
+    await handle(_purchase(PurchaseStatus.purchased));
+    expect(events.last, 'iap_restore');
+  });
+
+  for (final hanging in [false, true]) {
+    testWidgets('checkout times out without resume (hanging: $hanging)',
+        (tester) async {
+      if (hanging) store.onBuy = () => Completer<bool>().future;
+      var returned = false;
+      final buy = Purchases.buy().then((_) => returned = true);
+      await tester.pump();
+      expect(store.startedProduct, Purchases.productId);
+      expect(Purchases.state.value, StoreState.busy);
+      await tester.pump(const Duration(minutes: 2, seconds: 1));
+      expect(returned, isTrue);
+      expect(Purchases.state.value, StoreState.ready);
+      expect(events, ['iap_start', 'iap_fail']);
+      expect(params.last, {'error_code': 'timeout'});
+      await buy;
+    });
+  }
+
+  test('entitled users cannot initiate another purchase', () async {
+    Ads.removed.value = true;
+    await Purchases.buy();
+    expect(store.starts, 0);
+    expect(events, isEmpty);
+  });
+
+  for (final throws in [false, true]) {
+    test(
+        'late launch failure cannot overwrite a completed sale (throws: $throws)',
+        () async {
+      store.onBuy = () async {
+        await handle(_purchase(PurchaseStatus.purchased));
+        if (throws) throw StateError('late error');
+        return false;
+      };
+      await Purchases.buy();
+      expect(events, ['iap_start', 'iap_success']);
+    });
+  }
+
+  test(
+      'empty product failures without a local buy do not affect pending orders',
+      () async {
+    await handle(_playRestore(PurchaseStateWrapper.pending));
+    await handle(
+        _purchase(PurchaseStatus.error, id: '', needsCompletion: false));
+    expect(events, isEmpty);
+    expect(Purchases.state.value, StoreState.pending);
+  });
+
+  test('a pending order discovered on launch cannot claim a local sale',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    store.onRestore = () => handle(_playRestore(PurchaseStateWrapper.pending));
+    await launch(TargetPlatform.android);
+    expect(Purchases.state.value, StoreState.pending);
+    store.onRestore =
+        () => handle(_playRestore(PurchaseStateWrapper.purchased));
+    await Purchases.init();
+    expect(events, ['iap_restore']);
+    expect(Ads.enabled, isFalse);
+  });
+
+  test('a pending stream error ends checkout when no query is active',
+      () async {
+    emptyRestore();
+    await launch(TargetPlatform.android);
+    await Purchases.buy();
+    await handle(_playRestore(PurchaseStateWrapper.pending));
+    store.updates.addError(StateError('disconnected'));
+    await Future<void>.delayed(Duration.zero);
+    expect(Purchases.state.value, StoreState.ready);
+    expect(events, ['iap_start', 'iap_fail']);
+  });
+
+  test('unspecified Play order state is neither pending nor paid', () async {
+    await handle(_playRestore(PurchaseStateWrapper.unspecified_state));
+    expect(completed, isEmpty);
+    expect(Purchases.state.value, StoreState.ready);
+    expect(Ads.enabled, isTrue);
+    expect(events, ['iap_fail']);
+  });
+
+  testWidgets('resume recovers outstanding Play ack even when already entitled',
+      (tester) async {
+    final paid = _playRestore(PurchaseStateWrapper.purchased);
+    store.responses.addAll(List.filled(3, BillingResponse.networkError));
+    final first = Purchases.handle(paid);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 2));
+    await first;
+    expect(store.acknowledgments, hasLength(3));
+    store.onRestore = () => Purchases.handle(paid);
+    await Purchases.init();
+    expect(store.acknowledgments, hasLength(4));
+    await Purchases.init();
+    expect(store.restores, 1);
+    expect(events, isEmpty);
+  });
+
+  testWidgets('stalled Play acknowledgment has a bounded retry window',
+      (tester) async {
+    store.onComplete = () => Completer<void>().future;
+    var returned = false;
+    final completion =
+        Purchases.handle(_playRestore(PurchaseStateWrapper.purchased))
+            .then((_) => returned = true);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 34));
+    expect(returned, isTrue);
+    expect(store.acknowledgments, hasLength(3));
+    await completion;
+  });
 
   test('Android launch completes a paid order even after entitlement was saved',
       () async {
