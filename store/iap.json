@@ -1,0 +1,16 @@
+{
+  "_note": "App Store 인앱 상품 원본. 가격은 Play 와 같은 KRW(부가세 포함). lib/purchases.dart productId 와 같아야 한다.",
+  "territories": [
+    "KOR"
+  ],
+  "products": [
+    {
+      "id": "remove_ads",
+      "type": "NON_CONSUMABLE",
+      "krw": 3300,
+      "name": "광고 제거",
+      "desc": "한 번 결제로 앱의 모든 광고를 없앱니다.",
+      "review_note": "One-time non-consumable that removes all ads (banner and the ad shown after stopping). Open it from the block icon at the top right of the home screen; Restore Purchases is in the same sheet."
+    }
+  ]
+}
