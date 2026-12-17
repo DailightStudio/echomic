@@ -122,3 +122,16 @@ S2. [Medium, regression] :192, 278-283 — buy goes through runWithClientNonRetr
 Also: cap marker `expires` to now+24h when read (clock moved back / corrupted value blocks buy());
 use wall-clock (persisted start time) for the 24 h exit, not only an in-process timer.
 Tests for S1/S2 and the cap must fail when the fix is removed.
+
+# Round 5 (b3c7d71) — no blocking defects (money, entitlement, stuck state, duplicate parent requests,
+# reconnect loops all hold). One Medium analytics fix, then A2 is closed.
+
+T1. [Medium] lib/purchases.dart:78-91 (used :414,:420,:438) — matches() compares store-server time
+    to device-clock `started` with zero tolerance and ignores `locked` when a time exists. Device
+    clock 30 s ahead + pay 8 s after tap -> iap_restore instead of iap_success (Play and iOS);
+    Play pending then paid -> marker removed, payment logs iap_restore despite same token.
+    Fix: Android -> attribute while locked regardless of time; token == playToken -> skip time test;
+    otherwise time >= started - 10 min allowance. Adjust test/purchases_test.dart:700-714 (keep the
+    earlier-transaction guard for iOS only, outside the allowance). Tests must fail without the fix.
+Known low items accepted for now (no money/entitlement impact): lingering attempt re-queries on resume,
+Play pending >24 h then re-tap, re-tap after resume-unlock, startConnection throwing in plugin.
