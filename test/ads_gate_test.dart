@@ -1,7 +1,10 @@
 import 'package:echomic/ads.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_mobile_ads/google_mobile_ads.dart';
+import 'package:google_mobile_ads/src/ad_instance_manager.dart';
+import 'package:google_mobile_ads/src/ump/user_messaging_codec.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -43,5 +46,66 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: Center(child: AdBanner())));
     expect(find.byType(AdWidget), findsNothing);
     expect(tester.getSize(find.byType(AdBanner)), Size.zero);
+  });
+
+  testWidgets('granting entitlement collapses and disposes an active banner',
+      (tester) async {
+    final consentChannel = MethodChannel(
+      'plugins.flutter.io/google_mobile_ads/ump',
+      StandardMethodCodec(UserMessagingCodec()),
+    );
+    final adChannel = MethodChannel(
+      'plugins.flutter.io/google_mobile_ads',
+      StandardMethodCodec(AdMessageCodec()),
+    );
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final requestedIds = <int>[];
+    final disposedIds = <int>[];
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(consentChannel, null);
+      messenger.setMockMethodCallHandler(adChannel, null);
+    });
+    messenger.setMockMethodCallHandler(consentChannel, (call) async {
+      switch (call.method) {
+        case 'ConsentInformation#requestConsentInfoUpdate':
+        case 'UserMessagingPlatform#loadAndShowConsentFormIfRequired':
+          return null;
+        case 'ConsentInformation#canRequestAds':
+          return true;
+        default:
+          throw MissingPluginException(call.method);
+      }
+    });
+    messenger.setMockMethodCallHandler(adChannel, (call) async {
+      switch (call.method) {
+        case '_init':
+          return null;
+        case 'MobileAds#initialize':
+          return InitializationStatus({});
+        case 'AdSize#getLargeAnchoredAdaptiveBannerAdSize':
+          return 100;
+        case 'loadBannerAd':
+          requestedIds.add(call.arguments['adId'] as int);
+          return null;
+        case 'disposeAd':
+          disposedIds.add(call.arguments['adId'] as int);
+          return null;
+        default:
+          throw MissingPluginException(call.method);
+      }
+    });
+
+    expect(Ads.removed.value, isFalse);
+    await tester.pumpWidget(const MaterialApp(home: Center(child: AdBanner())));
+    await tester.pumpAndSettle();
+    final banner = find.byType(AdBanner);
+    expect(tester.getSize(banner).height, 100);
+    expect(requestedIds, hasLength(1));
+    expect(disposedIds, isEmpty);
+
+    Ads.removed.value = true;
+    await tester.pump();
+    expect(tester.getSize(banner), Size.zero);
+    expect(disposedIds, requestedIds);
   });
 }
