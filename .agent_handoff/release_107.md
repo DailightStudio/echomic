@@ -1,0 +1,29 @@
+# echomic 1.0.7 release — handoff to sub (Mac)
+
+Boss asked (12-20) to hand the remaining 1.0.7 work to the sub bot. Code is done on main
+(remove-ads IAP A1-A3, pitch display B1-B5, all reviewed, `flutter test` 140 pass).
+Plan: `.agent_handoff/plan_iap_pitch.md` (A4 = store setup). Pull first.
+
+## Steps
+1. **iOS compile on the Mac** (GitHub macOS runners were never acquired 3x):
+   `flutter build ios --release --no-codesign`. New native code from B3 (01a4dee):
+   `ios/Runner/DspBridge.h/.mm` (`pc_set_monitor`, `pc_last_hz`), `AudioEngine.swift`
+   (`setPitchMonitor`, `pitchHz`), `AudioEnginePlugin.swift` (`setPitchMonitor` case, `hz` in level event).
+   Fix any compile error (fix commit with `Root cause:`).
+2. **Real device check (iPhone)**: pitch panel shows notes while singing (고급 설정 > 음정 표시),
+   remove-ads sheet opens from the home AppBar block icon and shows the price once the product is live.
+3. **Bump to 1.0.7**: `pubspec.yaml` version `1.0.7+15` (now 1.0.6+14), `store/listing.json`
+   `version`, `release_notes` / `ios_whats_new` (new: 음정 표시, 광고 제거 1회 구매).
+4. **App Store**: `remove_ads` IAP already created (NON_CONSUMABLE, KRW 3300, KOR) from `store/iap.json`.
+   Missing: review screenshot of the remove-ads sheet →
+   `python ~/.claude/skills/store-release-ios/scripts/asc.py iap store/listing.json --shot <png>`.
+   First IAP must be attached to the 1.0.7 version submission. App Privacy label: add
+   "Purchases > Purchase History — Analytics, not linked, no tracking" (web, Playwright).
+   Build/upload: `gh workflow run build.yml -f ios_upload=true`, then `asc.py status` / `submit`.
+5. **Play**: upload the 1.0.7 AAB (contains BILLING permission) to a track, then create the one-time
+   product `remove_ads` KRW 3,300 (play.py has no create-from-scratch command; Console or API
+   `monetization.onetimeproducts`). Data safety: add "Financial info > Purchase history (analytics)".
+   Play uploads default to draft — promote with `--status completed` (memory b955faea).
+6. Review before anything goes out (outward-facing rule), then submit both stores.
+
+Text already updated: `docs/privacy.html`, `store/listing.json` (ad-removal line), `docs/store_listing.md`.
