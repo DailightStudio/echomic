@@ -5,7 +5,7 @@ Boss asked (12-20) to hand the remaining 1.0.7 work to the sub bot. Code is done
 Plan: `.agent_handoff/plan_iap_pitch.md` (A4 = store setup). Pull first.
 
 ## Steps
-1. **iOS compile on the Mac** (GitHub macOS runners were never acquired 3x):
+1. **DONE 12-20: CI run 50583171325 ios+android success on 34352fa.** ~~iOS compile on the Mac~~ (GitHub macOS runners were never acquired 3x):
    `flutter build ios --release --no-codesign`. New native code from B3 (01a4dee):
    `ios/Runner/DspBridge.h/.mm` (`pc_set_monitor`, `pc_last_hz`), `AudioEngine.swift`
    (`setPitchMonitor`, `pitchHz`), `AudioEnginePlugin.swift` (`setPitchMonitor` case, `hz` in level event).
