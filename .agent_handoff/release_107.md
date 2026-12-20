@@ -27,3 +27,9 @@ Plan: `.agent_handoff/plan_iap_pitch.md` (A4 = store setup). Pull first.
 6. Review before anything goes out (outward-facing rule), then submit both stores.
 
 Text already updated: `docs/privacy.html`, `store/listing.json` (ad-removal line), `docs/store_listing.md`.
+
+## Added 12-20 (boss approved)
+7. **1.0.6 rejected again**: ASC reviewSubmission 19814b3d (submitted 12-17) is UNRESOLVED_ISSUES,
+   version 1.0.6 REJECTED. Previous reason was 2.3.6 age rating advertising (memory b955faea).
+   Read the new reason in App Store Connect (vault Chrome 9222, Resolution Center), fix it, and
+   carry the fix into the 1.0.7 submission (build 123 is VALID). Tell the boss the reason in one line.
