@@ -975,3 +975,7 @@ deny by default when entitlement is unknown).
 - Premium price: keep the existing remove_ads price (3,300 KRW) for now; revisit after a month of purchase data.
 - Existing remove_ads owners get Premium free (owner notes there are likely no buyers yet; GA shows 0 purchase events in 90 days).
 - The 15-minute rewarded unlock keeps the banner ad.
+- MR (2026-12-21): playback and all import paths are free; lyrics, A-B loop, speed, key come later as premium.
+- MR ships in 1.0.9; if iOS (M5/M6) slips, release Android first.
+- M9 (YouTube/Melon playback capture): run the spike now; merge decision after its report.
+- Adopt-where-better pass and UI review (ui_review_109.md) fixes go into 1.0.9.
