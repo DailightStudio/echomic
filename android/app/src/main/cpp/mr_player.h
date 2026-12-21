@@ -17,9 +17,11 @@
 // flags: any number of prepare()/load()/unload() calls between two audio blocks each take effect
 // (the audio thread applies the newest flush point once, and the history clear once).
 // Contract: prepare() runs while the streams are stopped; load()/unload() run with the producer
-// stopped. A prepare() is the stream restart marker: the first block after it starts from silence
-// (gain 0, 5 ms ramp from the last output) whatever the fade state was when the stream stopped, so a
-// session that was stopped before its fade-out rendered never leaks MR into the next one.
+// stopped. A prepare() is the stream restart marker: the new stream starts from silence, so the first
+// block after it is exact zeros (gain 0, last output 0; no declick from the old stream's last sample,
+// which the new stream never played) and a playing MR fades in from 0 over 5 ms, whatever the fade
+// state was when the stream stopped. A session stopped before its fade-out rendered never leaks MR
+// into the next one, and a restart never steps up to the MR level.
 // load()/unload()/beginSeek() hand the whole ring back to the producer at once. A block that began
 // before that call may still be reading the ring while the producer overwrites it: that one chunk
 // (<= kHistGuard frames) can play garbled old-position samples, the next chunk applies the new state.
@@ -55,6 +57,7 @@ public:
     static constexpr double kBeta = 6.5;          // Kaiser shape; 6.0-6.7 is a plateau (23 kHz at 48->44.1 < -66 dB)
     static constexpr double kCutoff = 0.46;       // of min(fileRate, streamRate)
     static constexpr int kMaxRecDelayFrames = kHistFrames - 2 * kHistGuard;
+    static constexpr int kRecFade = 256;          // frames of the D crossfade in mixRecord (~5 ms)
     static constexpr int kStateNone = 0, kStatePaused = 1, kStatePlaying = 2, kStateEnded = 3;
     static constexpr int kStateError = 4;         // loaded, but unplayable at the current stream rate
     static constexpr int kLoadOk = 0, kLoadUnsupportedRate = 1, kLoadBadArgs = 2;
@@ -119,8 +122,13 @@ public:
         if (!std::isfinite(v)) return;
         volume_.store(std::min(std::max(v, 0.0f), 1.0f), std::memory_order_relaxed);
     }
-    void setRecordDelayFrames(int d) {
+    // D for mixRecord. frozen = a recording is running: D must not move under it (a changed read
+    // position is a skip/repeat in the file), so the call is ignored and false is returned; the caller
+    // retries once the recording ended. Outside a recording the change is crossfaded by mixRecord.
+    bool setRecordDelayFrames(int d, bool frozen = false) {
+        if (frozen) return false;
         recDelay_.store(std::min(std::max(d, 0), kMaxRecDelayFrames), std::memory_order_relaxed);
+        return true;
     }
 
     // ---- producer (decoder) thread ----------------------------------------------------------
@@ -199,14 +207,33 @@ public:
         }
     }
 
-    // voice += history at (t - D), then the recording limiter.
-    void mixRecord(float* voice, int frames, int ch, int64_t t) {
-        const int d = recDelay_.load(std::memory_order_relaxed);
+    // voice += gain * history at (t - D), then the recording limiter. gain ramps linearly g0 -> g1 over
+    // the block (the engine's master volume, the same ramp the live MR gets). A D that changed since the
+    // last call is reached by a kRecFade-frame crossfade of the old and the new read position (a change
+    // that arrives mid-fade restarts the fade from the previous target). Single reader.
+    void mixRecord(float* voice, int frames, int ch, int64_t t, float g0 = 1.0f, float g1 = 1.0f) {
+        if (frames <= 0) return;
+        const int want = recDelay_.load(std::memory_order_relaxed);
+        if (recTo_ < 0) {
+            recFrom_ = recTo_ = want;
+        } else if (want != recTo_) {
+            recFrom_ = recTo_;
+            recTo_ = want;
+            recFadePos_ = 0;
+        }
         int64_t lo, hi;
         window(lo, hi);
+        const float dg = (g1 - g0) / (float)frames;
         for (int f = 0; f < frames; ++f) {
-            const int64_t tt = t - d + f;
-            const float v = (tt >= lo && tt < hi) ? hist_[tt & (kHistFrames - 1)] : 0.0f;
+            const int64_t tn = t - recTo_ + f;
+            float v = (tn >= lo && tn < hi) ? hist_[tn & (kHistFrames - 1)] : 0.0f;
+            if (recFadePos_ < kRecFade) {
+                const int64_t to = t - recFrom_ + f;
+                const float vo = (to >= lo && to < hi) ? hist_[to & (kHistFrames - 1)] : 0.0f;
+                ++recFadePos_;
+                v = vo + (v - vo) * ((float)recFadePos_ * (1.0f / (float)kRecFade));
+            }
+            v *= g0 + dg * (float)(f + 1);
             for (int c = 0; c < ch; ++c) voice[(size_t)f * ch + c] += v;
         }
         recLimiter_.limit(voice, frames * ch);
@@ -335,6 +362,15 @@ private:
         g_ = 0.0f;
     }
 
+    // A new stream starts from silence: nothing of the old stream's last sample is carried over (that
+    // would step the new stream up to it), the player just fades in from 0 when it is playing.
+    void startSilent() {
+        lastOut_ = 0.0f;
+        declickStart_ = 0.0f;
+        declick_ = 0;
+        g_ = 0.0f;
+    }
+
     void syncCtl() {
         const uint32_t g1 = ctlGen_.load(std::memory_order_acquire);
         if ((g1 & 1) || g1 == seenCtl_) return;
@@ -382,7 +418,7 @@ private:
         }
         if (histGen != seenHist_) {
             seenHist_ = histGen;
-            startDeclick();  // stream restart: gain 0 whatever the fade state was, no fetch until faded in
+            startSilent();  // stream restart: silence, then fade in from 0 (no declick from the old stream)
             histLo_.store(0, std::memory_order_relaxed);
             histHi_.store(0, std::memory_order_release);
         }
@@ -548,6 +584,8 @@ private:
     std::atomic<bool> playing_{false};
     std::atomic<float> volume_{1.0f};
     std::atomic<int> recDelay_{0};
+    // mixRecord (single reader) crossfade state: -1 = no call yet
+    int recFrom_ = 0, recTo_ = -1, recFadePos_ = kRecFade;
 
     // consumer -> everyone
     std::atomic<bool> loaded_{false}, ended_{false}, unsupp_{false}, rendering_{false};

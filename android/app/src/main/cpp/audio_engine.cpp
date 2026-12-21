@@ -17,6 +17,10 @@ namespace {
 // plug event): gives the audio route a moment to settle so the reopen
 // doesn't race the system still tearing down/renegotiating the old route.
 constexpr auto kRestartDebounce = std::chrono::milliseconds(300);
+// Right after duplex_.start() the streams have no timestamp yet, so the round trip D cannot be
+// measured. A background retry polls until the first complete measurement (or gives up after ~3 s).
+constexpr auto kMrDelayRetryInterval = std::chrono::milliseconds(100);
+constexpr int kMrDelayRetries = 30;
 }  // namespace
 
 AudioEngine::AudioEngine() : duplex_(this) {}
@@ -168,6 +172,16 @@ bool AudioEngine::openStreams() {
         LOGE("MR unusable at stream rate %d (state %d)", sampleRate_, mr_.state());
     }
     renderFrames_ = 0;
+    mrGainPrev_ = -1.0f;  // first block snaps to the master gain
+    // Recording delay D until the first complete latency measurement (which fails right after the
+    // start): what this path measured last time, else a typical round trip for the path. Set before the
+    // streams run so the very first recorded block is not at D = 0.
+    mrDelayMeasured_ = false;
+    {
+        const double prev = mrPathDelayMs_[aec ? 1 : 0];
+        mrDelayMs_ = prev >= 0.0 ? prev : (aec ? kMrDefaultDelayAecMs : kMrDefaultDelayMs);
+        mr_.setRecordDelayFrames(static_cast<int>(mrDelayMs_ * sampleRate_ / 1000.0 + 0.5));
+    }
 
     // Scratch buffer the DSP chain processes in place, sized to the same
     // bound FullDuplexStream uses for its own internal input buffer so a
@@ -197,7 +211,8 @@ bool AudioEngine::openStreams() {
     }
 
     speakerAecActive_.store(aec);
-    updateMrRecordDelayLocked(/*force=*/true);  // lifecycleLock_ is already held by our callers
+    // lifecycleLock_ is already held by our callers
+    if (!updateMrRecordDelayLocked()) startMrDelayRetry();
     LOGI("Streams started: rate=%d ch=%d burst=%d aec=%d", sampleRate_, channelCount_,
          outputStream_->getFramesPerBurst(), aec ? 1 : 0);
     return true;
@@ -227,24 +242,45 @@ double AudioEngine::getLatencyMs() {
 }
 
 void AudioEngine::updateMrRecordDelay() {
-    std::lock_guard<std::mutex> lock(lifecycleLock_);
-    updateMrRecordDelayLocked(false);
+    // Called from the plugin's main-looper poll every second: never wait for a reopen (BT) that
+    // holds the lock, the next tick tries again.
+    std::unique_lock<std::mutex> lock(lifecycleLock_, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    updateMrRecordDelayLocked();
 }
 
-void AudioEngine::updateMrRecordDelayLocked(bool force) {
+bool AudioEngine::updateMrRecordDelayLocked() {
     // Same latencies as getLatencyMs(), but without its running_ check: openStreams() calls this
-    // before start() has set running_.
-    if (!inputStream_ || !outputStream_) return;
-    double total = 0.0;
+    // before start() has set running_. Only a complete measurement (input and output) counts: half a
+    // round trip would freeze a too small D into a recording.
+    if (!inputStream_ || !outputStream_) return false;
     auto in = inputStream_->calculateLatencyMillis();
     auto out = outputStream_->calculateLatencyMillis();
-    if (in) total += in.value();
-    if (out) total += out.value();
-    if (!in && !out) return;  // not measurable yet: keep the current delay
-    const double ms = std::min(std::max(total + kMrSyncTrimMs, 0.0), 500.0);
-    if (!force && std::fabs(ms - mrDelayMs_) < 10.0) return;
-    mrDelayMs_ = ms;
-    mr_.setRecordDelayFrames(static_cast<int>(ms * sampleRate_ / 1000.0 + 0.5));
+    if (!in || !out) return false;  // not measurable yet: keep the current delay
+    const double ms = std::min(std::max(in.value() + out.value() + kMrSyncTrimMs, 0.0), 500.0);
+    mrPathDelayMs_[speakerAecActive_.load() ? 1 : 0] = ms;
+    // The first measurement replaces the estimate whatever the difference; later ones only move D
+    // when it changed by >= 10 ms, and never while a recording runs (D would skip/repeat audio in the
+    // file): setRecordDelayFrames refuses, mrDelayMs_ keeps the applied value, a later tick retries.
+    if (mrDelayMeasured_ && std::fabs(ms - mrDelayMs_) < 10.0) return true;
+    if (mr_.setRecordDelayFrames(static_cast<int>(ms * sampleRate_ / 1000.0 + 0.5),
+                                 recorder_.isRecording())) {
+        mrDelayMs_ = ms;
+        mrDelayMeasured_ = true;
+    }
+    return true;
+}
+
+void AudioEngine::startMrDelayRetry() {
+    const uint32_t epoch = ++mrDelayEpoch_;  // lifecycleLock_ held; older retry threads see it and exit
+    std::thread([this, epoch]() {
+        for (int i = 0; i < kMrDelayRetries; ++i) {
+            std::this_thread::sleep_for(kMrDelayRetryInterval);
+            std::lock_guard<std::mutex> lock(lifecycleLock_);
+            if (epoch != mrDelayEpoch_ || !running_.load()) return;
+            if (updateMrRecordDelayLocked()) return;
+        }
+    }).detach();
 }
 
 int AudioEngine::mrLoad(int fileRate, int64_t durationMs) {
@@ -265,6 +301,7 @@ void AudioEngine::closeStreams() {
     // LiveEffect sample.
     // Recording ends with the streams (stop, reconnect, mode switch).
     recorder_.stop("engine");
+    ++mrDelayEpoch_;  // ends a pending delay-measurement retry
     if (outputStream_) {
         outputStream_->requestStop();
         outputStream_->close();
@@ -318,6 +355,22 @@ void AudioEngine::runDsp(float *buf, int numFrames) {
         for (int i = 0; i < sampleCount; ++i) buf[i] *= master;
     }
 
+    // Meter (UI polling): ONE measuring point for both branches below -- the voice only, after master
+    // gain, before the limiter (the MR branch cannot measure the voice behind the limiter, it limits
+    // voice + MR together).
+    if (sampleCount > 0) {
+        float sumSq = 0.0f;
+        for (int i = 0; i < sampleCount; ++i) sumSq += buf[i] * buf[i];
+        rmsLevel_.store(std::sqrt(sumSq / static_cast<float>(sampleCount)));
+    }
+
+    // The MR follows the voice's master stage (live and recorded alike, so the recording keeps the
+    // balance the singer heard): master volume, and in speaker mode the headroom cap, so the MR
+    // cannot eat the AEC's headroom or be pumped by the limiter at full scale next to a capped voice.
+    const float mrG1 = master < 0.9999f ? master : 1.0f;
+    const float mrG0 = mrGainPrev_ < 0.0f ? mrG1 : mrGainPrev_;  // per-block ramp, no zipper
+    mrGainPrev_ = mrG1;
+
     // MR idle (never loaded, or its fade/declick after unload() has finished): the original path,
     // bit-exact. loaded() alone is not enough: right after unload() the player still renders its
     // 5 ms fade-out, and dropping it here would click.
@@ -325,28 +378,23 @@ void AudioEngine::runDsp(float *buf, int numFrames) {
         // Limiter: always-on safety ceiling, independent of boost.
         comp_.limit(buf, sampleCount);
         recorder_.push(buf, sampleCount);
-
-        // RMS 계산 (UI 폴링용) -- reflects the final, post-limiter signal.
-        if (sampleCount > 0) {
-            float sumSq = 0.0f;
-            for (int i = 0; i < sampleCount; ++i) sumSq += buf[i] * buf[i];
-            rmsLevel_.store(std::sqrt(sumSq / static_cast<float>(sampleCount)));
-        }
         renderFrames_ += numFrames;
         return;
     }
 
-    // MR mix. The meter shows the voice only (pre-limiter, before the MR is added). The speaker gets
-    // voice + live MR; the recording gets voice + the MR delayed by the round trip D (the MR the
-    // singer actually heard while singing this block), each through its own limiter.
-    if (sampleCount > 0) {
-        float sumSq = 0.0f;
-        for (int i = 0; i < sampleCount; ++i) sumSq += buf[i] * buf[i];
-        rmsLevel_.store(std::sqrt(sumSq / static_cast<float>(sampleCount)));
-    }
+    // MR mix. The speaker gets voice + live MR; the recording gets voice + the MR delayed by the
+    // round trip D (the MR the singer actually heard while singing this block), each through its own
+    // limiter.
     mr_.render(mrLive_.data(), numFrames, channels, renderFrames_);
+    if (numFrames > 0 && (mrG0 != 1.0f || mrG1 != 1.0f)) {
+        const float dg = (mrG1 - mrG0) / static_cast<float>(numFrames);
+        for (int f = 0; f < numFrames; ++f) {
+            const float gf = mrG0 + dg * static_cast<float>(f + 1);
+            for (int c = 0; c < channels; ++c) mrLive_[static_cast<size_t>(f) * channels + c] *= gf;
+        }
+    }
     std::copy(buf, buf + sampleCount, recMix_.data());
-    mr_.mixRecord(recMix_.data(), numFrames, channels, renderFrames_);
+    mr_.mixRecord(recMix_.data(), numFrames, channels, renderFrames_, mrG0, mrG1);
     recorder_.push(recMix_.data(), sampleCount);
     for (int i = 0; i < sampleCount; ++i) buf[i] += mrLive_[i];
     comp_.limit(buf, sampleCount);

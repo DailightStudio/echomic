@@ -26,6 +26,10 @@
 // 16. full ring, streams stopped, beginSeek: freeFrames() > 0 (whole ring) and the position is the target
 //     at once; the producer refills and the next play starts at the target.
 // 17. a block in flight from before load() reaches the end of A: the user's load + setPlaying(true) survive.
+// 18. engine branch loaded()||rendering(): unload fade plays out; after a stream restart (prepare) the first new
+//     sample is measured against 0 (silence), not against the old stream's last sample.
+// 19. recording delay D: frozen while recording (no discontinuity), crossfaded outside (max step within the
+//     sine bound); master-gain ramp in mixRecord matches the live scaling.
 // Exit code != 0 if any gate fails.
 #include <algorithm>
 #include <atomic>
@@ -334,6 +338,10 @@ static void gate7() {
         for (int i = 0; i < 192; ++i) if (got[i] != expect(t0 - D + i)) ok = false;
         // mixRecord path (voice silent, amplitude below the limiter threshold)
         r.p->setRecordDelayFrames(D);
+        for (int k = 0; k < 3; ++k) {                    // let the D crossfade (256 frames) finish
+            std::fill(voice.begin(), voice.end(), 0.0f);
+            r.p->mixRecord(voice.data(), 192, 1, t0);
+        }
         std::fill(voice.begin(), voice.end(), 0.0f);
         r.p->mixRecord(voice.data(), 192, 1, t0);
         for (int i = 0; i < 192; ++i) if (voice[i] != expect(t0 - D + i)) ok = false;
@@ -566,19 +574,12 @@ static void gate12() {
     gate("12", "end of track: state Ended, position == length, silence", ok, "pos %lld (48k), %lld (44.1k) of 20000", p1, p2);
 }
 
-// The first block after a stream restart that was stopped before its fade-out rendered: the declick
-// of the last output (never above it, falling), then exact zeros. n = block size.
-static bool restartSilent(const std::vector<float>& out, size_t from, int fade, float lastOut, const char* label) {
+// The first block after a stream restart that was stopped before its fade-out rendered: the new stream
+// starts from silence, so every sample is exactly 0 (no declick from the old stream's last sample).
+static bool restartSilent(const std::vector<float>& out, size_t from, const char* label) {
     bool ok = true;
-    float prev = lastOut;
-    for (size_t k = from; k < out.size(); ++k) {
-        const float y = out[k];
-        if (k - from < (size_t)fade) {
-            if (std::fabs(y) > std::fabs(lastOut) + 1e-6f || std::fabs(y) > std::fabs(prev) + 1e-7f) ok = false;
-            prev = y;
-        } else if (y != 0.0f) ok = false;
-    }
-    if (!ok) printf("   %s: not silent after the declick\n", label);
+    for (size_t k = from; k < out.size(); ++k) if (out[k] != 0.0f) ok = false;
+    if (!ok) printf("   %s: not silent from the first new sample\n", label);
     return ok;
 }
 
@@ -593,17 +594,16 @@ static void gate13() {
     const int64_t pos0 = r.p->positionFrames();
     r.p->setPlaying(false);                                 // stopped before the fade-out rendered
     const bool prep = r.p->prepare(44100);                  // 96000 > 2 * 44100: unsupported
-    const int fade = (int)(0.005 * 44100 + 0.5);
     const size_t from = out.size();
     r.block(out, 192);                                      // block 0 after the restart
     if (r.p->positionFrames() != pos0) { ok = false; puts("   position moved in block 0"); }
-    ok = restartSilent(out, from, fade, last, "paused") && ok;
+    ok = restartSilent(out, from, "paused") && ok;
     r.p->setPlaying(true);
     for (int i = 0; i < 19; ++i) r.block(out, 192);
     const int st = r.p->state();
     if (prep || st != MrPlayer::kStateError) ok = false;
-    ok = restartSilent(out, from, fade, last, "play requested") && ok;
-    if (maxStep(out, from > 0 ? from - 1 : 0, out.size()) > 0.01f) ok = false;
+    ok = restartSilent(out, from, "play requested") && ok;
+    if (last == 0.0f) ok = false;                           // the old stream really ended on a nonzero sample
     const int64_t pos = r.p->positionFrames();
     if (pos != pos0) ok = false;
     r.p->prepare(48000);                                    // back to a usable rate: recovers
@@ -664,13 +664,15 @@ static bool restartCase(int fr, int sr1, int sr2, bool wantPlay) {
         r.block(out, 192);
         if (!wantPlay && r.p->positionFrames() != pos0) ok = false;
     }
-    if (!wantPlay) ok = restartSilent(out, from, fade, last, "restart") && ok;
-    else {                                                  // still playing across the restart: ramp down, then up again
-        for (size_t k = from; k < from + fade; ++k) if (std::fabs(out[k]) > std::fabs(last) + 1e-6f) ok = false;
-        for (size_t k = from + fade; k < from + fade + 30; ++k) if (std::fabs(out[k]) > 0.2f) ok = false;
+    if (std::fabs(last) < 0.05f) ok = false;                // the old stream ended on a clearly nonzero sample
+    if (!wantPlay) ok = restartSilent(out, from, "restart") && ok;
+    else {                                                  // still playing across the restart: fade in from 0
+        if (std::fabs(out[from]) > 0.01f) ok = false;       // first new sample vs 0, not vs the old last sample
+        for (int k = 0; k < fade; ++k)                      // never above gain * |signal| (<= 0.9 + resampler ringing)
+            if (std::fabs(out[from + k]) > (float)(k + 1) / (float)fade + 2e-2f) ok = false;
         if (r.p->positionFrames() <= pos0) ok = false;
     }
-    if (maxStep(out, from - 1, out.size()) > 0.01f) ok = false;
+    if (maxStep(out, from + 1, out.size()) > 0.01f) ok = false;   // inside the new stream only
     printf("   %d -> %d @%d->%d %s: ok=%d pos %lld (was %lld)\n", fr, fr, sr1, sr2, wantPlay ? "still playing" : "paused", ok,
            (long long)r.p->positionFrames(), (long long)pos0);
     return ok;
@@ -775,7 +777,10 @@ static void gate18() {
             r.t += 192;
             ++activeBlocks;
         }
-        float worst = std::fabs(tail.empty() ? 1.0f : tail[0] - before);
+        // running: the unload fade continues from the last sample. Restarted: the new stream starts from
+        // silence, the first new sample is measured against 0 (not against the old stream's last sample).
+        const float ref = mode ? 0.0f : before;
+        float worst = std::fabs(tail.empty() ? 1.0f : tail[0] - ref);
         for (size_t i = 1; i < tail.size(); ++i) worst = std::max(worst, std::fabs(tail[i] - tail[i - 1]));
         std::vector<float> after(192);
         r.p->render(after.data(), 192, 1, r.t);             // what a bypassed engine would no longer render
@@ -813,9 +818,68 @@ static void gate18() {
     gate("18", "engine branch loaded()||rendering(): unload fade plays out, then idle; idle gaps read as zeros", ok);
 }
 
+// ---- gate 19 (M3 review): recording delay D ---------------------------------------------------
+// The engine freezes D while a recording runs (setRecordDelayFrames(d, frozen = true) is refused) and
+// otherwise moves it through mixRecord's crossfade. The recording of a sine must have no step above the
+// sine's own max step (plus the crossfade's own slope), the naive jump must clearly exceed it.
+static void gate19() {
+    bool ok = true;
+    const int sr = 48000;
+    const double amp = 0.5, f0 = 440.0;
+    const float sineMax = (float)(amp * 2.0 * PI * f0 / sr);
+    Rig r(sr, sr, [&](int64_t n) { return (float)(amp * std::sin(2.0 * PI * f0 * (double)n / sr)); }, 1 << 30);
+    r.p->setPlaying(true);
+    r.p->setRecordDelayFrames(480);
+    std::vector<float> live, rec;           // live[t] = MR output at stream time t, rec[t] = recorded MR
+    auto step = [&](float g0, float g1) {
+        std::vector<float> v(192, 0.0f);
+        const int64_t t0 = r.t;
+        r.block(live, 192);
+        r.p->mixRecord(v.data(), 192, 1, t0, g0, g1);
+        rec.insert(rec.end(), v.begin(), v.end());
+    };
+    auto expectAt = [&](int64_t tt, int D) -> float { return (tt - D >= 0) ? live[(size_t)(tt - D)] : 0.0f; };
+    for (int i = 0; i < 40; ++i) step(1.0f, 1.0f);
+    // (a) recording running: the change is refused, the recording stays at D = 480 without a discontinuity
+    const size_t a0 = rec.size();
+    const bool refused = !r.p->setRecordDelayFrames(1237, true);
+    for (int i = 0; i < 30; ++i) step(1.0f, 1.0f);
+    float stepA = maxStep(rec, a0, rec.size());
+    bool exactA = true;
+    for (size_t k = a0; k < rec.size(); ++k) if (std::fabs(rec[k] - expectAt((int64_t)k, 480)) > 1e-6f) exactA = false;
+    if (!refused || !exactA || stepA > sineMax * 1.02f) ok = false;
+    // negative control: switching the read position at once (what an unfrozen D does) is far above the bound
+    float naive = 0;
+    for (size_t k = a0; k < a0 + 192; ++k) naive = std::max(naive, std::fabs(expectAt((int64_t)k, 1237) - expectAt((int64_t)k - 1, 480)));
+    if (naive < 3.0f * sineMax) ok = false;
+    // (b) not recording: D moves through the crossfade, max step within the sine bound (+ crossfade slope)
+    const size_t b0 = rec.size();
+    const bool applied = r.p->setRecordDelayFrames(1237, false);
+    for (int i = 0; i < 30; ++i) step(1.0f, 1.0f);
+    float stepB = maxStep(rec, b0, rec.size());
+    const float boundB = sineMax + 2.0f * (float)amp / MrPlayer::kRecFade + 1e-4f;
+    bool settled = true;                     // after the crossfade the read position is exactly t - 1237
+    for (size_t k = b0 + MrPlayer::kRecFade + 1; k < rec.size(); ++k)
+        if (std::fabs(rec[k] - expectAt((int64_t)k, 1237)) > 1e-6f) settled = false;
+    if (!applied || !settled || stepB > boundB) ok = false;
+    // (c) master gain ramp across a block: g0 -> g1 linear, continuous with the neighbours
+    const size_t c0 = rec.size();
+    step(1.0f, 0.5f);
+    step(0.5f, 0.5f);
+    bool gainOk = true;
+    for (int f = 0; f < 192; ++f)
+        if (std::fabs(rec[c0 + f] - expectAt((int64_t)(c0 + f), 1237) * (1.0f - 0.5f * (float)(f + 1) / 192.0f)) > 1e-6f) gainOk = false;
+    for (int f = 0; f < 192; ++f)
+        if (std::fabs(rec[c0 + 192 + f] - 0.5f * expectAt((int64_t)(c0 + 192 + f), 1237)) > 1e-6f) gainOk = false;
+    if (!gainOk || maxStep(rec, c0 - 1, rec.size()) > sineMax * 1.02f) ok = false;
+    printf("   frozen: refused=%d exact=%d step %.5f | crossfade: step %.5f (bound %.5f), settled=%d | naive jump %.4f | sine max %.5f | gain ramp ok=%d\n",
+           (int)refused, (int)exactA, stepA, stepB, boundB, (int)settled, naive, sineMax, (int)gainOk);
+    gate("19", "recording D: frozen while recording, crossfaded outside, master ramp", ok);
+}
+
 int main() {
     gate1(); gate2(); gate3(); gate4(); gate5(); gate6(); gate7(); gate8(); gate9();
-    gate10_11(); gate12(); gate13(); gate14(); gate15(); gate16(); gate17(); gate18();
+    gate10_11(); gate12(); gate13(); gate14(); gate15(); gate16(); gate17(); gate18(); gate19();
     printf(g_fail ? "FAILED: %d gate(s)\n" : "ALL PASS\n", g_fail);
     return g_fail ? 1 : 0;
 }

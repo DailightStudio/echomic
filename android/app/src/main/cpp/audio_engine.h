@@ -81,7 +81,8 @@ public:
     void mrMarkEnd()                      { mr_.markEnd(); }
     int64_t mrPositionMs() const          { return mr_.positionMs(); }
     int mrState() const                   { return mr_.state(); }
-    // Re-reads the stream latencies and moves the recording delay when they changed by >= 10 ms.
+    // Re-reads the stream latencies and moves the recording delay when they changed by >= 10 ms (never
+    // while recording). Skips the tick when a stream (re)open holds the lifecycle lock.
     void updateMrRecordDelay();
     // Speaker mode: VoiceCommunication input preset (platform AEC) plus
     // gain caps. Live-switches the streams if the engine is running.
@@ -125,8 +126,10 @@ private:
     };
 
     bool openStreams();
-    // force: apply even when within 10 ms of the current value (new streams). lifecycleLock_ held.
-    void updateMrRecordDelayLocked(bool force);
+    // lifecycleLock_ held. True once a complete latency measurement was obtained (applied or not).
+    bool updateMrRecordDelayLocked();
+    // lifecycleLock_ held: polls updateMrRecordDelayLocked every 100 ms until it succeeds.
+    void startMrDelayRetry();
     void closeStreams();
     void runDsp(float *buf, int numFrames);
     oboe::DataCallbackResult processBothStreamsReady(const void *inputData,
@@ -158,7 +161,15 @@ private:
     std::vector<float> mrLive_, recMix_;
     int64_t renderFrames_ = 0;
     std::atomic<int> mrFileRate_{0};
-    double mrDelayMs_ = -1.0e9;  // last applied recording delay (lifecycleLock_)
+    // Recording delay D (lifecycleLock_): the applied value, whether it came from a measurement (else
+    // an estimate), the last measurement per path (0 earphone, 1 speaker/AEC; < 0 = none), and the
+    // epoch that ends a stale measurement-retry thread.
+    double mrDelayMs_ = 0.0;
+    bool mrDelayMeasured_ = false;
+    double mrPathDelayMs_[2] = {-1.0, -1.0};
+    uint32_t mrDelayEpoch_ = 0;
+    // Master gain the previous block's MR was scaled with (audio thread); < 0 = snap on the next block.
+    float mrGainPrev_ = -1.0f;
     std::atomic<float> masterGain_{1.0f};
     std::atomic<float> rmsLevel_{0.0f};
     std::atomic<float> gain_{1.0f};
@@ -197,6 +208,10 @@ private:
     static constexpr float kMaxGain = 4.0f;
     // Added to the reported round trip when delaying the MR in the recording; set from the D loopback check.
     static constexpr double kMrSyncTrimMs = 0.0;
+    // Estimated mic -> speaker round trip until the first measurement (typical LowLatency path / the
+    // slower VoiceCommunication speaker path).
+    static constexpr double kMrDefaultDelayMs = 40.0;
+    static constexpr double kMrDefaultDelayAecMs = 80.0;
     // Speaker mode: the AEC cannot cancel clipped output, so keep headroom.
     static constexpr float kSpeakerMaxGain = 2.0f;
     static constexpr float kSpeakerMasterCap = 0.7f;

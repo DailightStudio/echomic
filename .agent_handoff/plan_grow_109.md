@@ -645,11 +645,12 @@ Files: new `android/app/src/main/cpp/mr_player.h`, new `tools/dsp_sim/mr_sim.cpp
   11. Same after A ended (the end must not stick to B).
   12. End of track: state Ended, position == length, zeros afterwards.
   13. `prepare` that makes the file unsupported (96 kHz file, 44.1 kHz stream): returns false, state 4,
-      silence from block 0 (only the 5 ms declick of the last output, position frozen, even when the stream
-      stopped before its fade-out rendered); recovers when prepared with a usable rate.
+      exact silence from block 0 (the new stream starts from silence, no declick from the old stream's last
+      output; position frozen, even when the stream stopped before its fade-out rendered); recovers when
+      prepared with a usable rate.
   14. Load (twice) right after an unapplied seek: the newest file plays from 0; a later seek applies.
-  15. Stream stopped before the fade-out rendered, then `prepare`: the first block is the declick of the
-      last output then zeros, position frozen (`prepare` is the stream restart marker: gain 0, no fetch).
+  15. Stream stopped before the fade-out rendered, then `prepare`: the first block is exact zeros, position
+      frozen (`prepare` is the stream restart marker: gain 0, last output 0; a playing MR fades in from 0).
   16. Full ring, streams stopped, `beginSeek`: `freeFrames()` is the whole ring and `positionFrames()` is the
       target at once (seek releases the ring like `load`).
   17. A block in flight from before `load` reaches the end of A: the later `load` + `setPlaying(true)` survive
@@ -723,6 +724,17 @@ level map only).
     numFrames, channels, renderFrames_)`, `recorder_.push(recMix_.data(), sampleCount)` (returns at
     once when not recording); (4) `buf[i] += mrLive_[i]`, `comp_.limit(buf, sampleCount)`; (5) skip
     the post-limiter RMS block (`:285-290`).
+  - Review fixes (commit "restart fade from silence ..."): the meter is measured once for both branches
+    (voice only, after master gain, before the limiter). The MR follows the voice's master stage, live and
+    recorded: master volume and, in speaker/AEC mode, `kSpeakerMasterCap` (0.7), as a per-block linear
+    ramp (`mixRecord(..., g0, g1)`), so the recording keeps the balance the singer heard and the MR
+    cannot eat the AEC's headroom. `prepare` starts the new stream from silence (`lastOut_ = 0`, fade in
+    from 0; no step to the old stream's last sample). D: estimate (last measurement of this path, else
+    40 ms / 80 ms speaker) from stream open, replaced by the first complete (input + output) measurement,
+    retried natively every 100 ms for 3 s; never changed while recording (`setRecordDelayFrames(d, true)`
+    is refused), otherwise moved through a 256-frame crossfade in `mixRecord`; the 1 s tick uses
+    `try_lock` and skips while a reopen holds the lifecycle lock. mr_sim gates 13/15/18 expect exact
+    silence/0 at the restart, gate 19 covers freeze, crossfade and the gain ramp.
   - Both branches end with `renderFrames_ += numFrames`.
   - When 1.0.8 step 16 is present its `guard_.process` stays before this block (voice only); its
     `afc_.pushReference(out, ...)` after the output copy (`processBothStreamsReady :317-320`) then
