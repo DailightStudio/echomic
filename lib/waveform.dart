@@ -1,7 +1,11 @@
 import 'dart:async';
 import 'dart:collection';
 
+import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+
+import 'ui_colors.dart';
 
 /// How many peak buckets native returns per song. Enough for a 300 dp wide card at 3 dp bars.
 const int kPeakCount = 160;
@@ -116,4 +120,68 @@ List<double> barsFor(Uint8List peaks, int bars) {
   return [
     for (final v in raw) top == 0 ? kBarFloor : (v / top).clamp(kBarFloor, 1.0),
   ];
+}
+
+/// Draws [peaks] as rounded vertical bars centred on the middle line. Bars left of [progress] (0..1) take the
+/// [played] gradient, the rest [unplayed]; a full-height [playhead] line sits at [progress].
+class WaveformPainter extends CustomPainter {
+  const WaveformPainter({
+    required this.peaks,
+    required this.progress,
+    required this.unplayed,
+    required this.playhead,
+    this.played = kNeonGradient,
+    this.barWidth = 3,
+    this.gap = 2,
+  });
+
+  final Uint8List peaks;
+  final double progress;
+  final List<Color> played;
+  final Color unplayed;
+  final Color playhead;
+  final double barWidth;
+  final double gap;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    final count = ((w + gap) / (barWidth + gap)).floor();
+    if (count <= 0 || h <= 0) return;
+    final p = progress.isNaN ? 0.0 : progress.clamp(0.0, 1.0);
+    final x = p * w;
+    final bars = barsFor(peaks, count);
+    // the bars may not fill the width exactly: centre them
+    final left = (w - (count * barWidth + (count - 1) * gap)) / 2;
+    final playedPaint = Paint()
+      ..shader = LinearGradient(colors: played)
+          .createShader(Rect.fromLTWH(0, 0, x < 1 ? 1 : x, h));
+    final unplayedPaint = Paint()..color = unplayed;
+    final r = Radius.circular(barWidth / 2);
+    for (var i = 0; i < bars.length; i++) {
+      final bx = left + i * (barWidth + gap);
+      final bh = (h * bars[i]).clamp(barWidth < h ? barWidth : h, h).toDouble();
+      final rect = Rect.fromLTWH(bx, (h - bh) / 2, barWidth, bh);
+      canvas.drawRRect(RRect.fromRectAndRadius(rect, r),
+          bx + barWidth / 2 <= x ? playedPaint : unplayedPaint);
+    }
+    final lx = x.clamp(1.0, w - 1 < 1 ? 1.0 : w - 1);
+    canvas.drawLine(
+        Offset(lx, 0),
+        Offset(lx, h),
+        Paint()
+          ..color = playhead
+          ..strokeWidth = 2);
+  }
+
+  @override
+  bool shouldRepaint(WaveformPainter old) =>
+      !identical(old.peaks, peaks) ||
+      old.progress != progress ||
+      old.unplayed != unplayed ||
+      old.playhead != playhead ||
+      !listEquals(old.played, played) ||
+      old.barWidth != barWidth ||
+      old.gap != gap;
 }

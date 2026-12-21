@@ -31,6 +31,7 @@ import 'recordings_screen.dart';
 import 'reminder.dart';
 import 'ui_colors.dart';
 import 'ui_kit.dart';
+import 'waveform.dart';
 
 part 'mr_card.dart';
 

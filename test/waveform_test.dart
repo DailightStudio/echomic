@@ -1,6 +1,9 @@
 import 'dart:async';
 
 import 'package:echomic/waveform.dart';
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -167,6 +170,39 @@ void main() {
       expect(peaksCalls(), isEmpty);
       await c.forFile('/0'); // evicted
       expect(peaksCalls(), hasLength(1));
+    });
+  });
+
+  group('WaveformPainter', () {
+    final peaks = _u(List.generate(kPeakCount, (i) => i % 256));
+    WaveformPainter make({
+      Uint8List? p,
+      double progress = 0.5,
+      Color unplayed = Colors.grey,
+    }) =>
+        WaveformPainter(
+            peaks: p ?? peaks,
+            progress: progress,
+            unplayed: unplayed,
+            playhead: Colors.white);
+
+    test('shouldRepaint follows peaks identity, progress and colours', () {
+      final a = make();
+      expect(a.shouldRepaint(make()), isFalse);
+      expect(a.shouldRepaint(make(progress: 0.6)), isTrue);
+      expect(a.shouldRepaint(make(unplayed: Colors.red)), isTrue);
+      expect(a.shouldRepaint(make(p: _u(List.of(peaks)))), isTrue);
+    });
+
+    test('paints at 300x56, at the edges and at a zero width, without throwing',
+        () {
+      for (final size in const [Size(300, 56), Size(0, 56), Size(4, 56)]) {
+        for (final progress in [0.0, 0.5, 1.0, double.nan]) {
+          final rec = ui.PictureRecorder();
+          make(progress: progress).paint(Canvas(rec), size);
+          rec.endRecording().dispose();
+        }
+      }
     });
   });
 }

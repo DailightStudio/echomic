@@ -1406,6 +1406,72 @@ void main() {
       });
     });
 
+    group('waveform', () {
+      setUp(() => PeaksClient.instance.forget('/mr/a.mp3'));
+      tearDown(() => PeaksClient.instance.forget('/mr/a.mp3'));
+
+      // the card also holds the volume slider; the seek slider spans the 90 s song
+      Finder seekSlider() =>
+          find.byWidgetPredicate((w) => w is Slider && w.max == 90000);
+
+      Finder painter() => find.byWidgetPredicate(
+          (w) => w is CustomPaint && w.painter is WaveformPainter);
+
+      testWidgets('peaks draw the waveform over the one slider',
+          (tester) async {
+        peaksReply = (_) async => {
+              'peaks': Uint8List.fromList(List.filled(kPeakCount, 100)),
+              'durationMs': 90000,
+              'cached': false,
+            };
+        nativeFiles = [_file('a.mp3')];
+        await pumpHome(tester);
+        await loadFromRecent(tester);
+        expect(painter(), findsOneWidget);
+        expect(seekSlider(), findsOneWidget);
+        final sem = find.bySemanticsLabel('재생 위치');
+        expect(sem, findsOneWidget);
+        expect(tester.getSize(sem).height, greaterThanOrEqualTo(48));
+      });
+
+      testWidgets('a tap at 75% of the waveform seeks to about 75%',
+          (tester) async {
+        peaksReply = (_) async => {
+              'peaks': Uint8List.fromList(List.filled(kPeakCount, 100)),
+              'durationMs': 90000,
+              'cached': false,
+            };
+        nativeFiles = [_file('a.mp3')];
+        await pumpHome(tester);
+        await loadFromRecent(tester);
+        final box = tester.getRect(painter());
+        await tester.tapAt(Offset(box.left + box.width * 0.75, box.center.dy));
+        await tester.pump();
+        final seek = audioCalls.lastWhere((c) => c.method == 'mrSeek');
+        final ms = (seek.arguments as Map)['ms'] as int;
+        expect(ms, closeTo(90000 * 0.75, 90000 * 0.03));
+      });
+
+      testWidgets('while the peaks are pending the plain slider shows',
+          (tester) async {
+        peaksReply = (_) => Completer<Object?>().future;
+        nativeFiles = [_file('a.mp3')];
+        await pumpHome(tester);
+        await loadFromRecent(tester);
+        expect(painter(), findsNothing);
+        expect(seekSlider(), findsOneWidget);
+        expect(tester.getSize(find.bySemanticsLabel('재생 위치')).height, 48);
+      });
+
+      testWidgets('an error reply keeps the plain slider', (tester) async {
+        nativeFiles = [_file('a.mp3')];
+        await pumpHome(tester);
+        await loadFromRecent(tester);
+        expect(painter(), findsNothing);
+        expect(seekSlider(), findsOneWidget);
+      });
+    });
+
     testWidgets('a seek drag does not outlive its song', (tester) async {
       nativeFiles = [_file('a.mp3')];
       await pumpHome(tester);

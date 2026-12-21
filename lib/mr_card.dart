@@ -160,6 +160,7 @@ class _MrCardState extends State<_MrCard> {
     final dur = _c.durationMs;
     final max = dur > 0 ? dur.toDouble() : 1.0;
     final pos = (_drag ?? _c.positionMs.toDouble()).clamp(0.0, max);
+    final peaks = _c.peaks;
     final playing = _c.state == MrPlayState.playing;
     final broken = _c.state == MrPlayState.error;
     return [
@@ -216,25 +217,55 @@ class _MrCardState extends State<_MrCard> {
         label: '재생 위치',
         value: '${formatMmSs(pos.round())} / ${formatMmSs(dur)}',
         child: SizedBox(
-          height: 48,
-          child: SliderTheme(
-            data: SliderTheme.of(context).copyWith(trackHeight: 4),
-            child: Slider(
-              value: pos,
-              min: 0,
-              max: max,
-              padding: const EdgeInsets.symmetric(horizontal: 9),
-              onChanged: dur > 0 && !broken
-                  ? (v) => setState(() {
-                        _drag = v;
-                        _dragItem = item;
-                      })
-                  : null,
-              onChangeEnd: (v) {
-                setState(() => _drag = null);
-                _c.seek(v.round());
-              },
-            ),
+          height: peaks != null ? 56 : 48,
+          child: Stack(
+            children: [
+              if (peaks != null)
+                Positioned.fill(
+                  child: ExcludeSemantics(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 9),
+                      child: CustomPaint(
+                        painter: WaveformPainter(
+                          peaks: peaks,
+                          progress: pos / max,
+                          unplayed: kTrackOff,
+                          playhead: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              Positioned.fill(
+                child: SliderTheme(
+                  data: peaks != null
+                      ? SliderTheme.of(context).copyWith(
+                          trackHeight: 56,
+                          activeTrackColor: Colors.transparent,
+                          inactiveTrackColor: Colors.transparent,
+                          thumbShape: SliderComponentShape.noThumb,
+                          overlayShape: SliderComponentShape.noOverlay,
+                        )
+                      : SliderTheme.of(context).copyWith(trackHeight: 4),
+                  child: Slider(
+                    value: pos,
+                    min: 0,
+                    max: max,
+                    padding: const EdgeInsets.symmetric(horizontal: 9),
+                    onChanged: dur > 0 && !broken
+                        ? (v) => setState(() {
+                              _drag = v;
+                              _dragItem = item;
+                            })
+                        : null,
+                    onChangeEnd: (v) {
+                      setState(() => _drag = null);
+                      _c.seek(v.round());
+                    },
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),
