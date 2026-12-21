@@ -26,7 +26,7 @@ class MrFile {
 }
 
 /// Outcome of an import: [file] on success, else [error] one of
-/// `unreadable | no_space | too_large | permission | unsupported`.
+/// `unreadable | no_space | too_large | permission | unsupported | cancelled`.
 class MrImportResult {
   const MrImportResult.ok(MrFile this.file) : error = null;
   const MrImportResult.fail(String this.error) : file = null;
@@ -94,6 +94,11 @@ class PickedUri {
 
 /// Android MR import (system picker, share-in, phone songs). iOS has no
 /// implementation yet: calls return null / empty / `unsupported`.
+///
+/// No call throws: a missing plugin and the native `no_picker` code map to the
+/// "unsupported" value, every other native failure (`busy`, `no_activity`,
+/// `detached`, `bad_args`, ...) to the "failed" value (`unreadable`, null,
+/// not granted, empty, false).
 class MrImport {
   MrImport._();
 
@@ -107,7 +112,7 @@ class MrImport {
   /// Share / open-with imports: `{'type': 'imported', ...MrFile fields}` or
   /// `{'type': 'import_error', 'code': ...}`. A share that arrived at cold
   /// start is held natively until the first listener attaches.
-  Stream<Map<String, dynamic>> get events => _events
+  late final Stream<Map<String, dynamic>> events = _events
       .receiveBroadcastStream()
       .map((e) => Map<String, dynamic>.from(e as Map));
 
@@ -115,7 +120,9 @@ class MrImport {
   Future<MrImportResult?> pick() => _guard(() async {
         final raw = await _channel.invokeMethod<Map>('pick');
         return raw == null ? null : MrImportResult.fromMap(raw);
-      }, const MrImportResult.fail('unsupported'));
+      },
+          unsupported: const MrImportResult.fail('unsupported'),
+          failed: const MrImportResult.fail('unreadable'));
 
   /// System picker without copying. Null when cancelled.
   Future<PickedUri?> pickUri() => _guard(() async {
@@ -126,7 +133,7 @@ class MrImport {
           name: raw['name'] as String?,
           durationMs: (raw['durationMs'] as num?)?.toInt(),
         );
-      }, null);
+      }, unsupported: null, failed: null);
 
   /// Asks for the audio permission (only if missing) and lists phone songs.
   /// Call only when the user opens the list.
@@ -141,7 +148,9 @@ class MrImport {
               DeviceSong.fromMap(m as Map),
           ],
         );
-      }, const DeviceSongs(granted: false));
+      },
+          unsupported: const DeviceSongs(granted: false),
+          failed: const DeviceSongs(granted: false));
 
   Future<MrImportResult> importDeviceSong(int id) => _guard(() async {
         final raw =
@@ -149,9 +158,18 @@ class MrImport {
         return raw == null
             ? const MrImportResult.fail('unreadable')
             : MrImportResult.fromMap(raw);
-      }, const MrImportResult.fail('unsupported'));
+      },
+          unsupported: const MrImportResult.fail('unsupported'),
+          failed: const MrImportResult.fail('unreadable'));
 
-  /// Files currently in app MR storage (newest first).
+  /// Aborts the import in flight (picker copy, phone song or share-in); it
+  /// deletes its partial file and reports `cancelled`. No-op when idle.
+  Future<void> cancelImport() =>
+      _guard<void>(() => _channel.invokeMethod<void>('cancelImport'),
+          unsupported: null, failed: null);
+
+  /// Files currently in app MR storage (newest first), with the title and
+  /// duration stored at import time.
   Future<List<MrFile>> list() => _guard(() async {
         final raw = await _channel.invokeMethod<List>('list');
         return [
@@ -162,19 +180,25 @@ class MrImport {
               ...(m as Map),
             }),
         ];
-      }, const <MrFile>[]);
+      }, unsupported: const <MrFile>[], failed: const <MrFile>[]);
 
   /// Deletes a file under app MR storage; false if refused or missing.
   Future<bool> delete(String file) => _guard(() async {
         final ok = await _channel.invokeMethod<bool>('delete', {'file': file});
         return ok ?? false;
-      }, false);
+      }, unsupported: false, failed: false);
 
-  Future<T> _guard<T>(Future<T> Function() body, T unsupported) async {
+  Future<T> _guard<T>(
+    Future<T> Function() body, {
+    required T unsupported,
+    required T failed,
+  }) async {
     try {
       return await body();
     } on MissingPluginException {
       return unsupported;
+    } on PlatformException catch (e) {
+      return e.code == 'no_picker' ? unsupported : failed;
     }
   }
 }

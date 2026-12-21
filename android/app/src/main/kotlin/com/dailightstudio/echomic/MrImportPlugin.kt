@@ -26,14 +26,18 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.PluginRegistry
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import org.json.JSONObject
 
 /**
- * MR (accompaniment) import: system picker, share-in / open-with, the
- * "phone songs" MediaStore list, and the copy into app storage (`filesDir/mr/`).
+ * MR (accompaniment) import: system picker, share-in / open-with (via
+ * [MrShareActivity]), the "phone songs" MediaStore list, and the copy into app
+ * storage (`filesDir/mr/<id>.<ext>` + `<id>.json` with title / duration).
  * `pickUri` hands a picked URI to Dart without copying (file echo reuses it).
  */
 class MrImportPlugin :
@@ -48,7 +52,13 @@ class MrImportPlugin :
     private lateinit var eventChannel: EventChannel
     private lateinit var appContext: Context
     private val main = Handler(Looper.getMainLooper())
+    // Copies (one at a time, can take seconds) vs. quick metadata calls, so a
+    // list / delete never waits behind a large import.
     private var worker: ExecutorService? = null
+    private var meta: ExecutorService? = null
+
+    // Bumped by cancelImport / detach; a copy that sees a new value aborts.
+    private val cancelGen = AtomicInteger(0)
 
     private var activityBinding: ActivityPluginBinding? = null
     private var eventSink: EventChannel.EventSink? = null
@@ -60,9 +70,14 @@ class MrImportPlugin :
     private var pendingKind: String? = null
     private var pendingResult: MethodChannel.Result? = null
 
+    // State of the audio-permission request in flight (survives a config change).
+    private var permRationaleBefore = false
+    private var permAskedBefore = false
+
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         appContext = binding.applicationContext
         worker = Executors.newSingleThreadExecutor()
+        meta = Executors.newSingleThreadExecutor()
         channel = MethodChannel(binding.binaryMessenger, CHANNEL)
         channel.setMethodCallHandler(this)
         eventChannel = EventChannel(binding.binaryMessenger, EVENT_CHANNEL)
@@ -84,8 +99,11 @@ class MrImportPlugin :
         channel.setMethodCallHandler(null)
         eventChannel.setStreamHandler(null)
         eventSink = null
+        cancelGen.incrementAndGet()
         worker?.shutdown()
         worker = null
+        meta?.shutdown()
+        meta = null
     }
 
     // ---- ActivityAware ----------------------------------------------------
@@ -93,7 +111,7 @@ class MrImportPlugin :
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
         bind(binding)
         // Cold start via share / open-with.
-        handleIncoming(binding.activity.intent, binding.activity)
+        handleIncoming(binding.activity.intent)
     }
 
     override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
@@ -141,6 +159,10 @@ class MrImportPlugin :
                 }
             }
             "deviceSongs" -> deviceSongs(result)
+            "cancelImport" -> {
+                cancelGen.incrementAndGet()
+                result.success(null)
+            }
             "importDeviceSong" -> {
                 val id = (call.argument<Number>("id"))?.toLong()
                 if (id == null) {
@@ -149,16 +171,16 @@ class MrImportPlugin :
                     result.success(mapOf("error" to "permission"))
                 } else {
                     val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
-                    runWorker(result) { importUri(uri) }
+                    runOn(worker, result) { importUri(uri) }
                 }
             }
-            "list" -> runWorker(result) { listFiles() }
+            "list" -> runOn(meta, result) { listFiles() }
             "delete" -> {
                 val file = call.argument<String>("file")
                 if (file == null) {
                     result.error("bad_args", "file required", null)
                 } else {
-                    runWorker(result) { deleteFile(file) }
+                    runOn(meta, result) { deleteFile(file) }
                 }
             }
             else -> result.notImplemented()
@@ -190,14 +212,13 @@ class MrImportPlugin :
         block(r)
     }
 
-    /** Runs [block] on the worker thread and answers on the main thread. */
-    private fun runWorker(result: MethodChannel.Result, block: () -> Any?) {
-        val w = worker
-        if (w == null) {
+    /** Runs [block] on [exec] and answers on the main thread. */
+    private fun runOn(exec: ExecutorService?, result: MethodChannel.Result, block: () -> Any?) {
+        if (exec == null || exec.isShutdown) {
             result.error("detached", "plugin detached", null)
             return
         }
-        w.execute {
+        exec.execute {
             val out = try {
                 block()
             } catch (e: Exception) {
@@ -221,7 +242,7 @@ class MrImportPlugin :
         val r = pendingResult ?: return true
         pendingResult = null
         pendingKind = null
-        runWorker(r) { if (kind == "pickUri") describeUri(uri) else importUri(uri) }
+        if (kind == "pickUri") runOn(meta, r) { describeUri(uri) } else runOn(worker, r) { importUri(uri) }
         return true
     }
 
@@ -232,31 +253,52 @@ class MrImportPlugin :
             "durationMs" to durationMs(uri),
         )
 
-    // ---- Share-in / open-with --------------------------------------------
+    // ---- Share-in / open-with (forwarded by MrShareActivity) ---------------
 
     override fun onNewIntent(intent: Intent): Boolean {
-        val activity = activityBinding?.activity ?: return false
-        return handleIncoming(intent, activity)
+        if (activityBinding == null) return false
+        return handleIncoming(intent)
     }
 
-    /** Imports an audio SEND / VIEW intent once; returns true if it was one. */
-    private fun handleIncoming(intent: Intent?, activity: Activity): Boolean {
-        if (intent == null) return false
-        // A launch from the recents list re-delivers the original intent.
+    private fun prefs() = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /**
+     * True when [id] was not handled before; records it. Persisted, because the
+     * system re-delivers the original intent to a recreated activity and a
+     * mutated Intent object does not survive that.
+     */
+    private fun markHandled(id: String): Boolean {
+        val p = prefs()
+        val seen = p.getString(KEY_HANDLED, "").orEmpty().split(',').filter { it.isNotEmpty() }
+        if (id in seen) return false
+        p.edit().putString(KEY_HANDLED, (seen + id).takeLast(MAX_HANDLED).joinToString(",")).apply()
+        return true
+    }
+
+    /** Imports a forwarded share once; returns true if [intent] was one. */
+    private fun handleIncoming(intent: Intent?): Boolean {
+        if (intent == null || intent.action != MrShare.ACTION) return false
+        val id = intent.getStringExtra(MrShare.EXTRA_ID) ?: return false
+        // Forged, or re-delivered after process death / from recents: not a new share.
+        if (intent.getStringExtra(MrShare.EXTRA_TOKEN) != MrShare.token) return false
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return false
-        val uri: Uri? = when (intent.action) {
-            Intent.ACTION_SEND -> streamExtra(intent) ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
-            Intent.ACTION_VIEW -> intent.data
-            else -> null
+        if (!markHandled(id)) return false
+
+        val uri = intent.data
+        val err = intent.getStringExtra(MrShare.EXTRA_ERROR)
+        if (err != null || uri == null || uri.scheme != "content") {
+            emit(mapOf("type" to "import_error", "code" to (err ?: "unreadable")))
+            return true
         }
-        if (uri == null || uri.scheme != "content") return false
-        val type = intent.type ?: appContext.contentResolver.getType(uri)
-        if (type == null || !type.startsWith("audio/")) return false
-        // So a recreate does not import the same share again.
-        activity.intent = Intent(Intent.ACTION_MAIN)
-        worker?.execute {
+        val hint = intent.getStringExtra(MrShare.EXTRA_TYPE)
+        val w = worker
+        if (w == null || w.isShutdown) {
+            emit(mapOf("type" to "import_error", "code" to "unreadable"))
+            return true
+        }
+        w.execute {
             val r = try {
-                importUri(uri)
+                importUri(uri, hint)
             } catch (e: Exception) {
                 android.util.Log.w(TAG, "share import failed", e)
                 mapOf("error" to "unreadable")
@@ -271,14 +313,6 @@ class MrImportPlugin :
         }
         return true
     }
-
-    @Suppress("DEPRECATION")
-    private fun streamExtra(intent: Intent): Uri? =
-        if (Build.VERSION.SDK_INT >= 33) {
-            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-        } else {
-            intent.getParcelableExtra(Intent.EXTRA_STREAM)
-        }
 
     private fun emit(event: Map<String, Any?>) {
         val sink = eventSink
@@ -303,7 +337,7 @@ class MrImportPlugin :
 
     private fun deviceSongs(result: MethodChannel.Result) {
         if (hasAudioPermission()) {
-            runWorker(result) { mapOf("granted" to true, "items" to querySongs()) }
+            runOn(meta, result) { mapOf("granted" to true, "items" to querySongs()) }
             return
         }
         val activity = activityBinding?.activity
@@ -313,6 +347,8 @@ class MrImportPlugin :
         }
         // Asked only here, when the user opens the phone-songs list.
         if (beginPending("deviceSongs", result)) {
+            permRationaleBefore = ActivityCompat.shouldShowRequestPermissionRationale(activity, audioPermission())
+            permAskedBefore = prefs().getBoolean(KEY_PERM_ASKED, false)
             ActivityCompat.requestPermissions(activity, arrayOf(audioPermission()), REQ_PERMISSION)
         }
     }
@@ -323,19 +359,25 @@ class MrImportPlugin :
         grantResults: IntArray,
     ): Boolean {
         if (requestCode != REQ_PERMISSION) return false
-        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
         val r = pendingResult
         if (r == null || pendingKind != "deviceSongs") return true
         pendingResult = null
         pendingKind = null
-        if (granted) {
-            runWorker(r) { mapOf("granted" to true, "items" to querySongs()) }
+        // Empty results: the request was interrupted (cancelled), not denied.
+        if (grantResults.isEmpty()) {
+            r.success(mapOf("granted" to false, "permanentlyDenied" to false, "items" to emptyList<Any>()))
+            return true
+        }
+        prefs().edit().putBoolean(KEY_PERM_ASKED, true).apply()
+        if (grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            runOn(meta, r) { mapOf("granted" to true, "items" to querySongs()) }
         } else {
-            // Denied and the system will not show the dialog again: Dart should
-            // point the user to Settings.
+            // Permanent only if the dialog can no longer appear: the system gave a
+            // rationale (or we asked before) and now gives none.
             val activity = activityBinding?.activity
-            val permanent = activity != null &&
-                !ActivityCompat.shouldShowRequestPermissionRationale(activity, audioPermission())
+            val rationaleNow = activity != null &&
+                ActivityCompat.shouldShowRequestPermissionRationale(activity, audioPermission())
+            val permanent = !rationaleNow && (permRationaleBefore || permAskedBefore)
             r.success(mapOf("granted" to false, "permanentlyDenied" to permanent, "items" to emptyList<Any>()))
         }
         return true
@@ -422,15 +464,20 @@ class MrImportPlugin :
             "audio/ogg", "application/ogg" -> return "ogg"
         }
         val ext = name?.substringAfterLast('.', "")?.lowercase().orEmpty()
-        return if (ext.matches(Regex("[a-z0-9]{1,5}"))) ext else "audio"
+        return if (ext in AUDIO_EXTENSIONS) ext else "audio"
     }
 
-    /** Copies [uri] into `mr/`, probes it, and returns the item or `{error}`. */
-    private fun importUri(uri: Uri): Map<String, Any?> {
+    /**
+     * Copies [uri] into `mr/`, probes the `.part`, writes the sidecar, then
+     * renames into place, so a kill never leaves an unprobed file visible.
+     * [typeHint] is the sender's MIME type, used only if the provider has none.
+     */
+    private fun importUri(uri: Uri, typeHint: String? = null): Map<String, Any?> {
+        val gen = cancelGen.get()
         val dir = mrDir()
-        purgeParts(dir)
+        purgeStale(dir)
         val name = displayName(uri)
-        val mime = appContext.contentResolver.getType(uri)
+        val mime = appContext.contentResolver.getType(uri) ?: typeHint
         val size = sizeOf(uri)
         if (size > MAX_BYTES) return mapOf("error" to "too_large")
         // size + 50 MB; unknown size still needs the 50 MB margin.
@@ -441,6 +488,7 @@ class MrImportPlugin :
         val id = UUID.randomUUID().toString()
         val part = File(dir, "$id.part")
         val dest = File(dir, "$id.${extensionFor(mime, name)}")
+        val sidecar = File(dir, "$id.json")
         var copied = 0L
         try {
             val input = appContext.contentResolver.openInputStream(uri)
@@ -449,6 +497,10 @@ class MrImportPlugin :
                 part.outputStream().use { outs ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
+                        if (cancelGen.get() != gen) {
+                            part.delete()
+                            return mapOf("error" to "cancelled")
+                        }
                         val n = ins.read(buf)
                         if (n < 0) break
                         copied += n
@@ -468,17 +520,27 @@ class MrImportPlugin :
             part.delete()
             return mapOf("error" to "unreadable")
         }
-        if (copied == 0L || !part.renameTo(dest)) {
+        if (copied == 0L) {
             part.delete()
             return mapOf("error" to "unreadable")
         }
+        if (cancelGen.get() != gen) {
+            part.delete()
+            return mapOf("error" to "cancelled")
+        }
 
-        val dur = probe(dest)
+        val dur = probe(part)
         if (dur == null) {
-            dest.delete()
+            part.delete()
             return mapOf("error" to "unreadable")
         }
         val title = (name ?: uri.lastPathSegment ?: "MR").substringBeforeLast('.').ifBlank { "MR" }
+        // Sidecar first: a media file without one is an orphan and gets purged.
+        if (!writeSidecar(sidecar, title, dur) || !part.renameTo(dest)) {
+            part.delete()
+            sidecar.delete()
+            return mapOf("error" to "unreadable")
+        }
         return mapOf(
             "id" to id,
             "file" to dest.absolutePath,
@@ -487,6 +549,28 @@ class MrImportPlugin :
             "bytes" to dest.length(),
         )
     }
+
+    /** Writes `{title, durationMs}` via a temp file + rename so it is never torn. */
+    private fun writeSidecar(target: File, title: String, durationMs: Long): Boolean {
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        return try {
+            FileOutputStream(tmp).use { out ->
+                out.write(JSONObject().put("title", title).put("durationMs", durationMs).toString().toByteArray())
+                out.fd.sync()
+            }
+            tmp.renameTo(target)
+        } catch (e: Exception) {
+            tmp.delete()
+            false
+        }
+    }
+
+    private fun readSidecar(f: File): JSONObject? =
+        try {
+            JSONObject(f.readText())
+        } catch (e: Exception) {
+            null
+        }
 
     /** Duration in ms when [f] has an audio track the platform can open, else null. */
     private fun probe(f: File): Long? {
@@ -520,28 +604,56 @@ class MrImportPlugin :
         }
     }
 
-    /** Leftovers of an import killed mid-copy. */
-    private fun purgeParts(dir: File) {
-        val cutoff = System.currentTimeMillis() - 10 * 60 * 1000L
-        dir.listFiles { f -> f.name.endsWith(".part") && f.lastModified() < cutoff }?.forEach { it.delete() }
+    /** Leftovers of an import killed mid-copy (old enough not to be in flight). */
+    private fun purgeStale(dir: File) {
+        val cutoff = System.currentTimeMillis() - STALE_MS
+        dir.listFiles { f -> (f.name.endsWith(".part") || f.name.endsWith(".tmp")) && f.lastModified() < cutoff }
+            ?.forEach { it.delete() }
     }
 
-    private fun listFiles(): List<Map<String, Any?>> =
-        mrDir().listFiles { f -> f.isFile && !f.name.endsWith(".part") }
-            ?.sortedByDescending { it.lastModified() }
-            ?.map {
-                mapOf(
-                    "id" to it.nameWithoutExtension,
-                    "file" to it.absolutePath,
-                    "bytes" to it.length(),
-                    "modifiedMs" to it.lastModified(),
-                )
-            } ?: emptyList()
+    private fun isMedia(f: File) =
+        f.isFile && !f.name.endsWith(".part") && !f.name.endsWith(".tmp") && !f.name.endsWith(".json")
 
-    /** Deletes [path] only when it is a direct child of `mr/`. */
+    /** Imported files with their stored title / duration; purges orphans. */
+    private fun listFiles(): List<Map<String, Any?>> {
+        val dir = mrDir()
+        purgeStale(dir)
+        val files = dir.listFiles() ?: return emptyList()
+        val media = files.filter { isMedia(it) }
+        val ids = media.map { it.nameWithoutExtension }.toSet()
+        // A sidecar without media is either mid-import (fresh) or left by a kill (old).
+        val cutoff = System.currentTimeMillis() - STALE_MS
+        files.filter { it.isFile && it.name.endsWith(".json") && it.nameWithoutExtension !in ids && it.lastModified() < cutoff }
+            .forEach { it.delete() }
+        val out = ArrayList<Map<String, Any?>>()
+        for (f in media.sortedByDescending { it.lastModified() }) {
+            val id = f.nameWithoutExtension
+            val side = readSidecar(File(dir, "$id.json"))
+            if (side == null) {
+                // No (valid) sidecar: never fully imported. Sidecar is written before the rename.
+                f.delete()
+                continue
+            }
+            out.add(
+                mapOf(
+                    "id" to id,
+                    "file" to f.absolutePath,
+                    "title" to side.optString("title", ""),
+                    "durationMs" to side.optLong("durationMs", 0L),
+                    "bytes" to f.length(),
+                    "modifiedMs" to f.lastModified(),
+                ),
+            )
+        }
+        return out
+    }
+
+    /** Deletes [path] (and its sidecar) only when it is a direct child of `mr/`. */
     private fun deleteFile(path: String): Boolean {
         val f = File(path).canonicalFile
-        if (f.parentFile != mrDir().canonicalFile) return false
+        val dir = mrDir().canonicalFile
+        if (f.parentFile != dir || !isMedia(f)) return false
+        File(dir, f.nameWithoutExtension + ".json").delete()
         return f.delete()
     }
 
@@ -549,6 +661,11 @@ class MrImportPlugin :
         private const val TAG = "MrImportPlugin"
         private const val CHANNEL = "com.dailightstudio.echomic/mr_import"
         private const val EVENT_CHANNEL = "com.dailightstudio.echomic/mr_import_events"
+        private const val PREFS = "mr_import"
+        private const val KEY_HANDLED = "handled_ids"
+        private const val KEY_PERM_ASKED = "audio_perm_asked"
+        private const val MAX_HANDLED = 16
+        private const val STALE_MS = 10 * 60 * 1000L
 
         // Distinct from other plugins' request codes (only the low 16 bits count).
         private const val REQ_PICK = 41701
@@ -559,6 +676,11 @@ class MrImportPlugin :
         private const val MIN_SONG_MS = 30_000L
         private const val MAX_SONGS = 500
         private const val MAX_HELD_EVENTS = 8
+
+        private val AUDIO_EXTENSIONS = setOf(
+            "mp3", "m4a", "mp4", "aac", "wav", "flac", "ogg", "oga", "opus",
+            "amr", "awb", "3gp", "mka",
+        )
 
         private val PICK_MIME_TYPES = arrayOf(
             "audio/mpeg", "audio/mp4", "audio/x-m4a", "audio/aac",

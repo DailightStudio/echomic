@@ -76,6 +76,57 @@ void main() {
     expect(r.error, 'permission');
   });
 
+  test('native error codes map to documented values, never throw', () async {
+    for (final code in ['busy', 'no_activity', 'detached', 'bad_args']) {
+      mock((c) async => throw PlatformException(code: code));
+      expect((await MrImport.instance.pick())!.error, 'unreadable',
+          reason: code);
+      expect(await MrImport.instance.pickUri(), isNull, reason: code);
+      final d = await MrImport.instance.deviceSongs();
+      expect(d.granted, isFalse, reason: code);
+      expect(d.permanentlyDenied, isFalse, reason: code);
+      expect((await MrImport.instance.importDeviceSong(1)).error, 'unreadable',
+          reason: code);
+      expect(await MrImport.instance.list(), isEmpty, reason: code);
+      expect(await MrImport.instance.delete('/x'), isFalse, reason: code);
+      await MrImport.instance.cancelImport();
+    }
+    mock((c) async => throw PlatformException(code: 'no_picker'));
+    expect((await MrImport.instance.pick())!.error, 'unsupported');
+    expect((await MrImport.instance.importDeviceSong(1)).error, 'unsupported');
+  });
+
+  test('cancelImport calls native; cancelled error maps through', () async {
+    MethodCall? seen;
+    mock((c) async {
+      seen = c;
+      return c.method == 'pick' ? {'error': 'cancelled'} : null;
+    });
+    await MrImport.instance.cancelImport();
+    expect(seen!.method, 'cancelImport');
+    expect((await MrImport.instance.pick())!.error, 'cancelled');
+  });
+
+  test('list returns stored title and duration', () async {
+    mock((c) async => [
+          {
+            'id': 'a',
+            'file': '/x/a.mp3',
+            'title': 'Kept',
+            'durationMs': 180000,
+            'bytes': 9,
+          }
+        ]);
+    final l = await MrImport.instance.list();
+    expect(l.single.title, 'Kept');
+    expect(l.single.durationMs, 180000);
+  });
+
+  test('events is one cached stream', () {
+    expect(
+        identical(MrImport.instance.events, MrImport.instance.events), isTrue);
+  });
+
   test('missing plugin (iOS) degrades instead of throwing', () async {
     expect(await MrImport.instance.pick(), isA<MrImportResult>());
     expect((await MrImport.instance.pick())!.error, 'unsupported');
@@ -83,5 +134,6 @@ void main() {
     expect((await MrImport.instance.deviceSongs()).granted, isFalse);
     expect(await MrImport.instance.list(), isEmpty);
     expect(await MrImport.instance.delete('/x'), isFalse);
+    await MrImport.instance.cancelImport();
   });
 }
