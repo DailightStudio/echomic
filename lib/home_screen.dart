@@ -18,6 +18,7 @@ import 'engagement.dart';
 import 'pitch.dart';
 import 'pitch_panel.dart';
 import 'pitch_score.dart';
+import 'premium.dart';
 import 'premium_sheet.dart';
 import 'purchases.dart';
 import 'recordings_screen.dart';
@@ -91,6 +92,10 @@ String _stoppedMessage(String? reason) => switch (reason) {
       'interruption' => '전화나 다른 앱 소리 때문에 멈췄습니다. 다시 시작해 주세요.',
       _ => '마이크 연결이 끊겨 멈췄습니다. 다시 시작해 주세요.',
     };
+
+/// Clock for session start and length; tests move it to fake a long session.
+@visibleForTesting
+DateTime Function() sessionClock = DateTime.now;
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -221,7 +226,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             final byUser = reason == 'user';
             if (running && !_running) {
               WakelockPlus.enable();
-              _session ??= EchoSession(DateTime.now(), _output, _speakerAec);
+              _session ??= EchoSession(sessionClock(), _output, _speakerAec);
               _pitchScorer.reset();
               setState(() {
                 _running = true;
@@ -241,7 +246,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               final session = _session;
               Analytics.echoStop(
                 reason ?? 'unknown',
-                session?.elapsed(DateTime.now()),
+                session?.elapsed(sessionClock()),
                 session?.output ?? _output,
                 session?.speakerAec ?? _speakerAec,
                 freqShift: _freqShiftEnabled,
@@ -283,6 +288,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       Reminder.cancelIfReturned();
       Purchases.init();
+      Premium.refresh(); // the trial's expiry timer does not run in deep sleep
       if (_running && _pitchView) {
         _clearPitch();
         _pitchScorer.add(null); // the pause is not part of a held note
@@ -647,13 +653,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _afterUserStop(Duration played, PitchScore? score) async {
     final endedAt = DateTime.now();
     // The score sheet is the natural break: no interstitial on top of it.
-    final bool adShown;
-    if (score != null) {
-      await _showPitchScore(score);
-      adShown = false;
-    } else {
-      adShown = await StopInterstitial.maybeShow(played);
-    }
+    // The session still counts toward the interstitial grace period.
+    final adShown =
+        await StopInterstitial.maybeShow(played, show: score == null);
+    if (score != null) await _showPitchScore(score);
     if (played < const Duration(seconds: 60)) return;
     await Engagement.realSessionEnded();
     await Reminder.maybeScheduleAfterSession(endedAt: endedAt, adShown: adShown);
@@ -684,7 +687,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         });
         final session = _session;
         _session = null;
-        final played = session?.elapsed(DateTime.now());
+        final played = session?.elapsed(sessionClock());
         Analytics.echoStop(
           'user',
           played,
@@ -748,7 +751,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         engineStarted = ok;
         if (ok) {
           WakelockPlus.enable();
-          _session = EchoSession(DateTime.now(), _output, _speakerAec);
+          _session = EchoSession(sessionClock(), _output, _speakerAec);
           _pitchScorer.reset();
           await _refreshRoute();
           final session = _session;
@@ -1061,6 +1064,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             value: _pitchView,
                             onChanged: (v) {
                               setState(() => _pitchView = v);
+                              _pitchScorer.add(null); // frames stop or restart
                               if (_running) _setPitchMonitor(v);
                               if (!v) _clearPitch();
                               _savePrefs();

@@ -17,9 +17,12 @@ class Premium {
   /// Length of one rewarded unlock. Longer requests are clamped to this.
   static const trialLength = Duration(minutes: 15);
 
-  /// A stored expiry further out than this was not written by us (clock
-  /// tampering or corruption) and is discarded.
-  static const _maxStoredAhead = Duration(minutes: 16);
+  /// An expiry further out than this was not written by us (clock set back,
+  /// tampering or corruption). [trialLength] plus 5 minutes of slack so a
+  /// small clock correction (NTP) does not wipe an earned trial. Checked on
+  /// load and on every refresh, so winding the clock back mid-trial ends it
+  /// instead of extending it.
+  static const _maxAhead = Duration(minutes: 20);
 
   /// Overridable clock for tests.
   @visibleForTesting
@@ -34,13 +37,22 @@ class Premium {
 
   static bool get owned => Ads.removed.value;
 
-  /// Time left on the trial, or null when none is running.
+  /// Time left on the trial, or null when none is running (or the clock was
+  /// set back so far that the expiry cannot be ours).
   static Duration? get trialLeft {
     final until = _trialUntil;
     if (until == null) return null;
     final left = until.difference(now());
-    return left > Duration.zero ? left : null;
+    return left > Duration.zero && left <= _maxAhead ? left : null;
   }
+
+  /// Authoritative entitlement check: owned, or a trial that is still running
+  /// by the clock right now. Unlike [active] it does not depend on the expiry
+  /// [Timer] having fired, which does not run while the device sleeps.
+  static bool get entitled => owned || trialLeft != null;
+
+  /// Re-evaluate against the clock. Call on app resume.
+  static void refresh() => _refresh();
 
   /// Call after [Ads.loadEntitlement]. Never throws.
   static Future<void> load() async {
@@ -54,10 +66,9 @@ class Premium {
       final ms = prefs.getInt(_trialKey);
       if (ms != null) {
         final until = DateTime.fromMillisecondsSinceEpoch(ms);
-        final t = now();
-        if (until.isAfter(t) && !until.isAfter(t.add(_maxStoredAhead))) {
-          _trialUntil = until;
-        } else {
+        _trialUntil = until;
+        if (trialLeft == null) {
+          _trialUntil = null;
           await prefs.remove(_trialKey);
         }
       }

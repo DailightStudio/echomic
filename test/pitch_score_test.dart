@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 PitchScore? _sing({
   double offsetCents = 0,
   double vibratoCents = 0,
+  double vibratoHz = 5,
   double seconds = 30,
   double? Function(int frame)? override,
 }) {
@@ -15,7 +16,7 @@ PitchScore? _sing({
   final frames = (seconds * 20).round();
   for (var f = 0; f < frames; f++) {
     final note = melody[(f ~/ 40) % melody.length];
-    final vib = vibratoCents * math.sin(2 * math.pi * 5 * f * 0.05);
+    final vib = vibratoCents * math.sin(2 * math.pi * vibratoHz * f * 0.05);
     s.add(override != null ? override(f) : note + (offsetCents + vib) / 100);
   }
   return s.result();
@@ -38,6 +39,28 @@ void main() {
     final straight = _sing()!.total;
     final vib = _sing(vibratoCents: 25)!.total;
     expect(straight - vib, lessThanOrEqualTo(10));
+  });
+
+  test('wide vibrato (+-60 and +-80 cents at 6 Hz) still forms held notes', () {
+    final straight = _sing()!;
+    for (final width in [60.0, 80.0]) {
+      final r = _sing(vibratoCents: width, vibratoHz: 6);
+      expect(r, isNotNull, reason: 'vibrato +-$width');
+      expect(r!.heldNotes, greaterThanOrEqualTo(12));
+      expect(r.low.display, contains('C4'));
+      expect(r.high.display, contains('C5'));
+      // The centre of the swing is on pitch; only steadiness pays for it.
+      expect(r.accuracy, greaterThanOrEqualTo(straight.accuracy - 5));
+    }
+  });
+
+  test('a step to the next semitone still ends the note', () {
+    final s = PitchScorer();
+    // 16 notes, each a semitone above the last, 1.5 s long, no rests.
+    for (var f = 0; f < 16 * 30; f++) {
+      s.add(60.0 + f ~/ 30);
+    }
+    expect(s.result()!.heldNotes, 16);
   });
 
   test('silence, too short and too few notes return null', () {

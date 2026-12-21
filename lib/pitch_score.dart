@@ -33,9 +33,13 @@ class PitchScore {
 /// Scores the stream of smoothed fractional MIDI values (null = unvoiced)
 /// that feeds the pitch panel. Pure Dart, one [add] per frame.
 ///
-/// A held note is a run of consecutive voiced frames within +-50 cents of the
-/// run's own nearest semitone lasting at least [minHeldMs]. Pitch is read from
-/// the singer's input, so the score is the same with auto-tune held or not.
+/// A held note is a run of consecutive voiced frames lasting at least
+/// [minHeldMs] whose pitch, averaged over a sliding [minHeldMs] window, stays
+/// within +-50 cents of the run's own nearest semitone. Averaging first means
+/// vibrato of any width (a 6 Hz swing of +-80 cents averages out over 300 ms)
+/// does not split a note, while a real step to another semitone still does.
+/// Pitch is read from the singer's input, so the score is the same with
+/// auto-tune held or not.
 class PitchScorer {
   PitchScorer({this.frameMs = 50});
 
@@ -46,8 +50,10 @@ class PitchScorer {
   static const double accuracyWeight = 0.8;
   static const double steadinessWeight = 0.2;
 
-  final List<double> _run = <double>[];
-  double _runSum = 0;
+  final List<double> _run = <double>[]; // raw frames of the current run
+  double _runSmoothSum = 0; // sum of the sliding means of those frames
+  final List<double> _window = <double>[]; // last voiced frames, for the mean
+  double _windowSum = 0;
   final List<double> _noteDevCents = <double>[];
   final List<double> _frameDiffCents = <double>[];
   int _low = 0;
@@ -58,7 +64,9 @@ class PitchScorer {
 
   void reset() {
     _run.clear();
-    _runSum = 0;
+    _runSmoothSum = 0;
+    _window.clear();
+    _windowSum = 0;
     _noteDevCents.clear();
     _frameDiffCents.clear();
     _low = 0;
@@ -69,15 +77,21 @@ class PitchScorer {
   void add(double? midi) {
     if (midi == null || !midi.isFinite) {
       _closeRun();
+      _window.clear();
+      _windowSum = 0;
       return;
     }
     _voicedFrames++;
+    _window.add(midi);
+    _windowSum += midi;
+    if (_window.length > _minHeldFrames) _windowSum -= _window.removeAt(0);
+    final smooth = _windowSum / _window.length;
     if (_run.isNotEmpty) {
-      final center = (_runSum / _run.length).roundToDouble();
-      if ((midi - center).abs() > 0.5) _closeRun();
+      final center = (_runSmoothSum / _run.length).roundToDouble();
+      if ((smooth - center).abs() > 0.5) _closeRun();
     }
     _run.add(midi);
-    _runSum += midi;
+    _runSmoothSum += smooth;
   }
 
   void _closeRun() {
@@ -91,7 +105,7 @@ class PitchScorer {
       if (_noteDevCents.length == 1 || note > _high) _high = note;
     }
     _run.clear();
-    _runSum = 0;
+    _runSmoothSum = 0;
   }
 
   /// Null until there is enough singing to judge (20 s voiced, 8 held notes).
@@ -106,7 +120,7 @@ class PitchScorer {
       .._high = _high
       .._voicedFrames = _voicedFrames
       .._run.addAll(_run)
-      .._runSum = _runSum;
+      .._runSmoothSum = _runSmoothSum;
     snap._closeRun();
     if (snap._noteDevCents.length < minHeldNotes) return null;
 

@@ -1,7 +1,9 @@
 import 'dart:math' as math;
 
+import 'package:echomic/ads.dart';
 import 'package:echomic/analytics.dart';
 import 'package:echomic/home_screen.dart';
+import 'package:echomic/premium.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -57,6 +59,9 @@ void main() {
 
   tearDown(() {
     Analytics.logTap = null;
+    sessionClock = DateTime.now;
+    Premium.reset();
+    Ads.removed.value = false;
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(_audio, null);
@@ -143,6 +148,76 @@ void main() {
     await stop(tester);
     expect(find.byKey(const Key('pitchScoreSheet')), findsNothing);
     expect(logged.containsKey('pitch_score'), isFalse);
+  });
+
+  testWidgets('a scored stop still counts the session for the interstitial',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({'guideShown': true});
+    final t0 = DateTime(2026, 12, 21, 12);
+    sessionClock = () => t0;
+    await start(tester);
+    await sing(tester, 13);
+    sessionClock = () => t0.add(const Duration(minutes: 2));
+    await stop(tester);
+    expect(find.byKey(const Key('pitchScoreSheet')), findsOneWidget);
+    final p = await SharedPreferences.getInstance();
+    expect(p.getInt('adSessions'), 1);
+  });
+
+  testWidgets('toggling the pitch display ends the held note in progress',
+      (tester) async {
+    tester.view.physicalSize = const Size(800, 3000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await start(tester);
+    // Two short bursts of C3 around the toggle must not merge into one held
+    // note (and so must not pull the range down to C3).
+    Future<void> burst() async {
+      for (var f = 0; f < 4; f++) {
+        sink!.success({'type': 'level', 'rms': 0.2, 'hz': _hz(48)});
+      }
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    }
+
+    await burst();
+    await tester.tap(find.text('고급 설정'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    final toggle = find.widgetWithText(SwitchListTile, '음정 표시');
+    await tester.tap(toggle); // off
+    await tester.pump();
+    await tester.tap(toggle); // on
+    await tester.pump();
+    await burst();
+    for (var f = 0; f < 4; f++) {
+      sink!.success({'type': 'level', 'rms': 0.0, 'hz': 0.0});
+    }
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await sing(tester, 13);
+    await stop(tester);
+
+    expect(find.byKey(const Key('pitchScoreSheet')), findsOneWidget);
+    expect(find.textContaining('도 · C4 ~'), findsOneWidget,
+        reason: 'the split C3 burst must not count as a held note');
+  });
+
+  testWidgets('resuming the app ends a trial whose timer never fired',
+      (tester) async {
+    final t0 = DateTime(2026, 12, 21, 12);
+    var clock = t0;
+    Premium.now = () => clock;
+    await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+    await tester.pump(const Duration(milliseconds: 50));
+    await Premium.grantTrial(Premium.trialLength);
+    clock = t0.add(const Duration(minutes: 40));
+    expect(Premium.active.value, isTrue);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(Premium.active.value, isFalse);
+    // Let the store lookup that resume starts run into its time limits.
+    await tester.pump(const Duration(seconds: 15));
+    await tester.pump(const Duration(seconds: 15));
   });
 
   test('score buckets', () {

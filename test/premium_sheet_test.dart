@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:echomic/ads.dart';
 import 'package:echomic/analytics.dart';
+import 'package:echomic/audio_engine.dart';
 import 'package:echomic/main.dart';
 import 'package:echomic/purchases.dart';
 import 'package:echomic/premium.dart';
@@ -405,6 +406,86 @@ void main() {
     expect(find.byType(PremiumSheet), findsNothing);
     expect(results, [false, true]);
     expect(events, isEmpty);
+    Premium.reset();
+  });
+
+  testWidgets('trial button says what it unlocks and that the banner stays',
+      (tester) async {
+    RewardedUnlock.available.value = true;
+    await openSheet(tester);
+    expect(find.byKey(const Key('trialNote')), findsOneWidget);
+    expect(find.textContaining('배너 광고는 그대로'), findsOneWidget);
+    // Only the shipped perk is listed as live; the rest say they are coming.
+    expect(find.text('광고가 모두 사라져요'), findsOneWidget);
+    expect(find.textContaining('곧 추가돼요'), findsNWidgets(3));
+    expect(find.byIcon(Icons.check_circle_rounded), findsOneWidget);
+  });
+
+  testWidgets('the rewarded button appears when a trial ends under the sheet',
+      (tester) async {
+    final t0 = DateTime(2026, 12, 21, 12);
+    var clock = t0;
+    Premium.now = () => clock;
+    RewardedUnlock.available.value = true;
+    await Premium.grantTrial(Premium.trialLength);
+    await openSheet(tester);
+    expect(watchButton(), findsNothing);
+    expect(events, ['iap_shown']);
+
+    clock = t0.add(Premium.trialLength);
+    await tester.pump(Premium.trialLength);
+    await tester.pump();
+    expect(Premium.active.value, isFalse);
+    expect(watchButton(), findsOneWidget);
+    expect(events, ['iap_shown', 'rewarded_offer']);
+  });
+
+  testWidgets('requirePremium trusts the clock, not the expiry timer',
+      (tester) async {
+    final t0 = DateTime(2026, 12, 21, 12);
+    var clock = t0;
+    Premium.now = () => clock;
+    await Premium.grantTrial(Premium.trialLength);
+    final results = <bool>[];
+    await openWith(tester, (context) async {
+      results.add(await requirePremium(context, 'style'));
+    });
+    expect(results, [true]);
+    expect(find.byType(PremiumSheet), findsNothing);
+
+    // Deep sleep: 40 minutes pass, the Timer never fired, notifier is stale.
+    clock = t0.add(const Duration(minutes: 40));
+    expect(Premium.active.value, isTrue);
+    await tester.tap(find.text('열기'));
+    await tester.pumpAndSettle();
+    expect(find.byType(PremiumSheet), findsOneWidget);
+    expect(Premium.active.value, isFalse);
+    expect(events, contains('premium_gate'));
+    expect(results, [true]);
+  });
+
+  testWidgets('no sheet or gate prompt while a mic session is running',
+      (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const channel = MethodChannel('com.dailightstudio.echomic/audio');
+    messenger.setMockMethodCallHandler(channel, (call) async => true);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.runAsync(AudioEngine.instance.start);
+    addTearDown(() => tester.runAsync(AudioEngine.instance.stop));
+
+    final results = <bool>[];
+    await openWith(tester, (context) async {
+      results.add(await requirePremium(context, 'style'));
+    });
+    expect(find.byType(PremiumSheet), findsNothing);
+    expect(results, [false]);
+    expect(events, isEmpty);
+
+    await Premium.grantTrial(Premium.trialLength);
+    await tester.tap(find.text('열기'));
+    await tester.pumpAndSettle();
+    expect(results, [false, true], reason: 'entitled users pass without UI');
+    expect(await RewardedUnlock.show(), isFalse);
     Premium.reset();
   });
 

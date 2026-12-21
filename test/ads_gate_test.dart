@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:echomic/ads.dart';
 import 'package:echomic/analytics.dart';
 import 'package:echomic/premium.dart';
@@ -63,8 +65,38 @@ void main() {
     await round.earned();
     expect(Premium.active.value, isTrue);
     expect(Premium.trialLeft, isNotNull);
-    expect(round.dismissed(), isTrue);
+    expect(await round.dismissed(), isTrue);
     expect(events, ['rewarded_earned']);
+  });
+
+  test('rewarded: an earned callback just after dismiss still counts',
+      () async {
+    await Premium.load();
+    final round = RewardedRound();
+    final answer = round.dismissed();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    unawaited(round.earned());
+    expect(await answer, isTrue);
+    expect(Premium.active.value, isTrue);
+  });
+
+  test('rewarded: no earned callback after dismiss answers false after the wait',
+      () async {
+    final round = RewardedRound();
+    final sw = Stopwatch()..start();
+    expect(await round.dismissed(wait: const Duration(milliseconds: 50)),
+        isFalse);
+    expect(sw.elapsedMilliseconds, lessThan(400));
+  });
+
+  test('a scored stop (show: false) still counts the session', () async {
+    SharedPreferences.setMockInitialValues({'adSessions': 1});
+    expect(
+        await StopInterstitial.maybeShow(const Duration(minutes: 5),
+            show: false),
+        isFalse);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getInt('adSessions'), 2);
   });
 
   test('rewarded: dismiss or failure without reward grants nothing', () async {
@@ -72,7 +104,7 @@ void main() {
     Analytics.logTap = (name, p) => events.add(name);
     await Premium.load();
     final round = RewardedRound();
-    expect(round.dismissed(), isFalse);
+    expect(await round.dismissed(wait: Duration.zero), isFalse);
     round.failed('show_3');
     expect(Premium.active.value, isFalse);
     expect(Premium.trialLeft, isNull);

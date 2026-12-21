@@ -101,6 +101,53 @@ void main() {
     expect(await storedTrial(), isNull);
   });
 
+  test('stored expiry within the slack survives a small clock correction',
+      () async {
+    final ahead = t0.add(const Duration(minutes: 19)).millisecondsSinceEpoch;
+    SharedPreferences.setMockInitialValues({'premiumTrialUntil': ahead});
+    await Premium.load();
+    expect(Premium.active.value, isTrue);
+    expect(Premium.trialLeft, const Duration(minutes: 19));
+    Premium.reset();
+    final beyond = t0.add(const Duration(minutes: 21)).millisecondsSinceEpoch;
+    SharedPreferences.setMockInitialValues({'premiumTrialUntil': beyond});
+    await Premium.load();
+    expect(Premium.active.value, isFalse);
+    expect(await storedTrial(), isNull);
+  });
+
+  test('setting the clock back a day mid-trial ends it', () async {
+    await Premium.load();
+    await Premium.grantTrial(const Duration(minutes: 15));
+    expect(Premium.active.value, isTrue);
+    clock = t0.subtract(const Duration(days: 1));
+    expect(Premium.trialLeft, isNull);
+    expect(Premium.entitled, isFalse);
+    Premium.refresh();
+    expect(Premium.active.value, isFalse);
+    expect(await storedTrial(), isNull);
+  });
+
+  test('a small clock step back keeps the trial', () async {
+    await Premium.load();
+    await Premium.grantTrial(const Duration(minutes: 15));
+    clock = t0.subtract(const Duration(minutes: 3));
+    Premium.refresh();
+    expect(Premium.active.value, isTrue);
+  });
+
+  testWidgets('entitled follows the clock when the expiry timer never fires',
+      (tester) async {
+    await Premium.load();
+    await Premium.grantTrial(const Duration(minutes: 15));
+    // Deep sleep: the clock moved on, the Timer did not run.
+    clock = t0.add(const Duration(minutes: 40));
+    expect(Premium.active.value, isTrue);
+    expect(Premium.entitled, isFalse);
+    Premium.refresh();
+    expect(Premium.active.value, isFalse);
+  });
+
   test('expired stored value is cleared', () async {
     final past = t0.subtract(const Duration(minutes: 1)).millisecondsSinceEpoch;
     SharedPreferences.setMockInitialValues({'premiumTrialUntil': past});

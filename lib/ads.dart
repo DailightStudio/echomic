@@ -7,6 +7,7 @@ import 'package:google_mobile_ads/google_mobile_ads.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'analytics.dart';
+import 'audio_engine.dart';
 import 'premium.dart';
 
 /// AdMob setup: consent (UMP) first, then SDK init. A banner while singing and
@@ -291,7 +292,9 @@ class StopInterstitial {
 
   /// Call after the audio engine has stopped.
   /// Returns true when the ad has been handed off to the SDK for display.
-  static Future<bool> maybeShow(Duration session) async {
+  /// With [show] false the session is still counted toward the grace period
+  /// but no ad is shown (something else, e.g. the score sheet, owns the break).
+  static Future<bool> maybeShow(Duration session, {bool show = true}) async {
     if (!Ads.enabled) return false;
     if (session < _minSession) {
       if (_ad == null) preload();
@@ -301,7 +304,7 @@ class StopInterstitial {
     if (!Ads.enabled) return false;
     final sessions = (p.getInt(_sessionsKey) ?? 0) + 1;
     await p.setInt(_sessionsKey, sessions);
-    if (!Ads.enabled) return false;
+    if (!Ads.enabled || !show) return false;
     final ad = _ad;
     final last = _lastShown;
     if (ad == null ||
@@ -398,6 +401,11 @@ class RewardedUnlock {
   /// is in flight, or the user closed it early.
   static Future<bool> show() async {
     if (!Ads.enabled || _showing) return false;
+    if (AudioEngine.instance.isRunning) {
+      // Nothing full-screen ever interrupts a live mic session.
+      debugPrint('rewarded ad refused: mic session running');
+      return false;
+    }
     final ad = _ad;
     if (ad == null) {
       preload();
@@ -414,7 +422,9 @@ class RewardedUnlock {
         ad.dispose();
         _showing = false;
         preload();
-        if (!done.isCompleted) done.complete(round.dismissed());
+        round.dismissed().then((earned) {
+          if (!done.isCompleted) done.complete(earned);
+        });
       },
       onAdFailedToShowFullScreenContent: (ad, err) {
         ad.dispose();
@@ -442,16 +452,30 @@ class RewardedUnlock {
 @visibleForTesting
 class RewardedRound {
   bool _earned = false;
+  final Completer<void> _granted = Completer<void>();
 
   /// The SDK's earned-reward callback: the only place a trial is granted.
   Future<void> earned() async {
     if (_earned) return;
     _earned = true;
-    if (await Premium.grantTrial(Premium.trialLength)) Analytics.rewardedEarned();
+    try {
+      if (await Premium.grantTrial(Premium.trialLength)) Analytics.rewardedEarned();
+    } finally {
+      _granted.complete();
+    }
   }
 
-  /// The ad closed. Returns whether the reward had been earned.
-  bool dismissed() => _earned;
+  /// The ad closed. Returns whether the reward was earned. The SDK can deliver
+  /// the earned callback just after the dismiss callback, so wait up to [wait]
+  /// for it (and for the grant to finish) before answering.
+  Future<bool> dismissed({
+    Duration wait = const Duration(milliseconds: 500),
+  }) async {
+    if (!_granted.isCompleted) {
+      await _granted.future.timeout(wait, onTimeout: () {});
+    }
+    return _earned;
+  }
 
   void failed(String code) => Analytics.rewardedFail(code);
 }

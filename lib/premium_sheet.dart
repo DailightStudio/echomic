@@ -4,18 +4,30 @@ import 'package:flutter/material.dart';
 
 import 'ads.dart';
 import 'analytics.dart';
+import 'audio_engine.dart';
 import 'premium.dart';
 import 'purchases.dart';
 import 'ui_colors.dart';
 
-/// Gate for a premium-only feature. True when Premium is active (owned or a
-/// rewarded trial); otherwise logs the gate, opens the sheet, and answers with
-/// the entitlement after it closes. Denies when the sheet could not open.
+/// Gate for a premium-only feature. True when Premium is entitled (owned or a
+/// rewarded trial still running by the clock); otherwise logs the gate, opens
+/// the sheet, and answers with the entitlement after it closes. Denies, with a
+/// log line, while a mic session is running: nothing full-screen may cover a
+/// live session (ads.dart), and the sheet can offer a rewarded ad.
+///
+/// A trial ends on its own. A feature gated through here must keep listening
+/// to [Premium.active] and switch itself off when it turns false.
 Future<bool> requirePremium(BuildContext context, String feature) async {
-  if (Premium.active.value) return true;
+  Premium.refresh(); // the expiry timer does not run while the device sleeps
+  if (Premium.entitled) return true;
+  if (AudioEngine.instance.isRunning) {
+    debugPrint('premium gate "$feature" refused: mic session running');
+    return false;
+  }
   Analytics.premiumGate(feature);
   await showPremiumSheet(context, feature: feature);
-  return Premium.active.value;
+  Premium.refresh();
+  return Premium.entitled;
 }
 
 /// [feature] is what the user was reaching for ('menu' from the app bar).
@@ -26,6 +38,10 @@ Future<void> showPremiumSheet(
   Future<bool> Function()? watchAd,
 }) async {
   if (Ads.removed.value || ModalRoute.isCurrentOf(context) == false) return;
+  if (AudioEngine.instance.isRunning) {
+    debugPrint('premium sheet refused: mic session running');
+    return;
+  }
   Analytics.iapShown();
   // A previous listing query may have run while the device was offline.
   if (Purchases.state.value == StoreState.unavailable) Purchases.init();
@@ -66,6 +82,7 @@ class _PremiumSheetState extends State<PremiumSheet> {
     super.initState();
     Ads.removed.addListener(_onEntitlement);
     RewardedUnlock.available.addListener(_onAdAvailable);
+    Premium.active.addListener(_onAdAvailable);
     RewardedUnlock.preload();
     _onAdAvailable();
     // A launch restore can finish between opening the route and its first frame.
@@ -78,6 +95,7 @@ class _PremiumSheetState extends State<PremiumSheet> {
   void dispose() {
     Ads.removed.removeListener(_onEntitlement);
     RewardedUnlock.available.removeListener(_onAdAvailable);
+    Premium.active.removeListener(_onAdAvailable);
     super.dispose();
   }
 
@@ -160,6 +178,7 @@ class _PremiumSheetState extends State<PremiumSheet> {
                   ),
                   const SizedBox(height: 18),
                   for (final line in _perks) _Perk(line),
+                  for (final line in _upcomingPerks) _Perk(line, upcoming: true),
                   const SizedBox(height: 22),
                   ValueListenableBuilder<StoreState>(
                     valueListenable: Purchases.state,
@@ -235,18 +254,36 @@ class _PremiumSheetState extends State<PremiumSheet> {
           onPressed: ready || pending ? _restore : null,
           child: const Text('구매 복원'),
         ),
-        ValueListenableBuilder<bool>(
-          valueListenable: RewardedUnlock.available,
-          builder: (context, _, __) => !_canWatch
+        // Also rebuilds when a trial ends while the sheet is open.
+        ListenableBuilder(
+          listenable:
+              Listenable.merge([RewardedUnlock.available, Premium.active]),
+          builder: (context, _) => !_canWatch
               ? const SizedBox.shrink()
               : Padding(
                   padding: const EdgeInsets.only(top: 6),
-                  child: OutlinedButton.icon(
-                    onPressed: _watching ? null : _watch,
-                    icon: const Icon(Icons.play_circle_outline_rounded),
-                    label: const Text('광고 보고 15분 써 보기'),
-                    style: OutlinedButton.styleFrom(
-                        minimumSize: const Size.fromHeight(48)),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: _watching ? null : _watch,
+                        icon: const Icon(Icons.play_circle_outline_rounded),
+                        label: const Text('광고 보고 15분 써 보기'),
+                        style: OutlinedButton.styleFrom(
+                            minimumSize: const Size.fromHeight(48)),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(
+                          '광고를 보면 15분 동안 프리미엄 기능을 써 볼 수 있어요. '
+                          '배너 광고는 그대로 보이고, 광고 제거는 구매하면 적용돼요.',
+                          key: const Key('trialNote'),
+                          textAlign: TextAlign.center,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
         ),
@@ -255,17 +292,24 @@ class _PremiumSheetState extends State<PremiumSheet> {
   }
 }
 
+/// Perks that ship today. Move the upcoming ones here only when their gate
+/// (echo styles, tone, long files) is released.
 const _perks = <String>[
   '광고가 모두 사라져요',
-  '에코 스타일 3가지를 더 써요',
-  '에코 음색을 조절해요',
-  '긴 파일에도 에코를 넣어요 (최대 10분)',
+];
+
+/// Not released yet: shown as such so a purchase never promises them as live.
+const _upcomingPerks = <String>[
+  '에코 스타일 3가지 추가',
+  '에코 음색 조절',
+  '긴 파일에도 에코 넣기 (최대 10분)',
 ];
 
 class _Perk extends StatelessWidget {
-  const _Perk(this.text);
+  const _Perk(this.text, {this.upcoming = false});
 
   final String text;
+  final bool upcoming;
 
   @override
   Widget build(BuildContext context) {
@@ -274,10 +318,13 @@ class _Perk extends StatelessWidget {
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
         children: [
-          Icon(Icons.check_circle_rounded, size: 20, color: cs.primary),
+          Icon(upcoming ? Icons.schedule_rounded : Icons.check_circle_rounded,
+              size: 20, color: upcoming ? cs.onSurfaceVariant : cs.primary),
           const SizedBox(width: 12),
           Expanded(
-              child: Text(text, style: Theme.of(context).textTheme.bodyLarge)),
+              child: Text(upcoming ? '$text · 곧 추가돼요' : text,
+                  style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                      color: upcoming ? cs.onSurfaceVariant : null))),
         ],
       ),
     );
