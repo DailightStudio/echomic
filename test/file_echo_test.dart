@@ -6,6 +6,7 @@ import 'package:echomic/analytics.dart';
 import 'package:echomic/file_echo.dart';
 import 'package:echomic/premium.dart';
 import 'package:echomic/recordings_screen.dart';
+import 'package:echomic/waveform.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -407,6 +408,93 @@ void main() {
       await settle(t);
       // Empty state hides the button while echo runs.
       expect(find.text('파일에 에코 넣기'), findsNothing);
+    });
+  });
+
+  group('FileEchoSheet waveform', () {
+    const peaksChannel = MethodChannel('test/file_echo_peaks');
+    final calls = <MethodCall>[];
+    late PeaksClient client;
+
+    setUp(() {
+      Premium.reset();
+      Ads.removed.value = false;
+      calls.clear();
+      client = PeaksClient(channel: peaksChannel);
+      messenger.setMockMethodCallHandler(peaksChannel, (c) async {
+        calls.add(c);
+        if (c.method != 'peaks') return null;
+        return {
+          'peaks': Uint8List.fromList(List.filled(160, 200)),
+          'durationMs': 204000,
+          'cached': false,
+        };
+      });
+    });
+
+    tearDown(() {
+      messenger.setMockMethodCallHandler(peaksChannel, null);
+      Ads.removed.value = false;
+      Premium.reset();
+    });
+
+    Widget sheet({String? uri}) => MaterialApp(
+          home: Scaffold(
+            body: FileEchoSheet(
+              name: 'song.m4a',
+              durationMs: 204000,
+              presets: _presets,
+              selected: 0,
+              uri: uri,
+              peaks: client,
+            ),
+          ),
+        );
+
+    double? progress(WidgetTester t) {
+      final f = find.byWidgetPredicate(
+          (w) => w is CustomPaint && w.painter is WaveformPainter);
+      if (f.evaluate().isEmpty) return null;
+      return ((t.widget<CustomPaint>(f).painter) as WaveformPainter).progress;
+    }
+
+    testWidgets('free: the lit range is the first minute', (t) async {
+      await t.pumpWidget(sheet(uri: 'content://x'));
+      await t.pump();
+      expect(progress(t), closeTo(60000 / 204000, 1e-9));
+      expect(calls.first.arguments['uri'], 'content://x');
+    });
+
+    testWidgets('premium: the whole file is lit', (t) async {
+      Ads.removed.value = true;
+      await t.pumpWidget(sheet(uri: 'content://x'));
+      await t.pump();
+      expect(progress(t), closeTo(1.0, 1e-9));
+    });
+
+    testWidgets('without a uri the gradient bar stays', (t) async {
+      await t.pumpWidget(sheet());
+      await t.pump();
+      expect(progress(t), isNull);
+      expect(calls, isEmpty);
+      expect(find.byType(DecoratedBox), findsWidgets);
+    });
+
+    testWidgets('a failed read keeps the gradient bar', (t) async {
+      messenger.setMockMethodCallHandler(
+          peaksChannel, (c) async => {'error': 'unreadable'});
+      await t.pumpWidget(sheet(uri: 'content://x'));
+      await t.pump();
+      expect(progress(t), isNull);
+    });
+
+    testWidgets('closing the sheet cancels the read', (t) async {
+      await t.pumpWidget(sheet(uri: 'content://x'));
+      await t.pump();
+      await t.pumpWidget(const SizedBox());
+      final cancel = calls.where((c) => c.method == 'cancel');
+      expect(cancel.length, 1);
+      expect(cancel.first.arguments, {'key': 'content://x'});
     });
   });
 }

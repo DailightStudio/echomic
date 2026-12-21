@@ -10,6 +10,7 @@ import 'premium_sheet.dart';
 import 'premium_widgets.dart';
 import 'ui_colors.dart';
 import 'ui_kit.dart';
+import 'waveform.dart';
 
 /// "Add echo to a file" (plan_grow_109 F4): pick an audio file, choose a style,
 /// render it offline on the device (native `FileEchoPlugin`), and the result
@@ -215,6 +216,7 @@ Future<String?> addEchoToFile(
       durationMs: picked.durationMs,
       presets: presets,
       selected: selected,
+      uri: picked.uri,
     ),
   );
   if (preset == null || !context.mounted) {
@@ -347,6 +349,8 @@ class FileEchoSheet extends StatefulWidget {
     required this.durationMs,
     required this.presets,
     required this.selected,
+    this.uri,
+    this.peaks,
   });
 
   final String? name;
@@ -354,12 +358,37 @@ class FileEchoSheet extends StatefulWidget {
   final List<FileEchoPreset> presets;
   final int selected;
 
+  /// The picked file; its peaks draw the range bar. Null keeps the plain bar.
+  final String? uri;
+  final PeaksClient? peaks;
+
   @override
   State<FileEchoSheet> createState() => _FileEchoSheetState();
 }
 
 class _FileEchoSheetState extends State<FileEchoSheet> {
   late int _selected = widget.selected.clamp(0, widget.presets.length - 1);
+  Uint8List? _peaks;
+
+  PeaksClient get _client => widget.peaks ?? PeaksClient.instance;
+
+  @override
+  void initState() {
+    super.initState();
+    final uri = widget.uri;
+    if (uri != null) {
+      _client.forUri(uri).then((p) {
+        if (mounted && p != null) setState(() => _peaks = p.values);
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    final uri = widget.uri;
+    if (uri != null) unawaited(_client.cancel(uri));
+    super.dispose();
+  }
 
   FileEchoPreset get _preset => widget.presets[_selected];
 
@@ -436,7 +465,7 @@ class _FileEchoSheetState extends State<FileEchoSheet> {
                     ),
                     if (dur != null) ...[
                       const SizedBox(height: 14),
-                      _RangeBar(fraction: _covered(dur, max)),
+                      _RangeBar(fraction: _covered(dur, max), peaks: _peaks),
                       const SizedBox(height: 8),
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -519,34 +548,66 @@ class _FileEchoSheetState extends State<FileEchoSheet> {
 
 const _lavender = Color(0xFFC9A8FF);
 
-/// No peak data, so the file is a plain bar with the part that gets echo lit.
+/// The file as a bar with the part that gets echo lit. With [peaks] the bar is the waveform and the lit part
+/// is a tint with the playhead at its end; without, a plain gradient.
 class _RangeBar extends StatelessWidget {
-  const _RangeBar({required this.fraction});
+  const _RangeBar({required this.fraction, this.peaks});
 
   final double fraction;
+  final Uint8List? peaks;
 
   @override
-  Widget build(BuildContext context) => ExcludeSemantics(
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(12),
-          child: SizedBox(
-            height: 56,
-            child: ColoredBox(
-              color: kTrackOff,
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: FractionallySizedBox(
-                  widthFactor: fraction,
-                  heightFactor: 1,
-                  child: const DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(colors: kNeonGradient),
+  Widget build(BuildContext context) {
+    final peaks = this.peaks;
+    return ExcludeSemantics(
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: SizedBox(
+          height: 56,
+          child: peaks != null
+              ? Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    ColoredBox(color: kTrackOff.withValues(alpha: 0.35)),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: FractionallySizedBox(
+                        widthFactor: fraction,
+                        heightFactor: 1,
+                        child:
+                            ColoredBox(color: kNeonA.withValues(alpha: 0.18)),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      child: CustomPaint(
+                        painter: WaveformPainter(
+                          peaks: peaks,
+                          progress: fraction,
+                          unplayed: kTrackOff,
+                          playhead: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ],
+                )
+              : ColoredBox(
+                  color: kTrackOff,
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: FractionallySizedBox(
+                      widthFactor: fraction,
+                      heightFactor: 1,
+                      child: const DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(colors: kNeonGradient),
+                        ),
+                      ),
                     ),
                   ),
                 ),
-              ),
-            ),
-          ),
         ),
-      );
+      ),
+    );
+  }
 }
