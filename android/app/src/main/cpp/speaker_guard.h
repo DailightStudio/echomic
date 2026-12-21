@@ -43,9 +43,17 @@ public:
         hiBin_ = (int)std::floor(kMaxHz * kN / sr);
         if (hiBin_ > kBins - 1) hiBin_ = kBins - 1;
         if (loBin_ < 3) loBin_ = 3;
-        needFrames_ = (int)std::ceil(kHoldSec * sr / kN);
+        needFrames_ = (int)std::ceil(holdSec_ * sr / kN);
         reset();
     }
+    // Control thread, before prepare(). Optional looser thresholds (defaults = the constants above, the guard's).
+    void tune(float minRmsDb, float peakOverBandDb, float harmonicDb, float holdSec) {
+        minRmsDb_ = minRmsDb; peakOverBandDb_ = peakOverBandDb; harmonicDb_ = harmonicDb; holdSec_ = holdSec;
+    }
+    // Ring-out (plan 109 S-R) variant: a false hit only lowers the measured volume, so it is looser than the guard's.
+    // Sim-tuned in tools/dsp_sim/speaker_sim.cpp (ringout section); call before prepare().
+    static constexpr float kRoMinRmsDbfs = -55.f, kRoPeakOverBandDb = 12.f, kRoHarmonicDb = 20.f, kRoHoldSec = 0.05f;
+    void tuneRingOut() { tune(kRoMinRmsDbfs, kRoPeakOverBandDb, kRoHarmonicDb, kRoHoldSec); }
     void reset() { fill_ = 0; run_ = 0; lastBin_ = -100; evidence_ = kNoEvidenceDb; }
 
     // Audio thread. The buffer is not modified.
@@ -61,6 +69,10 @@ public:
     // 0 while a lone tone is confirmed, -120 otherwise. Same scale as a feedback share in dB.
     float evidenceDb() const { return evidence_; }
     int runFrames() const { return run_; }
+    // Monotonic count of lone-tone confirmations (a run reaching the hold time; a tone that drifts out of its bin
+    // and is confirmed again counts again). Any thread. Not reset by prepare()/reset() (Android re-prepares on every
+    // stream reopen; the reader diffs it, like SpeakerGuard::events). Plan 109 step S-R ring-out reads it as "tone".
+    uint32_t tones() const { return tones_.load(std::memory_order_relaxed); }
 
 private:
     void analyse() {
@@ -89,8 +101,8 @@ private:
         double sum = 0; int cnt = 0;
         for (int k = loBin_; k <= hiBin_; ++k) if (k < kp - 2 || k > kp + 2) { sum += pw_[k]; ++cnt; }
         if (cnt == 0) return false;
-        if (!((double)pk >= std::pow(10.0, kPeakOverBandDb / 10.0) * (sum / cnt))) return false;
-        const float lim = pk * (float)std::pow(10.0, -kHarmonicDb / 10.0);
+        if (!((double)pk >= std::pow(10.0, peakOverBandDb_ / 10.0) * (sum / cnt))) return false;
+        const float lim = pk * (float)std::pow(10.0, -harmonicDb_ / 10.0);
         const int centres[3] = {(kp + 1) / 2, (3 * kp + 1) / 2, 2 * kp};  // 0.5x, 1.5x, 2x
         for (int c : centres) {
             if (c > kBins) continue;                                      // outside the spectrum: passes
@@ -100,15 +112,18 @@ private:
         if (run_ > 0 && std::abs(kp - lastBin_) <= 1) ++run_; else run_ = 1;  // same bin +-1 as the previous frame
         lastBin_ = kp;
         evidence_ = run_ >= needFrames_ ? 0.f : kNoEvidenceDb;
+        if (run_ == needFrames_) tones_.store(tones_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         return true;
     }
     void clearRun() { run_ = 0; lastBin_ = -100; evidence_ = kNoEvidenceDb; }
 
     bool active_ = false;
+    float minRmsDb_ = kMinRmsDbfs, peakOverBandDb_ = kPeakOverBandDb, harmonicDb_ = kHarmonicDb, holdSec_ = kHoldSec;
     float sr_ = 48000.f;
     int loBin_ = 4, hiBin_ = 511, needFrames_ = 15;
     int fill_ = 0, run_ = 0, lastBin_ = -100;
     float evidence_ = kNoEvidenceDb;
+    std::atomic<uint32_t> tones_{0};
     float in_[kN] = {}, re_[kN] = {}, im_[kN] = {}, hann_[kN] = {}, pw_[kBins + 1] = {};
     float cos_[kBins] = {}, sin_[kBins] = {};
     int16_t rev_[kN] = {};

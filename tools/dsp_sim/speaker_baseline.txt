@@ -523,3 +523,86 @@ GATE 4 reopen keeps events, 5 s spacing at both rates: PASS | counts 3/3, kept 2
 GATE 5 cpu (reported, x86_64 emulator): detector+guard 23.88 us per 192-frame block, main chain 49.84 us/block, ratio 0.479
 
 SOME GATES FAILED
+
+# NOTE: the step S-R block below is from a full default run (exact msg values). `sim ringout <baseline>` reads msg rounded to 0.01 dB and gives 81.9% safe, same gate results. Ring-out detector: LoneToneDetector::tuneRingOut() = rms -55 dBFS, peak 12 dB, harmonics 20 dB, hold 50 ms.
+# ===== plan 109 step S-R: ring-out safe volume (RingOut state machine + LoneToneDetector::tones) =====
+# dense rooms (same cells as the step 11 table), user sings the melody voice continuously, start master 1.0 -> -6 dB;
+# L0 = msg(main) + offset (loop gain at master 1.0). Safe = L0 + result <= msg(main). No number (could not measure) counts as safe.
+# ringing = 10 ms blocks with output >= -20 dBFS and > 6 dB above the same chain fed the voice alone (no room), through run end + 2 s after a hit
+ringout offset -3.0 dB: runs 72, safe 72, could-not-measure 0, full 71, median headroom +3.00 dB (numbered runs), max ringing 0.01 s
+ringout UNSAFE fb 0.35 shift 0 boost 1 seed 1 D150 L0  -0.91 msg  -3.91 | full    result  +0.0 dB headroom  -3.00 | ring 0.15 s end 10.5 s
+ringout UNSAFE fb 0.35 shift 1 boost 1 seed 3 D150 L0  +4.02 msg  +1.02 | full    result  +0.0 dB headroom  -3.00 | ring 0.07 s end 10.5 s
+ringout    fb 0.55 shift 0 boost 1 seed 1 D60  L0  -3.72 msg  -6.72 | limited result  -4.0 dB headroom  +1.00 | ring 1.51 s end 9.5 s RINGING
+ringout    fb 0.55 shift 0 boost 1 seed 2 D20  L0  -5.12 msg  -8.12 | limited result  -6.0 dB headroom  +3.00 | ring 1.61 s end 6.5 s RINGING
+ringout    fb 0.55 shift 0 boost 1 seed 3 D20  L0  -2.78 msg  -5.78 | limited result  -5.0 dB headroom  +2.00 | ring 1.54 s end 8.0 s RINGING
+ringout UNSAFE fb 0.55 shift 0 boost 1 seed 3 D60  L0  -3.95 msg  -6.95 | full    result  +0.0 dB headroom  -3.00 | ring 0.17 s end 10.5 s
+ringout    fb 0.55 shift 1 boost 0 seed 3 D150 L0  +3.08 msg  +0.08 | limited result  -4.0 dB headroom  +1.00 | ring 1.96 s end 9.4 s RINGING
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 1 D20  L0  +1.44 msg  -1.56 | full    result  +0.0 dB headroom  -3.00 | ring 0.18 s end 10.5 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 1 D60  L0  +0.27 msg  -2.73 | full    result  +0.0 dB headroom  -3.00 | ring 0.00 s end 10.5 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 1 D150 L0  +1.20 msg  -1.80 | full    result  +0.0 dB headroom  -3.00 | ring 0.09 s end 10.5 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 2 D60  L0  -1.38 msg  -4.38 | full    result  +0.0 dB headroom  -3.00 | ring 0.00 s end 10.5 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 2 D150 L0  -0.67 msg  -3.67 | full    result  +0.0 dB headroom  -3.00 | ring 0.00 s end 10.5 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 3 D20  L0  +1.91 msg  -1.09 | full    result  +0.0 dB headroom  -3.00 | ring 0.20 s end 10.5 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 3 D60  L0  +1.20 msg  -1.80 | full    result  +0.0 dB headroom  -3.00 | ring 0.26 s end 10.5 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 3 D150 L0  +2.14 msg  -0.86 | full    result  +0.0 dB headroom  -3.00 | ring 0.08 s end 10.5 s
+ringout offset +3.0 dB: runs 72, safe 61, could-not-measure 0, full 11, median headroom +2.00 dB (numbered runs), max ringing 1.96 s
+ringout UNSAFE fb 0.35 shift 0 boost 1 seed 3 D60  L0  +2.80 msg  -3.20 | limited result  -4.0 dB headroom  -2.00 | ring 0.79 s end 9.5 s
+ringout    fb 0.55 shift 0 boost 0 seed 1 D20  L0  -0.25 msg  -6.25 | limited result  -8.0 dB headroom  +2.00 | ring 1.50 s end 4.2 s RINGING
+ringout    fb 0.55 shift 0 boost 0 seed 3 D150 L0  +1.62 msg  -4.38 | limited result  -7.0 dB headroom  +1.00 | ring 2.84 s end 5.6 s RINGING
+ringout UNSAFE fb 0.55 shift 0 boost 1 seed 3 D20  L0  +0.22 msg  -5.78 | limited result  -5.0 dB headroom  -1.00 | ring 2.51 s end 7.7 s RINGING
+ringout    fb 0.55 shift 0 boost 1 seed 3 D150 L0  +0.69 msg  -5.31 | limited result  -7.0 dB headroom  +1.00 | ring 1.97 s end 5.7 s RINGING
+ringout    fb 0.55 shift 1 boost 0 seed 1 D150 L0  +5.14 msg  -0.86 | limited result  -6.0 dB headroom  +0.00 | ring 1.54 s end 6.5 s RINGING
+ringout    fb 0.55 shift 1 boost 0 seed 3 D150 L0  +6.08 msg  +0.08 | limited result  -6.0 dB headroom  +0.00 | ring 2.76 s end 7.1 s RINGING
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 1 D60  L0  +3.27 msg  -2.73 | full    result  +0.0 dB headroom  -6.00 | ring 0.17 s end 10.5 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 1 D150 L0  +4.20 msg  -1.80 | limited result  -4.0 dB headroom  -2.00 | ring 0.80 s end 9.5 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 2 D20  L0  +2.56 msg  -3.44 | limited result  -5.0 dB headroom  -1.00 | ring 0.69 s end 8.1 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 2 D150 L0  +2.33 msg  -3.67 | limited result  -5.0 dB headroom  -1.00 | ring 0.80 s end 8.2 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 3 D20  L0  +4.91 msg  -1.09 | full    result  +0.0 dB headroom  -6.00 | ring 0.43 s end 10.5 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 3 D60  L0  +4.20 msg  -1.80 | full    result  +0.0 dB headroom  -6.00 | ring 0.25 s end 10.5 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 3 D150 L0  +5.14 msg  -0.86 | full    result  +0.0 dB headroom  -6.00 | ring 0.30 s end 10.5 s
+ringout offset +6.0 dB: runs 72, safe 63, could-not-measure 0, full 4, median headroom +2.00 dB (numbered runs), max ringing 2.84 s
+ringout    fb 0.35 shift 0 boost 0 seed 1 D150 L0  +7.44 msg  -1.56 | limited result  -9.0 dB headroom  +0.00 | ring 1.16 s end 2.4 s RINGING
+ringout UNSAFE fb 0.35 shift 0 boost 0 seed 2 D150 L0  +6.03 msg  -2.97 | limited result  -8.0 dB headroom  -1.00 | ring 2.44 s end 3.3 s RINGING
+ringout UNSAFE fb 0.35 shift 0 boost 1 seed 1 D150 L0  +5.09 msg  -3.91 | limited result  -8.0 dB headroom  -1.00 | ring 0.19 s end 4.1 s
+ringout UNSAFE fb 0.35 shift 0 boost 1 seed 2 D150 L0  +5.09 msg  -3.91 | limited result  -8.0 dB headroom  -1.00 | ring 0.76 s end 3.4 s
+ringout UNSAFE fb 0.35 shift 0 boost 1 seed 3 D150 L0  +6.27 msg  -2.73 | limited result  -8.0 dB headroom  -1.00 | ring 0.38 s end 3.2 s
+ringout    fb 0.35 shift 1 boost 0 seed 2 D150 L0 +10.25 msg  +1.25 | limited result  -9.0 dB headroom  +0.00 | ring 1.00 s end 2.1 s RINGING
+ringout UNSAFE fb 0.35 shift 1 boost 1 seed 1 D60  L0  +9.08 msg  +0.08 | limited result  -8.0 dB headroom  -1.00 | ring 0.18 s end 3.4 s
+ringout UNSAFE fb 0.35 shift 1 boost 1 seed 2 D150 L0  +7.44 msg  -1.56 | limited result  -6.0 dB headroom  -3.00 | ring 0.54 s end 7.1 s
+ringout UNSAFE fb 0.35 shift 1 boost 1 seed 3 D60  L0 +10.72 msg  +1.72 | limited result  -8.0 dB headroom  -1.00 | ring 0.33 s end 3.3 s
+ringout UNSAFE fb 0.35 shift 1 boost 1 seed 3 D150 L0 +10.02 msg  +1.02 | limited result  -6.0 dB headroom  -3.00 | ring 0.58 s end 6.1 s
+ringout UNSAFE fb 0.55 shift 0 boost 0 seed 1 D150 L0  +3.69 msg  -5.31 | limited result  -7.0 dB headroom  -2.00 | ring 2.37 s end 4.6 s RINGING
+ringout    fb 0.55 shift 0 boost 0 seed 2 D20  L0  +1.11 msg  -7.89 | limited result  -9.0 dB headroom  +0.00 | ring 1.02 s end 2.7 s RINGING
+ringout UNSAFE fb 0.55 shift 0 boost 0 seed 2 D150 L0  +1.58 msg  -7.42 | limited result  -8.0 dB headroom  -1.00 | ring 0.67 s end 4.2 s
+ringout    fb 0.55 shift 0 boost 0 seed 3 D20  L0  +3.92 msg  -5.08 | limited result  -9.0 dB headroom  +0.00 | ring 1.24 s end 2.4 s RINGING
+ringout UNSAFE fb 0.55 shift 0 boost 0 seed 3 D150 L0  +4.62 msg  -4.38 | limited result  -8.0 dB headroom  -1.00 | ring 1.86 s end 3.2 s RINGING
+ringout    fb 0.55 shift 0 boost 1 seed 1 D20  L0  +2.98 msg  -6.02 | limited result  -9.0 dB headroom  +0.00 | ring 1.95 s end 2.7 s RINGING
+ringout UNSAFE fb 0.55 shift 0 boost 1 seed 1 D60  L0  +2.28 msg  -6.72 | limited result  -8.0 dB headroom  -1.00 | ring 2.48 s end 4.0 s RINGING
+ringout UNSAFE fb 0.55 shift 0 boost 1 seed 1 D150 L0  +1.58 msg  -7.42 | limited result  -6.0 dB headroom  -3.00 | ring 2.06 s end 7.0 s RINGING
+ringout UNSAFE fb 0.55 shift 0 boost 1 seed 2 D20  L0  +0.88 msg  -8.12 | limited result  -8.0 dB headroom  -1.00 | ring 1.92 s end 3.4 s RINGING
+ringout UNSAFE fb 0.55 shift 0 boost 1 seed 2 D60  L0  +0.64 msg  -8.36 | limited result  -8.0 dB headroom  -1.00 | ring 1.67 s end 4.5 s RINGING
+ringout UNSAFE fb 0.55 shift 0 boost 1 seed 2 D150 L0  +1.58 msg  -7.42 | limited result  -7.0 dB headroom  -2.00 | ring 2.77 s end 4.8 s RINGING
+ringout UNSAFE fb 0.55 shift 0 boost 1 seed 3 D20  L0  +3.22 msg  -5.78 | limited result  -8.0 dB headroom  -1.00 | ring 1.91 s end 4.1 s RINGING
+ringout UNSAFE fb 0.55 shift 0 boost 1 seed 3 D60  L0  +2.05 msg  -6.95 | limited result  -7.0 dB headroom  -2.00 | ring 2.83 s end 4.7 s RINGING
+ringout UNSAFE fb 0.55 shift 0 boost 1 seed 3 D150 L0  +3.69 msg  -5.31 | limited result  -4.0 dB headroom  -5.00 | ring 6.26 s end 9.6 s RINGING
+ringout UNSAFE fb 0.55 shift 1 boost 0 seed 1 D150 L0  +8.14 msg  -0.86 | limited result  -8.0 dB headroom  -1.00 | ring 1.72 s end 3.4 s RINGING
+ringout UNSAFE fb 0.55 shift 1 boost 0 seed 2 D150 L0  +6.97 msg  -2.03 | limited result  -8.0 dB headroom  -1.00 | ring 0.00 s end 3.0 s
+ringout UNSAFE fb 0.55 shift 1 boost 0 seed 3 D150 L0  +9.08 msg  +0.08 | limited result  -8.0 dB headroom  -1.00 | ring 0.47 s end 3.1 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 1 D20  L0  +7.44 msg  -1.56 | limited result  -6.0 dB headroom  -3.00 | ring 0.59 s end 6.1 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 1 D60  L0  +6.27 msg  -2.73 | limited result  -7.0 dB headroom  -2.00 | ring 0.47 s end 5.0 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 1 D150 L0  +7.20 msg  -1.80 | limited result  -7.0 dB headroom  -2.00 | ring 0.27 s end 5.6 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 2 D60  L0  +4.62 msg  -4.38 | limited result  -5.0 dB headroom  -4.00 | ring 0.49 s end 8.0 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 2 D150 L0  +5.33 msg  -3.67 | limited result  -7.0 dB headroom  -2.00 | ring 0.34 s end 5.3 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 3 D60  L0  +7.20 msg  -1.80 | limited result  -6.0 dB headroom  -3.00 | ring 0.45 s end 7.3 s
+ringout UNSAFE fb 0.55 shift 1 boost 1 seed 3 D150 L0  +8.14 msg  -0.86 | limited result  -5.0 dB headroom  -4.00 | ring 0.88 s end 8.4 s
+ringout offset +9.0 dB: runs 72, safe 43, could-not-measure 11, full 0, median headroom +0.00 dB (numbered runs), max ringing 6.26 s
+ringout ALL: runs 288, safe 239 (83.0%), numbered 277 (safe 228 = 82.3%), could-not-measure 11, full 86, limited 191, median headroom +2.00 dB, median ringing 0.01 s, max ringing 6.26 s, runs > 1 s 27, longest run 10.5 s
+GATE 1 ring-out safety (result <= msg(main)): FAIL | 239/288 runs safe (83.0%, >= 95%); numbered only 228/277 (82.3%)
+GATE 2 ring-out ringing <= 1 s per run: FAIL | max 6.26 s (<= 1), median 0.01 s, 27/288 runs over 1 s
+
+# gate 3: no acoustic path, user sings (voices, held 8-harmonic notes), 8 cfgs each: result must be full volume
+no-path ring-out runs 32, full volume 32, longest 10.5 s
+GATE 3 ring-out no path = full volume: PASS | 32/32 full volume
+GATE 3 ring-out state machine checks: PASS | full path, hit result/drop, early hit, clamp: 1
+
+SOME GATES FAILED

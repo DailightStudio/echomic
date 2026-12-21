@@ -10,7 +10,8 @@
 // After the legacy matrix + no-path block (byte-identical to the committed baseline) come the
 // step-11 sections: CPU timing, dense-room max stable gain, disturbance check, pitch probe, then the
 // step-15F guard gates (speaker_guard.h). The step-12 canceller gates (afc.h, cut by rule 1) only run
-// with `sim afc <baseline.txt>`; `sim guard <baseline.txt>` runs the guard gates alone.
+// with `sim afc <baseline.txt>`; `sim guard <baseline.txt>` runs the guard gates alone; `sim ringout <baseline.txt>`
+// runs the plan 109 step S-R ring-out gates alone (they also run last in the full run).
 // Note: PIN_DB is applied as 10*log10(power) >= 2*PIN_DB, i.e. rms >= -24 dBFS, not -12 as the comment
 // above says. Kept as is so the committed tables stay byte-identical; speaker_guard.h uses a true -12 dBFS rms.
 #include <algorithm>
@@ -857,6 +858,161 @@ static void guardSections() {
     printf("\n%s\n", g_fail ? "SOME GATES FAILED" : "ALL PASS");
 }
 
+// ---------------------------------------------------------------------------------------------
+// Plan 109 step S-R: ring-out safe volume. Native part = LoneToneDetector::tones() (speaker_guard.h); this is the
+// pure state machine that lib/safe_gain.dart will mirror, run against the dense rooms with the user talking.
+// Rules (plan S-R): start at current master - 6 dB; every 1.5 s without a new tone count raise master by 1 dB
+// (cap 1.0 = 0 dB) and record that level as stable; a new tone count drops master by 6 dB at once and finishes.
+// Result = last stable - 3 dB clamped to [0.05, 1.0]. A hit before any level was recorded = "could not measure".
+// Reaching 1.0 without a hit = full volume (result 1.0; the -3 dB applies only after a hit). Total cap 40 s
+// (at the cap the result is taken as for a hit). master is expressed in dB (<= 0), 1.0 = 0 dB.
+// ---------------------------------------------------------------------------------------------
+struct RingOut {
+    enum Outcome { Running, Full, Limited, NoMeasure };
+    static constexpr double kStepSec = 1.5, kCapSec = 40.0;
+    static constexpr float kStartDropDb = 6.f, kStepDb = 1.f, kHitDropDb = 6.f, kMarginDb = 3.f, kMinDb = -26.0206f;  // 0.05
+    Outcome out = Running; float curDb = 0.f, stableDb = 0.f, resultDb = 0.f; bool haveStable = false;
+    double t = 0, sinceStep = 0; uint32_t base = 0;
+    void begin(float masterDb, uint32_t tones) { curDb = masterDb - kStartDropDb; base = tones; }
+    void finishLimited() {
+        out = haveStable ? Limited : NoMeasure;
+        resultDb = haveStable ? std::min(0.f, std::max(kMinDb, stableDb - kMarginDb)) : 0.f;
+        curDb -= kHitDropDb;
+    }
+    void tick(double dt, uint32_t tones) {
+        if (out != Running) return;
+        t += dt; sinceStep += dt;
+        if (tones != base) { finishLimited(); return; }
+        if (sinceStep >= kStepSec) {
+            sinceStep = 0; stableDb = curDb; haveStable = true;
+            if (curDb >= -1e-4f) { out = Full; resultDb = 0.f; return; }
+            curDb = std::min(0.f, curDb + kStepDb);
+        }
+        if (t >= kCapSec) finishLimited();
+    }
+};
+
+// Ring-out detector thresholds (LoneToneDetector::kRo*, looser than the guard's). Dev aid: RO_MINRMS,
+// RO_PEAK, RO_HARM, RO_HOLD override them for tuning runs.
+static float roEnv(const char* k, float d) { const char* e = getenv(k); return e ? (float)atof(e) : d; }
+static void roTune(LoneToneDetector& d) {
+    d.tune(roEnv("RO_MINRMS", LoneToneDetector::kRoMinRmsDbfs), roEnv("RO_PEAK", LoneToneDetector::kRoPeakOverBandDb),
+           roEnv("RO_HARM", LoneToneDetector::kRoHarmonicDb), roEnv("RO_HOLD", LoneToneDetector::kRoHoldSec));
+}
+struct RoRun { RingOut::Outcome out; double resultDb, ringSec, endSec; };
+// sp == nullptr: no acoustic path, `src` is the user (voice or tone); otherwise `src` is null and the user sings the melody voice.
+static RoRun ringoutRun(Cfg cfg, const DenseSpec* sp, float L0, const SrcFn& src) {
+    Chain c(cfg, false), ref(cfg, false);
+    std::unique_ptr<DenseRoom> room; if (sp) room = std::make_unique<DenseRoom>(sp->seed, sp->delayMs, loopDbFor(L0, cfg.boost), Dist());
+    LoneToneDetector det; roTune(det); det.prepare(SR, 1);
+    float gm = 1.f;
+    c.postMaster = [&](float* b, int n) { for (int i = 0; i < n; ++i) b[i] *= gm; det.process(b, n); };
+    ref.postMaster = [&](float* b, int n) { for (int i = 0; i < n; ++i) b[i] *= gm; };
+    Voice voice(0.1f, 0.02);
+    RingOut ro; ro.begin(0.f, det.tones());
+    std::vector<float> b(BLOCK), rb(BLOCK), prevOut(BLOCK, 0);
+    const double dt = BLOCK / (double)SR;
+    double ringSec = 0, post = 0, wOut = 0, wRef = 0; int wN = 0; long frame = 0; rng = 777;
+    const int maxBlocks = (int)((RingOut::kCapSec + 5.0) * SR / BLOCK);
+    for (int k = 0; k < maxBlocks; ++k) {
+        gm = powf(10.f, ro.curDb / 20.f);
+        for (int i = 0; i < BLOCK; ++i) {
+            const float v = src ? src((double)(frame + i) / SR) : voice.next();
+            rb[i] = v;
+            b[i] = v + (room ? room->push(prevOut[i]) : 0.f) + (sp ? 0.00055f * noise() : 0.f);
+        }
+        frame += BLOCK;
+        c.run(b.data(), BLOCK);
+        if (sp) {
+            ref.run(rb.data(), BLOCK); prevOut = b;
+            for (int i = 0; i < BLOCK; ++i) {
+                wOut += (double)b[i] * b[i]; wRef += (double)rb[i] * rb[i];
+                if (++wN == PIN_WIN) {  // 10 ms: ringing = output >= -20 dBFS rms and 6 dB above what the voice alone gives
+                    if (10 * log10(wOut / wN + 1e-20) >= -20.0 && wOut > 4.0 * wRef) ringSec += 0.01;
+                    wOut = wRef = 0; wN = 0;
+                }
+            }
+        }
+        const bool wasRunning = ro.out == RingOut::Running;
+        ro.tick(dt, det.tones());
+        if (ro.out == RingOut::Full) break;
+        if (!wasRunning) { post += dt; if (post >= 2.0) break; }  // watch the 2 s after the drop
+    }
+    return {ro.out, ro.resultDb, ringSec, ro.t};
+}
+
+static void ringoutSections() {
+    puts("\n# ===== plan 109 step S-R: ring-out safe volume (RingOut state machine + LoneToneDetector::tones) =====");
+    const int fail0 = g_fail;
+    const float kOffsets[] = {-3.f, 3.f, 6.f, 9.f};  // L at master 1.0 relative to msg(main)
+    puts("# dense rooms (same cells as the step 11 table), user sings the melody voice continuously, start master 1.0 -> -6 dB;");
+    puts("# L0 = msg(main) + offset (loop gain at master 1.0). Safe = L0 + result <= msg(main). No number (could not measure) counts as safe.");
+    puts("# ringing = 10 ms blocks with output >= -20 dBFS and > 6 dB above the same chain fed the voice alone (no room), through run end + 2 s after a hit");
+    int runs = 0, safe = 0, numbered = 0, safeNum = 0, nomeasure = 0, full = 0, limited = 0, over1s = 0;
+    double maxRing = 0, maxEnd = 0; std::vector<double> ringAll, headroom, endAll;
+    const bool verbose = getenv("RINGOUT_VERBOSE") != nullptr;
+    for (float off : kOffsets) {
+        int oRuns = 0, oSafe = 0, oNo = 0, oFull = 0; double oMaxRing = 0; std::vector<double> oHead;
+        for (int cave = 0; cave < 2; ++cave) for (int shift = 0; shift < 2; ++shift) for (int boost = 0; boost < 2; ++boost) {
+            Cfg cfg{(bool)shift, (bool)boost, (bool)cave};
+            for (int si = 0; si < 3; ++si) for (int di = 0; di < 3; ++di) {
+                const float m = g_mainMsg[cave][shift][boost][si][di];
+                if (m >= 20.f) continue;  // stable at the top of the range: no howl to find
+                const float L0 = m + off; const DenseSpec sp{kSeeds[si], kDs[di]};
+                const RoRun r = ringoutRun(cfg, &sp, L0, nullptr);
+                const double eff = L0 + r.resultDb, head = m - eff;  // head >= 0 is safe
+                const bool ok = r.out == RingOut::NoMeasure || head >= -1e-3;
+                ++runs; ++oRuns; if (ok) { ++safe; ++oSafe; }
+                if (r.out == RingOut::NoMeasure) { ++nomeasure; ++oNo; } else { ++numbered; if (ok) ++safeNum; }
+                if (r.out == RingOut::Full) { ++full; ++oFull; } if (r.out == RingOut::Limited) ++limited;
+                if (r.out != RingOut::NoMeasure) { headroom.push_back(head); oHead.push_back(head); }
+                ringAll.push_back(r.ringSec); endAll.push_back(r.endSec); maxRing = std::max(maxRing, r.ringSec); oMaxRing = std::max(oMaxRing, r.ringSec); maxEnd = std::max(maxEnd, r.endSec);
+                if (r.ringSec > 1.0) ++over1s;
+                if (!ok || verbose || r.ringSec > 1.0)
+                    printf("ringout %s fb %s shift %d boost %d seed %u D%-3d L0 %+6.2f msg %+6.2f | %s result %+5.1f dB headroom %+6.2f | ring %.2f s end %.1f s%s\n", ok ? "  " : "UNSAFE", cave ? "0.55" : "0.35", shift, boost, sp.seed, sp.delayMs, L0, m,
+                           r.out == RingOut::Full ? "full   " : r.out == RingOut::Limited ? "limited" : "nomeas ", r.resultDb, head, r.ringSec, r.endSec, r.ringSec > 1.0 ? " RINGING" : "");
+                fflush(stdout);
+            }
+        }
+        printf("ringout offset %+4.1f dB: runs %d, safe %d, could-not-measure %d, full %d, median headroom %+.2f dB (numbered runs), max ringing %.2f s\n", off, oRuns, oSafe, oNo, oFull, median(oHead), oMaxRing);
+        fflush(stdout);
+    }
+    printf("ringout ALL: runs %d, safe %d (%.1f%%), numbered %d (safe %d = %.1f%%), could-not-measure %d, full %d, limited %d, median headroom %+.2f dB, median ringing %.2f s, max ringing %.2f s, runs > 1 s %d, longest run %.1f s\n",
+           runs, safe, 100.0 * safe / std::max(1, runs), numbered, safeNum, 100.0 * safeNum / std::max(1, numbered), nomeasure, full, limited, median(headroom), median(ringAll), maxRing, over1s, maxEnd);
+    gate(1, "ring-out safety (result <= msg(main))", runs > 0 && safe >= 0.95 * runs, "%d/%d runs safe (%.1f%%, >= 95%%); numbered only %d/%d (%.1f%%)", safe, runs, 100.0 * safe / std::max(1, runs), safeNum, numbered, 100.0 * safeNum / std::max(1, numbered));
+    gate(2, "ring-out ringing <= 1 s per run", maxRing <= 1.0, "max %.2f s (<= 1), median %.2f s, %d/%d runs over 1 s", maxRing, median(ringAll), over1s, runs);
+
+    // ---- gate 3: no path, the user talks/holds notes: the result must be full volume
+    puts("\n# gate 3: no acoustic path, user sings (voices, held 8-harmonic notes), 8 cfgs each: result must be full volume");
+    int npRuns = 0, npFull = 0; double npMax = 0;
+    std::vector<SrcSpec> np;
+    np.push_back({"voice peak .25", [] { auto v = std::make_shared<Voice>(0.25f, 0.03); return SrcFn([v](double) { return v->next(); }); }});
+    np.push_back({"voice peak .8 (loud)", [] { auto v = std::make_shared<Voice>(0.8f, 0.03); return SrcFn([v](double) { return v->next(); }); }});
+    np.push_back({"held note 196 Hz", [] { return heldNote(196.0, 0.1); }});
+    np.push_back({"held note 523 Hz", [] { return heldNote(523.0, 0.1); }});
+    for (auto& s : np) for (int shift = 0; shift < 2; ++shift) for (int cave = 0; cave < 2; ++cave) for (int boost = 0; boost < 2; ++boost) {
+        const Cfg cfg{(bool)shift, (bool)boost, (bool)cave};
+        const SrcFn f = s.make(); const RoRun r = ringoutRun(cfg, nullptr, 0.f, f);
+        ++npRuns; if (r.out == RingOut::Full) ++npFull; else printf("nopath-ringout %-22s shift %d cave %d boost %d: outcome %d result %+.1f dB at %.1f s\n", s.name, shift, cave, boost, (int)r.out, r.resultDb, r.endSec);
+        npMax = std::max(npMax, r.endSec);
+    }
+    printf("no-path ring-out runs %d, full volume %d, longest %.1f s\n", npRuns, npFull, npMax);
+    gate(3, "ring-out no path = full volume", npFull == npRuns, "%d/%d full volume", npFull, npRuns);
+
+    // ---- state machine unit checks (pure logic, the Dart test mirrors these)
+    { RingOut a; a.begin(0.f, 5); bool ok = true;  // no hit: -6 .. 0 in 1 dB steps, each recorded after 1.5 s, full at 0 dB after 7 holds
+      int ticks = 0; while (a.out == RingOut::Running && ticks < 1000) { a.tick(0.5, 5); ++ticks; }
+      ok = ok && a.out == RingOut::Full && a.resultDb == 0.f && ticks == 21;  // 7 levels x 3 ticks of 0.5 s
+      RingOut h; h.begin(0.f, 5); for (int i = 0; i < 3 * 4 + 1; ++i) h.tick(0.5, 5);  // 4 holds recorded (-6..-3), now at -2
+      const float stable = h.stableDb; h.tick(0.5, 6);                                     // hit
+      ok = ok && h.out == RingOut::Limited && std::fabs(stable + 3.f) < 1e-4 && std::fabs(h.resultDb + 6.f) < 1e-4 && std::fabs(h.curDb + 8.f) < 1e-4;
+      RingOut e; e.begin(0.f, 5); e.tick(0.5, 6); ok = ok && e.out == RingOut::NoMeasure;   // hit inside the first 1.5 s
+      RingOut lo; lo.begin(-20.f, 0); for (int i = 0; i < 3; ++i) lo.tick(0.5, 0); lo.tick(0.5, 1); ok = ok && lo.out == RingOut::Limited && std::fabs(lo.resultDb - RingOut::kMinDb) < 1e-4;
+      gate(3, "ring-out state machine checks", ok, "full path, hit result/drop, early hit, clamp: %d", (int)ok); }
+
+    printf("\n%s\n", g_fail > fail0 ? "SOME GATES FAILED" : "ALL PASS");
+}
+
 // Dev aid: `sim afc <baseline.txt>` (alias quick) skips the legacy matrix and the main-chain dense search, reading msg(main) from a baseline file.
 static void loadMainMsg(const char* path) {
     FILE* f = fopen(path, "r"); if (!f) { puts("cannot open baseline"); exit(2); }
@@ -874,6 +1030,7 @@ static void loadMainMsg(const char* path) {
 int main(int argc, char** argv) {
     if (argc > 2 && (!strcmp(argv[1], "quick") || !strcmp(argv[1], "afc"))) { loadMainMsg(argv[2]); afcSections(); return g_fail ? 1 : 0; }
     if (argc > 2 && !strcmp(argv[1], "guard")) { loadMainMsg(argv[2]); guardSections(); return g_fail ? 1 : 0; }
+    if (argc > 2 && !strcmp(argv[1], "ringout")) { loadMainMsg(argv[2]); ringoutSections(); return g_fail ? 1 : 0; }
     const auto& rooms = kRooms; const auto& roomName = kRoomName; const auto& Ls = kLs;
     // tally[fb][shift][boost] over cells whose suppressor-bypassed run howls
     int cells[2][2][2] = {}, byp[2][2][2] = {}, mainHowl[2][2][2] = {};
@@ -928,5 +1085,6 @@ int main(int argc, char** argv) {
 
     denseSections();
     guardSections();
+    ringoutSections();
     return g_fail ? 1 : 0;
 }
