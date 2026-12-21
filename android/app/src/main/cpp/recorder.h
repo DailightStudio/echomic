@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -22,11 +23,18 @@
 // engine calls them under its lifecycleLock_).
 //
 // Stop reasons: whatever stop() is given ("user"/"engine"), "cap" when
-// maxSeconds is reached, "error" when a write fails (e.g. disk full).
+// maxSeconds is reached, "no_space" when a write fails with ENOSPC/EDQUOT (disk
+// full), "error" for any other write failure.
 class Recorder {
 public:
     Recorder() : ring_(new float[kRingSize]) {}
     ~Recorder() { stop("engine"); }
+
+    // Stop reason for a failed write: out of space (ENOSPC, or a quota) is told apart so the
+    // app can say "storage full"; everything else is a plain "error".
+    static const char *writeFailReason(int err) {
+        return err == ENOSPC || err == EDQUOT ? "no_space" : "error";
+    }
 
     Recorder(const Recorder &) = delete;
     Recorder &operator=(const Recorder &) = delete;
@@ -55,6 +63,7 @@ public:
         channels_ = channels;
         maxSamples_ = static_cast<int64_t>(maxSeconds) * sampleRate * channels;
         samplesWritten_.store(0);
+        failReason_ = "error";
         overruns_.store(0);
         ended_.store(false);
         // Consumer owns tail_: discard anything a stale push left behind.
@@ -136,6 +145,7 @@ private:
                 out[i] = static_cast<int16_t>(s * 32767.0f);
             }
             if (std::fwrite(out, sizeof(int16_t), n, file_) != n) {
+                failReason_ = writeFailReason(errno);
                 tail_.store(head, std::memory_order_release);
                 return false;
             }
@@ -153,7 +163,7 @@ private:
         bool ok = true;
         while (active_.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            if (!drain()) { ok = false; end("error"); break; }
+            if (!drain()) { ok = false; end(failReason_); break; }
             if (samplesWritten_.load() >= maxSamples_) { end("cap"); break; }
         }
         if (ok) drain();  // whatever arrived before active_ flipped
@@ -201,6 +211,7 @@ private:
     int sampleRate_ = 0;
     int channels_ = 0;
     int64_t maxSamples_ = 0;
+    const char *failReason_ = "error";  // writer thread only: reason for a failed write
 
     std::mutex infoLock_;
     std::string path_;

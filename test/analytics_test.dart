@@ -50,4 +50,27 @@ void main() {
       expect(events, ['echo_start']);
     });
   });
+
+  group('Analytics.saveFail', () {
+    tearDown(() => Analytics.logTap = null);
+
+    test('reason is no_space only for the no_space code', () {
+      expect(Analytics.saveFailReason('no_space'), 'no_space');
+      expect(Analytics.saveFailReason('write_failed'), 'other');
+      expect(Analytics.saveFailReason('error'), 'other');
+      expect(Analytics.saveFailReason(null), 'other');
+    });
+
+    test('logs save_fail with source and reason', () {
+      String? name;
+      Map<String, Object>? params;
+      Analytics.logTap = (n, p) {
+        name = n;
+        params = p;
+      };
+      Analytics.saveFail('file_echo', 'no_space');
+      expect(name, 'save_fail');
+      expect(params, {'source': 'file_echo', 'reason': 'no_space'});
+    });
+  });
 }

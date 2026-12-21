@@ -634,7 +634,7 @@ final class AudioEngine: NSObject {
                 recFrames += AVAudioFramePosition(buffer.frameLength)
                 if recFrames >= recMaxFrames { stopReason = "cap" }
             } catch {
-                stopReason = "error"
+                stopReason = Self.isOutOfSpace(error, url: file.url) ? "no_space" : "error"
             }
             if stopReason != nil { recFile = nil }  // releasing closes the file
         }
@@ -648,6 +648,16 @@ final class AudioEngine: NSObject {
                 if current { self.stopRecording(reason: reason) }
             }
         }
+    }
+
+    /// A failed recording write caused by a full disk: the error says so, or (AVAudioFile reports most
+    /// failures as a bare OSStatus) the volume holding the file is down to its last bytes.
+    private static func isOutOfSpace(_ error: Error, url: URL) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteOutOfSpaceError { return true }
+        if ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOSPC) { return true }
+        let free = (try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity
+        return (free ?? Int.max) < 2 * 1024 * 1024
     }
 
     /// Tap thread, recLock held: voice += the MR the singer heard while singing this buffer (delayed by

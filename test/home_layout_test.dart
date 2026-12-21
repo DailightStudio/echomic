@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:echomic/analytics.dart';
 import 'package:echomic/home_screen.dart';
 import 'package:echomic/recordings_screen.dart';
 import 'package:flutter/material.dart';
@@ -258,6 +259,98 @@ void main() {
       await emit(tester, {'type': 'state', 'running': true});
       await emit(tester, {'type': 'record', 'recording': true});
       expect(find.byKey(const Key('savedCard')), findsNothing);
+    });
+  });
+
+  group('disk full while saving', () {
+    late List<Map<String, Object>> saveFails;
+    late Directory dir;
+
+    setUp(() {
+      saveFails = [];
+      Analytics.logTap = (name, params) {
+        if (name == 'save_fail') saveFails.add(params);
+      };
+      dir = Directory.systemTemp.createTempSync('echomic_nospace');
+    });
+
+    tearDown(() {
+      Analytics.logTap = null;
+      dir.deleteSync(recursive: true);
+    });
+
+    Future<void> stopOn(WidgetTester tester, String reason, File f, int ms) async {
+      await emit(tester, {'type': 'record', 'recording': true});
+      await emit(tester, {
+        'type': 'record',
+        'recording': false,
+        'reason': reason,
+        'path': f.path,
+        'durationMs': ms,
+      });
+      // let the fire-and-forget delete of a dropped take finish
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    }
+
+    testWidgets('a long take cut short by a full disk is kept and says why',
+        (tester) async {
+      final f = File('${dir.path}/echo_1.wav')..writeAsBytesSync(_wavHead(0));
+      await pumpHome(tester, running: true);
+      await stopOn(tester, 'no_space', f, 83000);
+      expect(saveFails, [
+        {'source': 'record', 'reason': 'no_space'}
+      ]);
+      expect(find.text('녹음 일부 저장됨 · 1:23'), findsOneWidget);
+      expect(find.text('저장 공간이 부족해 중단됐어요'), findsOneWidget);
+      expect(find.text(recordingFailedMessage('no_space', kept: true)),
+          findsOneWidget);
+      expect(f.existsSync(), isTrue);
+    });
+
+    testWidgets('a blip is deleted and no card offers it', (tester) async {
+      final f = File('${dir.path}/echo_1.wav')..writeAsBytesSync(_wavHead(0));
+      await pumpHome(tester, running: true);
+      await stopOn(tester, 'error', f, 400);
+      expect(saveFails, [
+        {'source': 'record', 'reason': 'other'}
+      ]);
+      expect(find.byKey(const Key('savedCard')), findsNothing);
+      expect(find.text(recordingFailedMessage('error', kept: false)),
+          findsOneWidget);
+      expect(f.existsSync(), isFalse);
+    });
+
+    testWidgets('a normal stop logs nothing and keeps the plain card',
+        (tester) async {
+      final f = File('${dir.path}/echo_1.wav')..writeAsBytesSync(_wavHead(0));
+      await pumpHome(tester, running: true);
+      await stopOn(tester, 'user', f, 400);
+      expect(saveFails, isEmpty);
+      expect(find.text('녹음 저장됨 · 0:00'), findsOneWidget);
+      expect(find.byType(SnackBar), findsNothing);
+      expect(f.existsSync(), isTrue);
+    });
+
+    testWidgets('refusing to start for low space is logged as no_space',
+        (tester) async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(_audio, (call) async {
+        if (call.method == 'routeInfo') return nativeRoute;
+        if (call.method == 'start') return true;
+        if (call.method == 'startRecording') {
+          throw PlatformException(code: 'disk_full');
+        }
+        return null;
+      });
+      await pumpHome(tester, running: true);
+      await tester.tap(find.bySemanticsLabel('녹음'));
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('저장 공간이 부족하여 녹음을 시작할 수 없습니다.'), findsOneWidget);
+      expect(saveFails, [
+        {'source': 'record', 'reason': 'no_space'}
+      ]);
     });
   });
 

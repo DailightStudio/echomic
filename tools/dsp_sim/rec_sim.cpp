@@ -3,6 +3,7 @@
 // cap, then verifies the WAV header, the sample count and the stop reason.
 // Then a poller race check (cap and user stop): any reader that observes
 // isRecording()==false must already see the final reason and duration.
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -89,5 +90,12 @@ int main() {
     }
     std::printf("%s race: %d cap + %d user runs, violations=%d%s\n", bad ? "FAIL" : "PASS", kIters,
                 kIters, bad, why.c_str());
-    return ok && !bad ? 0 : 1;
+
+    // Disk full: the stop reason tells out of space from any other write failure.
+    const bool fullOk = !std::strcmp(Recorder::writeFailReason(ENOSPC), "no_space") &&
+                        !std::strcmp(Recorder::writeFailReason(EDQUOT), "no_space") &&
+                        !std::strcmp(Recorder::writeFailReason(EIO), "error") &&
+                        !std::strcmp(Recorder::writeFailReason(0), "error");
+    std::printf("%s write failure reasons\n", fullOk ? "PASS" : "FAIL");
+    return ok && !bad && fullOk ? 0 : 1;
 }

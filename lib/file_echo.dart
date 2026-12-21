@@ -259,6 +259,7 @@ Future<String?> addEchoToFile(
     await sub.cancel();
     progress.dispose();
     Analytics.fileEcho('error', bucket, premium);
+    if (refused == 'no_space') Analytics.saveFail('file_echo', 'no_space');
     say(_startError(refused));
     return null;
   }
@@ -297,6 +298,9 @@ Future<String?> addEchoToFile(
       say(_eventError(result.code));
     default:
       Analytics.fileEcho('error', bucket, premium);
+      if (result.code == 'no_space' || result.code == 'write_failed') {
+        Analytics.saveFail('file_echo', Analytics.saveFailReason(result.code));
+      }
       say(_eventError(result.code));
   }
   return null;

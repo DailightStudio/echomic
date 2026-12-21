@@ -221,7 +221,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               if (path != null && reason != 'engine' && durationMs >= 10000) {
                 Engagement.recordingSaved();
               }
-              saved = _SavedTake(path, durationMs, capped: reason == 'cap');
+              final failed = reason == 'no_space' || reason == 'error';
+              if (failed) {
+                Analytics.saveFail('record', Analytics.saveFailReason(reason));
+                _recordingFailed(reason, path, durationMs);
+              }
+              // A take cut short by a write error keeps what was written, unless that
+              // is a blip (then the file is deleted and there is nothing to share).
+              if (!failed || (path != null && durationMs >= _kMinKeptTakeMs)) {
+                saved = _SavedTake(path, durationMs,
+                    capped: reason == 'cap', failure: failed ? reason : null);
+              }
             }
             if (rec && !_recording) {
               _recStart = DateTime.now();
@@ -678,6 +688,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             )));
   }
 
+  /// The take stopped on a write error (disk full, or another failure): say so, and
+  /// drop the file when it holds less than [_kMinKeptTakeMs].
+  void _recordingFailed(String reason, String? path, int durationMs) {
+    if (path != null && durationMs < _kMinKeptTakeMs) {
+      File(path).delete().catchError((Object e) {
+        debugPrint('partial take not deleted: $e');
+        return File(path);
+      });
+    }
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: Text(recordingFailedMessage(reason,
+            kept: path != null && durationMs >= _kMinKeptTakeMs)),
+        duration: const Duration(seconds: 5),
+      ));
+  }
+
   Future<void> _toggleRecording() async {
     // The native side reports start/stop through the 'record' event; the
     // UI follows that event rather than these calls.
@@ -693,6 +721,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _haptic();
         Analytics.recordStart();
       } else {
+        if (result == RecordStart.diskFull) Analytics.saveFail('record', 'no_space');
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text(result == RecordStart.diskFull
               ? '저장 공간이 부족하여 녹음을 시작할 수 없습니다.'
@@ -2124,12 +2153,29 @@ class _MicLivePillState extends State<_MicLivePill>
   }
 }
 
-/// Facts about the take that was just saved.
+/// A take cut short by a write error shorter than this is deleted, not offered.
+const int _kMinKeptTakeMs = 1000;
+
+/// What the user is told when a recording stopped on a write error: `no_space`
+/// (storage full) or `error` (anything else).
+/// [kept]: the part recorded so far was saved.
+@visibleForTesting
+String recordingFailedMessage(String reason, {required bool kept}) {
+  final why = reason == 'no_space' ? '저장 공간이 부족하여' : '오류로';
+  return kept
+      ? '$why 녹음이 중단되었습니다. 여기까지의 녹음은 저장되었습니다.'
+      : '$why 녹음이 중단되었습니다. 저장된 녹음이 없습니다.';
+}
+
+/// Facts about the take that was just saved. [failure]: the native stop reason
+/// when a write error cut it short (`no_space` | `error`), else null.
 class _SavedTake {
-  const _SavedTake(this.path, this.durationMs, {required this.capped});
+  const _SavedTake(this.path, this.durationMs,
+      {required this.capped, this.failure});
   final String? path;
   final int durationMs;
   final bool capped;
+  final String? failure;
 }
 
 String _clock(int ms) {
@@ -2172,13 +2218,17 @@ class _SavedCard extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('녹음 저장됨$time',
+                  Text(take.failure != null ? '녹음 일부 저장됨$time' : '녹음 저장됨$time',
                       style:
                           tt.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
                   Text(
-                      take.capped
-                          ? '최대 시간에 도달해 저장했어요'
-                          : '이 기기에만 저장됐어요',
+                      take.failure == 'no_space'
+                          ? '저장 공간이 부족해 중단됐어요'
+                          : take.failure != null
+                              ? '오류로 중단됐어요'
+                              : take.capped
+                                  ? '최대 시간에 도달해 저장했어요'
+                                  : '이 기기에만 저장됐어요',
                       style:
                           tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
                 ],

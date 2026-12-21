@@ -143,6 +143,14 @@ class Analytics {
         'duration_s': durationMs ~/ 1000,
         'mr': mr ? 1 : 0,
       });
+  /// A save that did not work out. [source]: record | file_echo; [reason]:
+  /// no_space | other (see [saveFailReason]).
+  static void saveFail(String source, String reason) =>
+      _log('save_fail', {'source': source, 'reason': reason});
+
+  /// The `save_fail` reason for a native code: `no_space` stays, the rest is `other`.
+  static String saveFailReason(String? code) => code == 'no_space' ? 'no_space' : 'other';
+
   /// [src]: pick | device | share | open; [result]: ok | cancel | unreadable |
   /// drm | no_space | denied; [ext]: file extension, 'unknown' when not known.
   static void mrImport(String src, String result, String ext) => _log(
