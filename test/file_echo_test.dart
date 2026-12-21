@@ -204,7 +204,8 @@ void main() {
         int durationMs = 180000,
         int otherFiles = 0,
         Completer<void>? renderGate,
-        bool pushed = false}) async {
+        bool pushed = false,
+        bool autoAdd = false}) async {
       for (var i = 0; i < otherFiles; i++) {
         // Sorts above `echo_Song`, so the new file ends up at the bottom.
         File('${dir.path}/zz_${i.toString().padLeft(3, '0')}.wav')
@@ -247,7 +248,8 @@ void main() {
       });
       messenger.setMockStreamHandler(
           _echoEvents, MockStreamHandler.inline(onListen: (a, sink) {}));
-      const screen = RecordingsScreen(echoPresets: _presets, echoSelected: 0);
+      final screen = RecordingsScreen(
+          echoPresets: _presets, echoSelected: 0, autoAddEcho: autoAdd);
       await t.pumpWidget(MaterialApp(
           home: pushed
               ? Builder(
@@ -269,6 +271,12 @@ void main() {
       await mount(t);
       expect(find.text('저장된 녹음이 없습니다.'), findsOneWidget);
       expect(find.text('파일에 에코 넣기'), findsOneWidget);
+    });
+
+    testWidgets('autoAddEcho opens the picker flow once, without a tap',
+        (t) async {
+      await mount(t, autoAdd: true);
+      expect(find.text('처음 1분만 만들기'), findsOneWidget);
     });
 
     testWidgets('free user with a 3-minute file gets the 1-minute choice',

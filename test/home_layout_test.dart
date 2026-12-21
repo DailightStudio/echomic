@@ -130,6 +130,17 @@ void main() {
       expect(find.text('볼륨'), findsOneWidget);
     });
 
+    testWidgets('idle hero asks if you are ready, then asks again after a song',
+        (tester) async {
+      await pumpHome(tester);
+      expect(find.text('노래할 준비 됐나요?'), findsOneWidget);
+      expect(find.text('다시 불러 볼까요?'), findsNothing);
+      await emit(tester, {'type': 'state', 'running': true});
+      await emit(tester, {'type': 'state', 'running': false});
+      expect(find.text('다시 불러 볼까요?'), findsOneWidget);
+      expect(find.text('노래할 준비 됐나요?'), findsNothing);
+    });
+
     testWidgets('the live pill stays pinned above the scroll view',
         (tester) async {
       await pumpHome(tester, running: true);

@@ -732,7 +732,7 @@ void main() {
     Future<void> loadFromRecent(WidgetTester tester) async {
       await tester.tap(find.byKey(const Key('mrAdd')));
       await tester.pumpAndSettle();
-      expect(find.text('MR 파일은 이 폰 안에만 저장돼요'), findsNWidgets(2));
+      expect(find.text('MR 파일은 이 폰 안에만 저장돼요'), findsOneWidget);
       await tester.tap(find.text('Song'));
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
       await tester.pumpAndSettle();

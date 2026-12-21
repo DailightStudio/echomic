@@ -49,6 +49,7 @@ class RecordingsScreen extends StatefulWidget {
     this.echoPresets = const [],
     this.echoSelected = 0,
     this.echoRunning = false,
+    this.autoAddEcho = false,
   });
 
   /// Styles offered by "파일에 에코 넣기" (the home screen's presets) and the
@@ -58,6 +59,9 @@ class RecordingsScreen extends StatefulWidget {
 
   /// Live echo is running: rendering a file waits (same rule as the MR library).
   final bool echoRunning;
+
+  /// Open the "파일에 에코 넣기" picker as soon as the screen knows it can.
+  final bool autoAddEcho;
 
   @override
   State<RecordingsScreen> createState() => _RecordingsScreenState();
@@ -89,6 +93,11 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
     FileEcho.instance.supported.then((v) {
       if (mounted && v && widget.echoPresets.isNotEmpty) {
         setState(() => _echoSupported = true);
+        if (widget.autoAddEcho && !widget.echoRunning) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _addEcho();
+          });
+        }
       }
     });
   }

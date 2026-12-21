@@ -307,14 +307,15 @@ void main() {
     // Reading and buying stay open mid-song; the recordings list does not.
     expect(
         tester
-            .widget<IconButton>(find.widgetWithIcon(
-                IconButton, Icons.workspace_premium_rounded))
+            .widget<OutlinedButton>(find.descendant(
+                of: find.byTooltip('프리미엄'),
+                matching: find.byType(OutlinedButton)))
             .onPressed,
         isNotNull);
     expect(
         tester
             .widget<IconButton>(
-                find.widgetWithIcon(IconButton, Icons.library_music))
+                find.widgetWithIcon(IconButton, Icons.queue_music_rounded))
             .onPressed,
         isNull);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -646,10 +647,10 @@ void main() {
     expect(find.text('15분'), findsOneWidget);
     expect(find.byTooltip('프리미엄 · 15분 남음'), findsOneWidget);
     expect(find.text('15분 남음'), findsNothing);
-    expect(tester.getSize(find.byType(PremiumAction)).width, lessThanOrEqualTo(48));
+    expect(tester.getSize(find.byType(PremiumAction)).width, lessThanOrEqualTo(140));
     Ads.removed.value = true;
     await tester.pump();
-    expect(find.byType(IconButton), findsNothing);
+    expect(find.byType(OutlinedButton), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

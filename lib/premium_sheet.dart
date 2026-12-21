@@ -412,13 +412,29 @@ class PremiumAction extends StatelessWidget {
     );
   }
 
-  Widget _button(BuildContext context, String tooltip) => IconButton(
-        icon: const Icon(Icons.workspace_premium_rounded),
-        color: kPremium,
-        tooltip: tooltip,
-        onPressed: enabled ? () => showPremiumSheet(context) : null,
-      );
+  Widget _button(BuildContext context, String tooltip) =>
+      _premiumPill(context, tooltip, '프리미엄', enabled);
 }
+
+/// Outlined gold pill that opens the Premium sheet.
+Widget _premiumPill(
+        BuildContext context, String tooltip, String label, bool enabled) =>
+    Tooltip(
+      message: tooltip,
+      child: OutlinedButton.icon(
+        icon: const Icon(Icons.workspace_premium_outlined, size: 18),
+        label: Text(label),
+        style: OutlinedButton.styleFrom(
+          foregroundColor: kPremium,
+          backgroundColor: kPremiumTint,
+          side: BorderSide(color: kPremium.withValues(alpha: 0.45)),
+          shape: const StadiumBorder(),
+          minimumSize: const Size(48, 36),
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+        ),
+        onPressed: enabled ? () => showPremiumSheet(context) : null,
+      ),
+    );
 
 class _TrialAction extends StatefulWidget {
   const _TrialAction({required this.enabled});
@@ -450,21 +466,8 @@ class _TrialActionState extends State<_TrialAction> {
   Widget build(BuildContext context) {
     final left = Premium.trialLeft;
     final minutes = left == null ? 0 : (left.inSeconds + 59) ~/ 60;
-    // The minutes ride on the crown as a badge, so the action keeps the width
-    // of one icon and the centred title is not crowded.
-    return IconButton(
-      icon: Badge(
-        label: Text('$minutes분'),
-        backgroundColor: kPremium,
-        textColor: kPremiumOn,
-        alignment: AlignmentDirectional.bottomEnd,
-        offset: const Offset(10, 8),
-        child: const Icon(Icons.workspace_premium_rounded),
-      ),
-      color: kPremium,
-      tooltip: '프리미엄 · $minutes분 남음',
-      onPressed: widget.enabled ? () => showPremiumSheet(context) : null,
-    );
+    return _premiumPill(
+        context, '프리미엄 · $minutes분 남음', '$minutes분', widget.enabled);
   }
 }
 

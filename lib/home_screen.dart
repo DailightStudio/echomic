@@ -30,6 +30,7 @@ import 'purchases.dart';
 import 'recordings_screen.dart';
 import 'reminder.dart';
 import 'ui_colors.dart';
+import 'ui_kit.dart';
 
 part 'mr_card.dart';
 
@@ -183,6 +184,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   StreamSubscription? _eventSub;
   final MrController _mr = MrController();
   Future<void> _mrInit = Future.value();
+  bool _fileEchoSupported = false;
 
   final Map<String, DateTime> _lastParamSend = {};
   final Map<String, Timer> _pendingSend = {};
@@ -195,6 +197,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     RewardedUnlock.preload();
     Premium.active.addListener(_onPremiumChanged);
     _loadPrefs();
+    FileEcho.instance.supported.then((v) {
+      if (mounted && v) setState(() => _fileEchoSupported = true);
+    });
     _latency.load().then((_) {
       if (mounted) setState(() {});
     });
@@ -804,7 +809,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   // "파일에 에코 넣기" offers the same styles; when the sliders match none of
   // them the current settings come first, preselected.
-  void _openRecordings() {
+  void _openRecordings({bool addEcho = false}) {
     final presets = [
       for (final p in _kPresets)
         FileEchoPreset(p.name, p.delayMs, p.feedback, p.reverb,
@@ -823,6 +828,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               echoPresets: presets,
               echoSelected: selected,
               echoRunning: _running,
+              autoAddEcho: addEcho,
             )));
   }
 
@@ -1168,13 +1174,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final TextTheme tt = Theme.of(context).textTheme;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('에코마이크'),
-        centerTitle: true,
+        title: const AppLogo(),
+        centerTitle: false,
         actions: [
           // Reading and buying are fine mid-song; only the ad waits (sheet).
           const PremiumAction(enabled: true),
+          const SizedBox(width: 4),
           IconButton(
-            icon: const Icon(Icons.library_music),
+            icon: const Icon(Icons.queue_music_rounded),
             tooltip: _running ? '노래를 끝낸 뒤 열 수 있어요' : '녹음 목록',
             onPressed: _running ? null : _openRecordings,
           ),
@@ -1200,7 +1207,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     if (!_running)
-                      _StageHeader(status: _status, level: _rmsLevel),
+                      _StageHeader(
+                          status: _status,
+                          again: _status == '정지됨' || _status == '멈춤'),
                     if (_hint != null)
                       Padding(
                         padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
@@ -1238,7 +1247,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           tick: _pitchTick),
                       const SizedBox(height: 12),
                     ],
-                    _MrCard(controller: _mr),
+                    _MrCard(
+                        controller: _mr,
+                        sideAction: _fileEchoSupported
+                            ? FilledButton.tonalIcon(
+                                key: const Key('homeFileEcho'),
+                                icon: const Icon(Icons.graphic_eq_rounded),
+                                label: const Text('파일에 에코 넣기'),
+                                onPressed: _running
+                                    ? null
+                                    : () => _openRecordings(addEcho: true))
+                            : null),
                     Card(
                       margin: const EdgeInsets.symmetric(horizontal: 16),
                       child: Padding(
@@ -2124,89 +2143,75 @@ class _LevelMeter extends StatelessWidget {
   }
 }
 
-/// Stage photo behind the status line, shown while idle. Grey and dim; once
-/// the mic is live it gives way to the compact [_LiveStage].
+/// Idle hero: status eyebrow, title and hint on the left, the mic art on the
+/// right. Once the mic is live it gives way to the compact [_LiveStage].
 class _StageHeader extends StatelessWidget {
-  const _StageHeader({required this.status, required this.level});
+  const _StageHeader({required this.status, required this.again});
 
   final String status;
-  final ValueListenable<double> level;
 
-  // Saturation s and brightness b as a colour matrix (luma weights Rec. 709).
-  static List<double> _grade(double s, double b) {
-    const r = 0.2126, g = 0.7152, bl = 0.0722;
-    final i = 1 - s;
-    return [
-      b * (i * r + s),
-      b * i * g,
-      b * i * bl,
-      0,
-      0,
-      b * i * r,
-      b * (i * g + s),
-      b * i * bl,
-      0,
-      0,
-      b * i * r,
-      b * i * g,
-      b * (i * bl + s),
-      0,
-      0,
-      0,
-      0,
-      0,
-      1,
-      0,
-    ];
-  }
+  /// A session just ended: the title asks for another take.
+  final bool again;
 
   @override
   Widget build(BuildContext context) {
-    final surface = Theme.of(context).colorScheme.surface;
-    // 150dp keeps the effect sliders above the fold on a 412x915dp phone.
+    final tt = Theme.of(context).textTheme;
+    final cs = Theme.of(context).colorScheme;
+    const lavender = Color(0xFFC9A8FF);
     return SizedBox(
-      height: 150,
+      height: 180,
       child: Stack(
-        fit: StackFit.expand,
         children: [
-          ColorFiltered(
-            colorFilter: ColorFilter.matrix(_grade(0, 0.55)),
-            child: Image.asset(
-              'assets/photos/header_mic.jpg',
+          Positioned(
+            right: 0,
+            top: 0,
+            child: MockupImage(
+              name: 'hero_mic.webp',
+              width: 200,
+              height: 170,
               fit: BoxFit.cover,
-              alignment: const Alignment(0, -0.3),
-              excludeFromSemantics: true,
-            ),
-          ),
-          DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [surface.withValues(alpha: 0), surface],
-                stops: const [0.45, 1],
-              ),
+              fallback: heroFallback(),
             ),
           ),
           Positioned(
-            left: 24,
-            right: 24,
-            bottom: 12,
+            left: 20,
+            right: 150,
+            bottom: 16,
             child: Column(
               mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  status,
-                  textAlign: TextAlign.center,
-                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.w600,
+                Row(
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: const BoxDecoration(
+                          color: kNeonA, shape: BoxShape.circle),
+                    ),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        status == '대기 중' ? '마이크 대기 중' : status,
+                        style: tt.bodySmall?.copyWith(color: lavender),
                       ),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 10),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  child: _LevelMeter(level: level),
+                const SizedBox(height: 6),
+                Semantics(
+                  header: true,
+                  child: Text(
+                    again ? '다시 불러 볼까요?' : '노래할 준비 됐나요?',
+                    style:
+                        tt.headlineSmall?.copyWith(fontWeight: FontWeight.w800),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '이어폰을 연결하고 시작하세요.'
+                  '${MrController.available ? '\n아래 MR 넣기로 반주를 고르세요.' : ''}',
+                  style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
                 ),
               ],
             ),

@@ -5,9 +5,12 @@ enum _MrAction { pick, device }
 /// Accompaniment (MR) card on the home screen. Hidden unless the platform
 /// engine supports the MR transport.
 class _MrCard extends StatefulWidget {
-  const _MrCard({required this.controller});
+  const _MrCard({required this.controller, this.sideAction});
 
   final MrController controller;
+
+  /// Sits beside "MR 넣기" while no song is loaded.
+  final Widget? sideAction;
 
   @override
   State<_MrCard> createState() => _MrCardState();
@@ -80,9 +83,33 @@ class _MrCardState extends State<_MrCard> {
     return ListenableBuilder(
       listenable: _c,
       builder: (context, _) {
-        if (!_c.supported) return const SizedBox.shrink();
+        final side = widget.sideAction;
+        if (!_c.supported) {
+          return side == null
+              ? const SizedBox.shrink()
+              : Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                  child: side);
+        }
         if (_c.loaded == null || _c.importing || _c.loading) _drag = null;
         final tt = Theme.of(context).textTheme;
+        if (_c.loaded == null && !_c.importing && !_c.loading) {
+          return KeyedSubtree(
+            key: const Key('mrCard'),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+              child: Row(
+                children: [
+                  Expanded(child: _empty()),
+                  if (side != null) ...[
+                    const SizedBox(width: 12),
+                    Expanded(child: side),
+                  ],
+                ],
+              ),
+            ),
+          );
+        }
         return Card(
           key: const Key('mrCard'),
           margin: const EdgeInsets.fromLTRB(16, 0, 16, 12),
@@ -97,8 +124,6 @@ class _MrCardState extends State<_MrCard> {
                   _progress('MR을 가져오는 중…', onCancel: _c.cancelImport)
                 else if (_c.loading)
                   _progress('불러오는 중…')
-                else if (_c.loaded == null)
-                  _empty(tt)
                 else
                   ..._player(tt),
               ],
@@ -125,26 +150,12 @@ class _MrCardState extends State<_MrCard> {
         ],
       );
 
-  Widget _empty(TextTheme tt) {
-    final cs = Theme.of(context).colorScheme;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text('반주(MR)를 틀고 같이 부르고, 같이 녹음해요',
-            style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
-        const SizedBox(height: 10),
-        FilledButton.tonalIcon(
-          key: const Key('mrAdd'),
-          onPressed: _c.canChange ? _openSheet : null,
-          icon: const Icon(Icons.queue_music),
-          label: const Text('MR 넣기'),
-        ),
-        const SizedBox(height: 6),
-        Text('MR 파일은 이 폰 안에만 저장돼요',
-            style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
-      ],
-    );
-  }
+  Widget _empty() => FilledButton.tonalIcon(
+        key: const Key('mrAdd'),
+        onPressed: _c.canChange ? _openSheet : null,
+        icon: const Icon(Icons.music_note_rounded),
+        label: const Text('MR 넣기'),
+      );
 
   List<Widget> _player(TextTheme tt) {
     final cs = Theme.of(context).colorScheme;
