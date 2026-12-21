@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'ads.dart';
@@ -13,37 +13,79 @@ class Premium {
   Premium._();
 
   static const _trialKey = 'premiumTrialUntil';
+  static const _startKey = 'premiumTrialStart';
+  static const _usedKey = 'premiumTrialUsedMs';
 
   /// Length of one rewarded unlock. Longer requests are clamped to this.
   static const trialLength = Duration(minutes: 15);
 
-  /// An expiry further out than this was not written by us (clock set back,
-  /// tampering or corruption). [trialLength] plus 5 minutes of slack so a
-  /// small clock correction (NTP) does not wipe an earned trial. Checked on
-  /// load and on every refresh, so winding the clock back mid-trial ends it
-  /// instead of extending it.
+  /// An expiry further out than this was not written by us (clock set far
+  /// back, tampering or corruption): [trialLength] plus 5 minutes of slack so
+  /// a small clock correction (NTP) does not wipe an earned trial.
+  ///
+  /// This alone does NOT stop repeated small wind-backs (run 14 minutes, set
+  /// the clock back 14 minutes, repeat). That is what the monotonic budget is
+  /// for: a grant allows at most [trialLength] of app-open time ([_used]),
+  /// measured with a [Stopwatch], whatever the wall clock says.
   static const _maxAhead = Duration(minutes: 20);
+
+  /// A clock this far before the grant time (or less) is still treated as
+  /// "not before the grant", so an NTP correction of a few seconds does not
+  /// end a trial. Larger wind-backs end it; smaller ones are capped by the
+  /// monotonic budget anyway.
+  static const _skew = Duration(minutes: 1);
+
+  /// How often a running trial is re-checked and its used time saved, so a
+  /// killed process loses at most this much of the budget.
+  static const _tick = Duration(seconds: 30);
 
   /// Overridable clock for tests.
   @visibleForTesting
   static DateTime Function() now = DateTime.now;
 
+  static final Stopwatch _stopwatch = Stopwatch()..start();
+
+  /// Overridable monotonic clock for tests: time since this process started,
+  /// unaffected by changes to the wall clock.
+  @visibleForTesting
+  static Duration Function() uptime = _defaultUptime;
+  static Duration _defaultUptime() => _stopwatch.elapsed;
+
   /// True while owned or while a trial is running.
   static final ValueNotifier<bool> active = ValueNotifier(false);
 
   static DateTime? _trialUntil;
+  static DateTime? _trialStart; // wall time of the grant
+  static Duration _usedBase = Duration.zero; // saved budget used by this grant
+  static Duration _segStart = Duration.zero; // uptime when _usedBase was read
+  static final _Lifecycle _lifecycle = _Lifecycle();
+  static bool _observing = false;
   static Timer? _timer;
   static bool _listening = false;
 
   static bool get owned => Ads.removed.value;
 
-  /// Time left on the trial, or null when none is running (or the clock was
-  /// set back so far that the expiry cannot be ours).
+  /// App-open time consumed by the current grant (saved part plus what the
+  /// [Stopwatch] has counted since). Never a wall-clock difference.
+  static Duration get _used {
+    final d = _usedBase + (uptime() - _segStart);
+    return d < Duration.zero ? Duration.zero : d;
+  }
+
+  /// Time left on the trial, or null when none is running. The smaller of the
+  /// wall-clock time to the expiry and what remains of the monotonic budget.
+  /// Null too when the clock reads earlier than the grant (set back) or the
+  /// expiry is further ahead than we could have written.
   static Duration? get trialLeft {
-    final until = _trialUntil;
-    if (until == null) return null;
-    final left = until.difference(now());
-    return left > Duration.zero && left <= _maxAhead ? left : null;
+    final until = _trialUntil, start = _trialStart;
+    if (until == null || start == null) return null;
+    final t = now();
+    if (t.isBefore(start.subtract(_skew))) return null;
+    final wall = until.difference(t);
+    if (wall > _maxAhead) return null;
+    final budget = trialLength - _used;
+    final left = wall < budget ? wall : budget;
+    return left > Duration.zero ? left : null;
   }
 
   /// Authoritative entitlement check: owned, or a trial that is still running
@@ -60,16 +102,32 @@ class Premium {
       _listening = true;
       Ads.removed.addListener(_onOwnedChanged);
     }
-    _trialUntil = null;
+    if (!_observing) {
+      try {
+        WidgetsBinding.instance.addObserver(_lifecycle);
+        _observing = true;
+      } catch (e) {
+        debugPrint('premium lifecycle observer unavailable: $e');
+      }
+    }
+    _clearState();
     try {
       final prefs = await SharedPreferences.getInstance();
       final ms = prefs.getInt(_trialKey);
       if (ms != null) {
         final until = DateTime.fromMillisecondsSinceEpoch(ms);
+        final startMs = prefs.getInt(_startKey);
         _trialUntil = until;
+        // Saved by an older build, which kept no grant time: only the expiry
+        // check applies to it.
+        _trialStart = startMs != null
+            ? DateTime.fromMillisecondsSinceEpoch(startMs)
+            : until.subtract(_maxAhead);
+        _usedBase = Duration(milliseconds: prefs.getInt(_usedKey) ?? 0);
+        _segStart = uptime();
         if (trialLeft == null) {
-          _trialUntil = null;
-          await prefs.remove(_trialKey);
+          _clearState();
+          await _persist();
         }
       }
     } catch (e) {
@@ -83,40 +141,70 @@ class Premium {
   static Future<bool> grantTrial(Duration d) async {
     if (owned || d <= Duration.zero) return false;
     if (d > trialLength) d = trialLength;
-    _trialUntil = now().add(d);
+    final t = now();
+    _trialStart = t;
+    _trialUntil = t.add(d);
+    // A shorter grant leaves the rest of the budget unusable, so the budget
+    // is trialLength minus (trialLength - d) already used.
+    _usedBase = trialLength - d;
+    _segStart = uptime();
     _refresh();
-    await _persist(_trialUntil);
+    await _persist();
     return true;
+  }
+
+  static void _clearState() {
+    _trialUntil = null;
+    _trialStart = null;
+    _usedBase = Duration.zero;
+    _segStart = Duration.zero;
   }
 
   static void _onOwnedChanged() {
     if (owned && _trialUntil != null) {
-      _trialUntil = null;
-      _persist(null);
+      _clearState();
+      _persist();
     }
     _refresh();
   }
 
-  /// Recompute [active] and arm a timer for the moment the trial ends.
+  /// Recompute [active], save the used budget and arm a timer for the next
+  /// check or the end of the trial, whichever comes first.
   static void _refresh() {
     _timer?.cancel();
     _timer = null;
     final left = trialLeft;
     if (left == null && _trialUntil != null) {
-      _trialUntil = null;
-      _persist(null);
+      _clearState();
+      _persist();
     }
     active.value = owned || left != null;
-    if (!owned && left != null) _timer = Timer(left, _refresh);
+    if (!owned && left != null) {
+      _persist(); // flush the used budget
+      _timer = Timer(left < _tick ? left : _tick, _refresh);
+    }
   }
 
-  static Future<void> _persist(DateTime? until) async {
+  /// Save the used budget now (app going to the background).
+  static void _flush() {
+    if (!owned && _trialUntil != null) _persist();
+  }
+
+  /// Writes the current trial, or removes it when there is none. Reads the
+  /// state before the first await so a later change cannot be overwritten.
+  static Future<void> _persist() async {
+    final until = _trialUntil, start = _trialStart;
+    final used = _used.inMilliseconds;
     try {
       final prefs = await SharedPreferences.getInstance();
-      if (until == null) {
+      if (until == null || start == null) {
         await prefs.remove(_trialKey);
+        await prefs.remove(_startKey);
+        await prefs.remove(_usedKey);
       } else {
         await prefs.setInt(_trialKey, until.millisecondsSinceEpoch);
+        await prefs.setInt(_startKey, start.millisecondsSinceEpoch);
+        await prefs.setInt(_usedKey, used);
       }
     } catch (e) {
       debugPrint('saving premium trial failed: $e');
@@ -128,12 +216,28 @@ class Premium {
   static void reset() {
     _timer?.cancel();
     _timer = null;
-    _trialUntil = null;
+    _clearState();
+    if (_observing) {
+      WidgetsBinding.instance.removeObserver(_lifecycle);
+      _observing = false;
+    }
     if (_listening) {
       Ads.removed.removeListener(_onOwnedChanged);
       _listening = false;
     }
     now = DateTime.now;
+    uptime = _defaultUptime;
     active.value = false;
+  }
+}
+
+class _Lifecycle with WidgetsBindingObserver {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      Premium.refresh();
+    } else {
+      Premium._flush();
+    }
   }
 }

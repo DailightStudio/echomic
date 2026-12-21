@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'pitch.dart';
 
 /// Result of one singing session, see [PitchScorer.result].
@@ -38,8 +40,11 @@ class PitchScore {
 /// within +-50 cents of the run's own nearest semitone. Averaging first means
 /// vibrato of any width (a 6 Hz swing of +-80 cents averages out over 300 ms)
 /// does not split a note, while a real step to another semitone still does.
-/// Pitch is read from the singer's input, so the score is the same with
-/// auto-tune held or not.
+/// The window lags behind a step, so when one is detected the run is cut back
+/// to where the step happened (least-squares changepoint over the window) and
+/// the new note starts from its own raw frames, not from a mean that still
+/// contains the previous note. Pitch is read from the singer's input, so the
+/// score is the same with auto-tune held or not.
 class PitchScorer {
   PitchScorer({this.frameMs = 50});
 
@@ -51,8 +56,8 @@ class PitchScorer {
   static const double steadinessWeight = 0.2;
 
   final List<double> _run = <double>[]; // raw frames of the current run
-  double _runSmoothSum = 0; // sum of the sliding means of those frames
-  final List<double> _window = <double>[]; // last voiced frames, for the mean
+  final List<double> _runSmooth = <double>[]; // sliding mean at each of them
+  final List<double> _window = <double>[]; // last frames of the run, for the mean
   double _windowSum = 0;
   final List<double> _noteDevCents = <double>[];
   final List<double> _frameDiffCents = <double>[];
@@ -64,7 +69,7 @@ class PitchScorer {
 
   void reset() {
     _run.clear();
-    _runSmoothSum = 0;
+    _runSmooth.clear();
     _window.clear();
     _windowSum = 0;
     _noteDevCents.clear();
@@ -87,11 +92,64 @@ class PitchScorer {
     if (_window.length > _minHeldFrames) _windowSum -= _window.removeAt(0);
     final smooth = _windowSum / _window.length;
     if (_run.isNotEmpty) {
-      final center = (_runSmoothSum / _run.length).roundToDouble();
-      if ((smooth - center).abs() > 0.5) _closeRun();
+      final center = (_runSmooth.fold(0.0, (a, b) => a + b) / _run.length)
+          .roundToDouble();
+      // A mean over only a few frames of a wide vibrato is still off by up to
+      // the swing, so a young window needs a full semitone to call a step.
+      final limit = _window.length < _minHeldFrames ? 1.0 : 0.5;
+      if ((smooth - center).abs() > limit) {
+        // The newest [moved] frames (the last is [midi]) belong to the new
+        // note; the mean only crossed after a few of them. Cut them off the
+        // run and start the new run, and its window, from them alone.
+        final moved =
+            math.min(_window.length - _changeIndex(), _run.length + 1);
+        final fresh = _window.sublist(_window.length - moved);
+        _run.length -= moved - 1;
+        _runSmooth.length -= moved - 1;
+        _closeRun();
+        _window
+          ..clear()
+          ..addAll(fresh);
+        _windowSum = fresh.fold(0.0, (a, b) => a + b);
+        var sum = 0.0;
+        for (var i = 0; i < fresh.length; i++) {
+          sum += fresh[i];
+          _run.add(fresh[i]);
+          _runSmooth.add(sum / (i + 1));
+        }
+        return;
+      }
     }
     _run.add(midi);
-    _runSmoothSum += smooth;
+    _runSmooth.add(smooth);
+  }
+
+  /// Index in [_window] of the first frame of the newest note: the split that
+  /// leaves the least squared error around the two part means.
+  int _changeIndex() {
+    var best = _window.length - 1;
+    var bestCost = double.infinity;
+    for (var k = 1; k < _window.length; k++) {
+      final cost = _sse(0, k) + _sse(k, _window.length);
+      if (cost < bestCost - 1e-9) {
+        bestCost = cost;
+        best = k;
+      }
+    }
+    return best;
+  }
+
+  double _sse(int from, int to) {
+    var sum = 0.0;
+    for (var i = from; i < to; i++) {
+      sum += _window[i];
+    }
+    final mean = sum / (to - from);
+    var e = 0.0;
+    for (var i = from; i < to; i++) {
+      e += (_window[i] - mean) * (_window[i] - mean);
+    }
+    return e;
   }
 
   void _closeRun() {
@@ -105,7 +163,7 @@ class PitchScorer {
       if (_noteDevCents.length == 1 || note > _high) _high = note;
     }
     _run.clear();
-    _runSmoothSum = 0;
+    _runSmooth.clear();
   }
 
   /// Null until there is enough singing to judge (20 s voiced, 8 held notes).
@@ -119,8 +177,7 @@ class PitchScorer {
       .._low = _low
       .._high = _high
       .._voicedFrames = _voicedFrames
-      .._run.addAll(_run)
-      .._runSmoothSum = _runSmoothSum;
+      .._run.addAll(_run);
     snap._closeRun();
     if (snap._noteDevCents.length < minHeldNotes) return null;
 

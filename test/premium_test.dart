@@ -8,13 +8,20 @@ void main() {
 
   final t0 = DateTime(2026, 12, 21, 12);
   var clock = t0;
+  var mono = Duration.zero; // fake monotonic clock (Stopwatch hook)
+
+  void installClocks() {
+    Premium.now = () => clock;
+    Premium.uptime = () => mono;
+  }
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     Ads.removed.value = false;
     Premium.reset();
     clock = t0;
-    Premium.now = () => clock;
+    mono = Duration.zero;
+    installClocks();
   });
   tearDown(() {
     Premium.reset();
@@ -86,7 +93,10 @@ void main() {
     await Premium.load();
     await Premium.grantTrial(const Duration(minutes: 15));
     Premium.reset();
-    Premium.now = () => clock = t0.add(const Duration(minutes: 5));
+    installClocks();
+    mono = Duration.zero; // new process, new stopwatch
+    clock = t0.add(const Duration(minutes: 5));
+    Premium.uptime = () => mono + const Duration(minutes: 5);
     await Premium.load();
     expect(Premium.active.value, isTrue);
     expect(Premium.trialLeft, const Duration(minutes: 10));
@@ -107,7 +117,8 @@ void main() {
     SharedPreferences.setMockInitialValues({'premiumTrialUntil': ahead});
     await Premium.load();
     expect(Premium.active.value, isTrue);
-    expect(Premium.trialLeft, const Duration(minutes: 19));
+    // Within the slack, but one trial never offers more than 15 minutes.
+    expect(Premium.trialLeft, const Duration(minutes: 15));
     Premium.reset();
     final beyond = t0.add(const Duration(minutes: 21)).millisecondsSinceEpoch;
     SharedPreferences.setMockInitialValues({'premiumTrialUntil': beyond});
@@ -128,11 +139,89 @@ void main() {
     expect(await storedTrial(), isNull);
   });
 
-  test('a small clock step back keeps the trial', () async {
+  test('a clock step back of seconds keeps the trial, minutes end it', () async {
     await Premium.load();
     await Premium.grantTrial(const Duration(minutes: 15));
-    clock = t0.subtract(const Duration(minutes: 3));
+    clock = t0.subtract(const Duration(seconds: 30)); // NTP correction
     Premium.refresh();
+    expect(Premium.active.value, isTrue);
+    clock = t0.subtract(const Duration(minutes: 3)); // before the grant
+    expect(Premium.trialLeft, isNull);
+    Premium.refresh();
+    expect(Premium.active.value, isFalse);
+    expect(await storedTrial(), isNull);
+  });
+
+  test('repeated small wind-backs cannot extend the trial past 15 min of use',
+      () async {
+    await Premium.load();
+    await Premium.grantTrial(const Duration(minutes: 15));
+    Duration? endedAt;
+    // 40 x: 14 minutes of real use (1 min steps), then wind the clock back 14.
+    for (var round = 0; round < 40 && endedAt == null; round++) {
+      for (var m = 0; m < 14 && endedAt == null; m++) {
+        mono += const Duration(minutes: 1);
+        clock = clock.add(const Duration(minutes: 1));
+        Premium.refresh();
+        if (!Premium.active.value) endedAt = mono;
+      }
+      clock = clock.subtract(const Duration(minutes: 14));
+      Premium.refresh();
+    }
+    expect(endedAt, isNotNull, reason: 'trial must end');
+    expect(endedAt! <= const Duration(minutes: 15), isTrue, reason: '$endedAt');
+    expect(Premium.entitled, isFalse);
+    expect(await storedTrial(), isNull);
+
+    // Cold load afterwards (new process, clock still wound back) stays off.
+    Premium.reset();
+    installClocks();
+    mono = Duration.zero;
+    await Premium.load();
+    expect(Premium.active.value, isFalse);
+    expect(Premium.entitled, isFalse);
+  });
+
+  test('used budget survives a cold load; the rest is all that is left',
+      () async {
+    await Premium.load();
+    await Premium.grantTrial(const Duration(minutes: 15));
+    mono = const Duration(minutes: 10);
+    clock = t0.add(const Duration(minutes: 10));
+    Premium.refresh(); // flushes the used budget
+    clock = t0; // wound back 10 min: wall clock alone would say 15 left
+    await Future<void>.delayed(Duration.zero); // let the save finish
+    Premium.reset();
+    installClocks();
+    mono = Duration.zero; // new process
+    await Premium.load();
+    expect(Premium.active.value, isTrue);
+    expect(Premium.trialLeft, const Duration(minutes: 5));
+    mono = const Duration(minutes: 5);
+    Premium.refresh();
+    expect(Premium.active.value, isFalse);
+  });
+
+  test('cold load with the budget already used is inactive and cleared',
+      () async {
+    SharedPreferences.setMockInitialValues({
+      'premiumTrialUntil': t0.add(const Duration(minutes: 15)).millisecondsSinceEpoch,
+      'premiumTrialStart': t0.millisecondsSinceEpoch,
+      'premiumTrialUsedMs': const Duration(minutes: 15).inMilliseconds,
+    });
+    await Premium.load();
+    expect(Premium.active.value, isFalse);
+    expect(Premium.entitled, isFalse);
+    expect(await storedTrial(), isNull);
+  });
+
+  test('owned wins over a used-up budget', () async {
+    await Premium.load();
+    await Premium.grantTrial(const Duration(minutes: 15));
+    mono = const Duration(minutes: 16);
+    Ads.removed.value = true;
+    Premium.refresh();
+    expect(Premium.entitled, isTrue);
     expect(Premium.active.value, isTrue);
   });
 

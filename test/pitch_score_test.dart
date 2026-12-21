@@ -54,6 +54,38 @@ void main() {
     }
   });
 
+  test('wide vibrato (+-100 cents, 4-7 Hz) still forms held notes', () {
+    for (final hz in [4.0, 5.0, 6.0, 7.0]) {
+      final r = _sing(vibratoCents: 100, vibratoHz: hz);
+      expect(r, isNotNull, reason: '$hz Hz');
+      expect(r!.heldNotes, greaterThanOrEqualTo(12), reason: '$hz Hz');
+    }
+  });
+
+  test('400 ms notes alternating by 2, 5 and 12 semitones all count as held',
+      () {
+    for (final jump in [2, 5, 12]) {
+      final s = PitchScorer();
+      // 50 notes of 8 frames (400 ms), no rests: 20 s voiced.
+      for (var f = 0; f < 400; f++) {
+        s.add(60.0 + ((f ~/ 8).isEven ? 0 : jump));
+      }
+      final r = s.result();
+      expect(r, isNotNull, reason: 'jump $jump');
+      expect(r!.heldNotes, 50, reason: 'jump $jump');
+      expect(r.total, greaterThanOrEqualTo(95), reason: 'jump $jump');
+    }
+  });
+
+  test('500 ms notes with vibrato and 2-semitone steps keep every note', () {
+    final s = PitchScorer();
+    for (var f = 0; f < 400; f++) {
+      final note = 60.0 + 2 * ((f ~/ 10) % 2);
+      s.add(note + 0.6 * math.sin(2 * math.pi * 6 * f * 0.05));
+    }
+    expect(s.result()!.heldNotes, 40);
+  });
+
   test('a step to the next semitone still ends the note', () {
     final s = PitchScorer();
     // 16 notes, each a semitone above the last, 1.5 s long, no rests.
