@@ -16,6 +16,15 @@ import Foundation
 /// |H| <= 1, so the loop gain never exceeds the plain comb's.
 final class EchoEffect {
 
+    /// Owns one C `std::atomic<float>` (DspBridge) for the UI -> render handoff.
+    private final class Param {
+        private let cell: OpaquePointer
+        init(_ initial: Float) { cell = af_create(initial) }
+        deinit { af_destroy(cell) }
+        func store(_ v: Float) { af_store(cell, v) }
+        func load() -> Float { af_load(cell) }
+    }
+
     static let maxDelayMs: Float = 500.0
     // Below this, the delay line is too short to be heard as a discrete
     // echo -- with feedback > 0 it instead behaves as a 1-sample comb
@@ -30,15 +39,18 @@ final class EchoEffect {
     private var maxFrames: Int = 0
     private var writeIndex: Int = 0
 
-    // Parameters are read on the realtime render thread; writes come from the UI
-    // thread. They are plain scalars, written atomically enough for audio use.
-    private var delayFrames: Int = 1
-    private var feedback: Float = 0.3
-    // True while the requested delay is below minEchoMs -- the delay line
-    // keeps running (so re-enabling doesn't pop in with stale history) but
-    // the audible output is forced dry.
-    private var belowMinDelay: Bool = true
-    private var tone: Float = 0
+    // Parameters are written from the UI thread and read on the realtime render
+    // thread, so each is an atomic float (relaxed store/load). Only these
+    // atomics cross threads; delay frames, bypass and the tone coefficient are
+    // derived on the render side from the loaded values.
+    private let delayMs = Param(150)
+    private let feedback = Param(0.3)
+    private let tone = Param(0)
+    // Render-thread-only cache of the LP coefficient and the inputs it was
+    // computed for (tone, sample rate). A tone of -1 (never a valid value) forces a recompute.
+    private var toneA: Float = 1
+    private var coefTone: Float = -1
+    private var coefSampleRate: Float = 0
     // Per-channel low-pass state, sized in prepare().
     private var lp: [Float] = []
 
@@ -51,6 +63,7 @@ final class EchoEffect {
         buffer = [Float](repeating: 0, count: maxFrames * self.channelCount)
         writeIndex = 0
         lp = [Float](repeating: 0, count: self.channelCount)
+        coefTone = -1  // sample rate may have changed: recompute on the render side
     }
 
     func reset() {
@@ -59,17 +72,14 @@ final class EchoEffect {
         writeIndex = 0
     }
 
-    func setDelayMs(_ delayMs: Float) {
-        let clamped = min(max(delayMs, 0), EchoEffect.maxDelayMs)
-        belowMinDelay = clamped < EchoEffect.minEchoMs
-        var frames = Int((clamped / 1000.0) * sampleRate)
-        if frames < 1 { frames = 1 }
-        if maxFrames > 0 && frames >= maxFrames { frames = maxFrames - 1 }
-        delayFrames = frames
+    func setDelayMs(_ value: Float) {
+        // `value > 0` is false for NaN, so NaN is stored as 0.
+        let v = value > 0 ? value : 0
+        delayMs.store(min(v, EchoEffect.maxDelayMs))
     }
 
     func setFeedback(_ value: Float) {
-        feedback = min(max(value, 0), 0.95)  // keep the loop stable
+        feedback.store(min(max(value, 0), 0.95))  // keep the loop stable
     }
 
     /// 0 = off (exact bypass), 1 = darkest (corner ~1.8 kHz). Only the clamped
@@ -79,24 +89,33 @@ final class EchoEffect {
         var t = value
         if !(t > 0) { t = 0 }  // also catches NaN
         if t > 1 { t = 1 }
-        tone = t
+        tone.store(t)
     }
 
     /// Process interleaved float samples in place.
     func process(_ samples: UnsafeMutablePointer<Float>, frameCount: Int, gain: Float) {
         guard maxFrames > 0 else { return }
         let channels = channelCount
-        let delay = delayFrames
-        let fb = feedback
+        let sr = sampleRate
+        let ms = delayMs.load()
+        var delay = Int((ms / 1000.0) * sr)
+        if delay < 1 { delay = 1 }
+        if delay >= maxFrames { delay = maxFrames - 1 }
+        let fb = feedback.load()
         // Delay line keeps running even while bypassed, so a later delay
         // increase resumes from a live feedback tail instead of dead silence.
-        let bypass = belowMinDelay
-        let toneNow = tone
+        let bypass = ms < EchoEffect.minEchoMs
+        let toneNow = tone.load()
         let toneOn = toneNow >= EchoEffect.toneOffBelow
         // Corner is 18 kHz * 10^-t, clamped below Nyquist; a = 1 - exp(-2*pi*fc/sr).
-        let sr = sampleRate
-        let fc = min(18_000 * powf(10, -toneNow), 0.45 * sr)
-        let toneA = 1 - expf(-6.2831853 * fc / sr)
+        // Recomputed only when tone or sample rate changed since the last block.
+        if toneOn && (toneNow != coefTone || sr != coefSampleRate) {
+            let fc = min(18_000 * powf(10, -toneNow), 0.45 * sr)
+            toneA = 1 - expf(-6.2831853 * fc / sr)
+            coefTone = toneNow
+            coefSampleRate = sr
+        }
+        let toneA = self.toneA
 
         for frame in 0..<frameCount {
             var readIndex = writeIndex - delay

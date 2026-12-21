@@ -25,6 +25,16 @@ float pc_last_hz(const PitchCorrectorHandle* _Nonnull h);
 // Render thread: interleaved in-place, no allocation/locking.
 void pc_process(PitchCorrectorHandle* _Nonnull h, float* _Nonnull buf, int frames, int channels);
 
+// Lock-free float cell for main-thread -> render-thread parameter handoff
+// (std::atomic<float>, relaxed store/load; same design as the Android echo
+// params). Create/destroy on the control thread only; store/load any thread.
+typedef struct AtomicFloat AtomicFloat;
+
+AtomicFloat* _Nonnull af_create(float initial);
+void af_destroy(AtomicFloat* _Nullable a);
+void af_store(AtomicFloat* _Nonnull a, float v);
+float af_load(const AtomicFloat* _Nonnull a);
+
 #ifdef __cplusplus
 }
 #endif
