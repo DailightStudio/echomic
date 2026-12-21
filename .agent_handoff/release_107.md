@@ -41,3 +41,6 @@ Text already updated: `docs/privacy.html`, `store/listing.json` (ad-removal line
    (clock, wifi, battery) is y 0-~110, app bar starts ~150. Re-run the tool, commit tool + regenerated
    `assets/screenshots/ios69_*.png` and `assets/play/phone_*_v104.png`, push. Sub then uploads iOS screenshots
    (`asc.py screenshots`) and attaches them to 1.0.7.
+7b. **IAP review screenshot (D bot, emulator pool)**: on an emulator, open the remove-ads sheet (home AppBar
+   block icon) and save a full-screen capture as `store/iap_remove_ads.png` (status bar cropped the same way,
+   any price/"구매하기" state is fine). Commit and push. Sub uploads it with `asc.py iap --shot`.
