@@ -172,6 +172,19 @@ final class AudioEngine: NSObject {
     private let freqShifter = FrequencyShifter()
     // Shared C++ auto-tune (android/app/src/main/cpp/pitch_corrector.h) via DspBridge.mm.
     private let tuner: OpaquePointer = pc_create()
+    // In-engine MR player (mr_player.h) via DspBridge.mm. Internal: the plugin's decode queue pushes to it.
+    let mr: OpaquePointer = mr_create()
+    // Voice chain (bus 0) and MR (bus 1) meet here, before the limiter. The MR never goes through the
+    // EQ / reverb / echo / gate chain.
+    private let preLimitMix = AVAudioMixerNode()
+    private var mrNode: AVAudioSourceNode?
+    private var mrScratch: UnsafeMutablePointer<Float>?
+    // Block-to-block master gain of the live MR (render thread only); -1 = snap on the next block.
+    private var mrGainPrev: Float = -1
+    // Recording delay D (ms) currently applied; -1 = none yet for this start.
+    private var mrDelayMs: Double = -1
+    // Per-platform trim of D, set from the loopback check (plan_grow_109 D checks).
+    private static let mrSyncTrimMs: Double = 0
     private let hpf  = HighPassFilter()
     private let gate = NoiseGate()
 
@@ -237,7 +250,16 @@ final class AudioEngine: NSObject {
     private var recMaxFrames: AVAudioFramePosition = 0
     private var recSampleRate: Double = 48000
     private var recToken = 0
-    private var recTapInstalled = false
+    private var recTapNode: AVAudioNode?
+    // Recording mix (MR present at record start): scratch for the tap thread, all guarded by recLock.
+    private var recMixBuf: UnsafeMutablePointer<Float>?
+    private var recMixFrames = 0
+    private var recMixChannels = 0
+    private var recGainPrev: Float = -1
+    #if DEBUG
+    private var mrDbgRenderTime: Float64 = 0
+    private var mrDbgTapCount = 0
+    #endif
     private(set) var isRecording = false
     private(set) var lastRecordingPath: String?
     private(set) var lastRecordStopReason: String?
@@ -288,7 +310,10 @@ final class AudioEngine: NSObject {
     /// Last detected Hz (0 = unvoiced). Atomic read, safe from the main thread.
     var pitchHz: Float { pc_last_hz(tuner) }
 
-    deinit { pc_destroy(tuner) }
+    deinit {
+        pc_destroy(tuner)
+        mr_destroy(mr)
+    }
 
     func setSpeakerAec(_ auto: Bool) {
         speakerAecPolicyAuto = auto
@@ -381,6 +406,13 @@ final class AudioEngine: NSObject {
             freqShifter.prepare(sampleRate: Float(format.sampleRate))
             pc_prepare(tuner, Float(format.sampleRate), Int32(channels))
             pc_reset(tuner)
+            // MR: re-plans the resampler for this stream rate and clears its history (the stream restart
+            // marker). False = the loaded file is above 2x the rate: state 4, the plugin reports it from its
+            // poll and the MR stays silent until a usable prepare/load.
+            if !mr_prepare(mr, Int32(sampleRate.rounded())) {
+                NSLog("echomic: MR unusable at stream rate \(sampleRate) (state \(mr_state(mr)))")
+            }
+            mrGainPrev = -1
 
             hpf.prepare(sampleRate: Float(format.sampleRate))
             gate.prepare(sampleRate: Float(format.sampleRate))
@@ -416,6 +448,10 @@ final class AudioEngine: NSObject {
             scratch.initialize(repeating: 0, count: AudioEngine.dspScratchCapacity * channels)
             dspScratch = scratch
             dspScratchCapacityFrames = AudioEngine.dspScratchCapacity
+            let mrBuf = UnsafeMutablePointer<Float>.allocate(
+                capacity: AudioEngine.dspScratchCapacity * channels)
+            mrBuf.initialize(repeating: 0, count: AudioEngine.dspScratchCapacity * channels)
+            mrScratch = mrBuf
 
             let sink = AVAudioSinkNode { [weak self] _, frameCount, audioBufferList in
                 guard let self = self, let ring = self.ringBuffer else { return noErr }
@@ -435,9 +471,24 @@ final class AudioEngine: NSObject {
             engine.attach(source)
             sourceNode = source
 
+            // The MR node renders on the session clock: it is pulled by preLimitMix every cycle, so it
+            // is sample-locked to the voice and pauses with the engine.
+            let mrSource = AVAudioSourceNode(format: format) { [weak self] isSilence, timestamp, frameCount, audioBufferList in
+                guard let self = self else {
+                    isSilence.pointee = true
+                    return noErr
+                }
+                return self.renderMr(isSilence: isSilence, timestamp: timestamp,
+                                     frameCount: frameCount, audioBufferList: audioBufferList)
+            }
+            engine.attach(mrSource)
+            mrNode = mrSource
+
             engine.connect(source, to: eq, format: format)
             engine.connect(eq, to: reverb, format: format)
-            engine.connect(reverb, to: limiter, format: format)
+            engine.connect(reverb, to: preLimitMix, fromBus: 0, toBus: 0, format: format)
+            engine.connect(mrSource, to: preLimitMix, fromBus: 0, toBus: 1, format: format)
+            engine.connect(preLimitMix, to: limiter, format: format)
             engine.connect(limiter, to: engine.mainMixerNode, format: format)
 
             engine.prepare()
@@ -449,6 +500,9 @@ final class AudioEngine: NSObject {
             let session = AVAudioSession.sharedInstance()
             let ioFrames = Int((session.ioBufferDuration * session.sampleRate).rounded())
             ring.maxFillFrames = min(max(ioFrames, 64) * 2, AudioEngine.ringFrameCapacity - 1)
+
+            mrDelayMs = -1
+            updateMrRecordDelay()
 
             registerSessionObservers()
 
@@ -471,7 +525,12 @@ final class AudioEngine: NSObject {
     /// Starts writing the limiter output to an AAC .m4a at `path`. Main thread.
     func startRecording(path: String, maxSeconds: Int) -> Bool {
         guard isRunning, !isRecording else { return false }
-        let fmt = limiter.outputFormat(forBus: 0)
+        // With an MR loaded the recording is voice (tapped before the limiter, so the MR is not in it)
+        // + the MR delayed by the round trip, through the MR player's own limiter; without one it is the
+        // limiter output exactly as before. Load/unload are refused while recording, so this holds.
+        let mixMr = mr_state(mr) != 0
+        let tapNode: AVAudioNode = mixMr ? reverb : limiter
+        let fmt = tapNode.outputFormat(forBus: 0)
         guard fmt.sampleRate > 0, fmt.channelCount > 0 else { return false }
         let url = URL(fileURLWithPath: path)
         var settings: [String: Any] = [
@@ -504,16 +563,32 @@ final class AudioEngine: NSObject {
         recFrames = 0
         recSampleRate = fmt.sampleRate
         recMaxFrames = AVAudioFramePosition(fmt.sampleRate * Double(max(maxSeconds, 1)))
+        recMixBuf?.deallocate()
+        recMixBuf = nil
+        if mixMr {
+            let frames = 4096
+            let chs = Int(fmt.channelCount)
+            let buf = UnsafeMutablePointer<Float>.allocate(capacity: frames * chs)
+            buf.initialize(repeating: 0, count: frames * chs)
+            recMixBuf = buf
+            recMixFrames = frames
+            recMixChannels = chs
+            recGainPrev = -1
+            #if DEBUG
+            mrDbgTapCount = 0
+            #endif
+        }
         recLock.unlock()
 
-        // Idempotent: a tap left on the reused `limiter` (e.g. after
+        // Idempotent: a tap left on the reused `limiter` / `reverb` (e.g. after
         // mediaServicesWereReset skipped removeTap) would make installTap
         // throw an NSException. Removing a nonexistent tap is a no-op.
         limiter.removeTap(onBus: 0)
-        limiter.installTap(onBus: 0, bufferSize: 4096, format: fmt) { [weak self] buffer, _ in
-            self?.writeTapBuffer(buffer, token: token)
+        reverb.removeTap(onBus: 0)
+        tapNode.installTap(onBus: 0, bufferSize: 4096, format: fmt) { [weak self] buffer, when in
+            self?.writeTapBuffer(buffer, when: when, token: token)
         }
-        recTapInstalled = true
+        recTapNode = tapNode
         isRecording = true
         lastRecordingPath = path
         lastRecordStopReason = nil
@@ -522,11 +597,12 @@ final class AudioEngine: NSObject {
 
     /// Tap thread: append one buffer. Closes the file and hands the stop to
     /// the main thread on cap or write error.
-    private func writeTapBuffer(_ buffer: AVAudioPCMBuffer, token: Int) {
+    private func writeTapBuffer(_ buffer: AVAudioPCMBuffer, when: AVAudioTime, token: Int) {
         var stopReason: String?
         recLock.lock()
         if token == recToken, let file = recFile {
             do {
+                if let mix = recMixBuf { mixMrIntoTap(buffer, when: when, scratch: mix) }
                 try file.write(from: buffer)
                 recFrames += AVAudioFramePosition(buffer.frameLength)
                 if recFrames >= recMaxFrames { stopReason = "cap" }
@@ -547,18 +623,60 @@ final class AudioEngine: NSObject {
         }
     }
 
+    /// Tap thread, recLock held: voice += the MR the singer heard while singing this buffer (delayed by
+    /// the round trip D, ramped with the master gain like the live MR), then the MR player's limiter.
+    /// In place on the tap buffer, in chunks of the preallocated scratch. Needs the tap's `sampleTime` to
+    /// be on the same timeline as the MR node's render `mSampleTime` (plan M6 spike, DEBUG log below).
+    private func mixMrIntoTap(_ buffer: AVAudioPCMBuffer, when: AVAudioTime,
+                              scratch: UnsafeMutablePointer<Float>) {
+        guard when.isSampleTimeValid, let data = buffer.floatChannelData else { return }
+        let chs = Int(buffer.format.channelCount)
+        let total = Int(buffer.frameLength)
+        guard chs > 0, chs <= recMixChannels, total > 0 else { return }
+        let stride = buffer.stride
+        let g1 = mrMasterGain()
+        let g0 = recGainPrev < 0 ? g1 : recGainPrev
+        recGainPrev = g1
+        #if DEBUG
+        mrDbgTapCount += 1
+        if mrDbgTapCount <= 120 && mrDbgTapCount % 12 == 1 {
+            NSLog("echomic: MR spike tap.sampleTime=\(when.sampleTime) lastMrRender=\(mrDbgRenderTime) diff=\(Double(when.sampleTime) - mrDbgRenderTime)")
+        }
+        #endif
+        var off = 0
+        while off < total {
+            let n = min(recMixFrames, total - off)
+            for c in 0..<chs {
+                let src = data[c]
+                for f in 0..<n { scratch[f * chs + c] = src[(off + f) * stride] }
+            }
+            let ga = g0 + (g1 - g0) * Float(off) / Float(total)
+            let gb = g0 + (g1 - g0) * Float(off + n) / Float(total)
+            mr_mix_record(mr, scratch, Int32(n), Int32(chs), Int64(when.sampleTime) + Int64(off), ga, gb)
+            for c in 0..<chs {
+                let dst = data[c]
+                for f in 0..<n { dst[(off + f) * stride] = scratch[f * chs + c] }
+            }
+            off += n
+        }
+    }
+
     /// Main thread. `removeTap` is false only after mediaServicesWereReset,
     /// when the old engine/nodes must not be called into.
     func stopRecording(reason: String, removeTap: Bool = true) {
         guard isRecording else { return }
-        if removeTap && recTapInstalled { limiter.removeTap(onBus: 0) }
-        recTapInstalled = false
+        if removeTap { recTapNode?.removeTap(onBus: 0) }
+        recTapNode = nil
         recLock.lock()
         recToken += 1     // late tap blocks / pending cap dispatches become no-ops
         recFile = nil     // releasing the AVAudioFile finalizes the .m4a
+        recMixBuf?.deallocate()
+        recMixBuf = nil
         recLock.unlock()
         isRecording = false
         lastRecordStopReason = reason
+        // D was frozen while recording: catch up now (the delay may have moved).
+        if removeTap && isRunning { updateMrRecordDelay() }
     }
 
     /// Duration of the current (or last finished) recording.
@@ -600,6 +718,7 @@ final class AudioEngine: NSObject {
         guard !persistentNodesAttached else { return }
         engine.attach(eq)
         engine.attach(reverb)
+        engine.attach(preLimitMix)
         engine.attach(limiter)
         persistentNodesAttached = true
     }
@@ -611,6 +730,8 @@ final class AudioEngine: NSObject {
     /// us; auto-resume from a stopped state is intentionally not implemented
     /// (see the session observers below).
     private func internalStop(keepObservers: Bool) {
+        // The MR pauses at its position; Play again after the next Start.
+        mr_set_playing(mr, false)
         stopRecording(reason: "engine")
         if !keepObservers {
             removeSessionObservers()
@@ -626,11 +747,17 @@ final class AudioEngine: NSObject {
             engine.detach(s)
             sourceNode = nil
         }
+        if let s = mrNode {
+            engine.disconnectNodeOutput(s)
+            engine.detach(s)
+            mrNode = nil
+        }
         // eq/reverb/limiter stay attached for this `engine` instance's
         // lifetime; only drop connections so start() can reconnect with a
         // new format. Detaching here would NSException-crash when stop()
         // runs on a partial start() failure path.
         engine.disconnectNodeOutput(limiter)
+        engine.disconnectNodeOutput(preLimitMix)
         engine.disconnectNodeOutput(reverb)
         engine.disconnectNodeOutput(eq)
 
@@ -639,6 +766,8 @@ final class AudioEngine: NSObject {
         ringBuffer = nil
         dspScratch?.deallocate()
         dspScratch = nil
+        mrScratch?.deallocate()
+        mrScratch = nil
         dspScratchCapacityFrames = 0
 
         try? AVAudioSession.sharedInstance().setActive(
@@ -652,12 +781,16 @@ final class AudioEngine: NSObject {
     /// after mediaServicesWereReset, where the existing engine/session
     /// objects are already invalid and must not be called into.
     private func resetLocalState() {
+        mr_set_playing(mr, false)
         stopRecording(reason: "engine", removeTap: false)
         sinkNode = nil
         sourceNode = nil
+        mrNode = nil
         ringBuffer = nil
         dspScratch?.deallocate()
         dspScratch = nil
+        mrScratch?.deallocate()
+        mrScratch = nil
         dspScratchCapacityFrames = 0
         isRunning = false
         speakerAecActive = false
@@ -754,6 +887,15 @@ final class AudioEngine: NSObject {
                   let info = note.userInfo,
                   let rawReason = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
+
+            // Latency can change with the route without a reconfigure: recompute D (the values settle a
+            // moment after the notification, so once more a second later).
+            if self.isRunning {
+                self.updateMrRecordDelay()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    if let self = self, self.isRunning { self.updateMrRecordDelay() }
+                }
+            }
 
             switch reason {
             case .oldDeviceUnavailable:
@@ -852,7 +994,77 @@ final class AudioEngine: NSObject {
         observers.removeAll()
     }
 
+    // MARK: - MR
+
+    /// The voice's master stage (master volume, speaker-mode headroom cap) as a gain for the MR, live
+    /// and recorded alike: the recording keeps the balance the singer heard.
+    private func mrMasterGain() -> Float {
+        let g = masterVolume * (speakerAecActive ? 0.7 : 1.0)
+        return g < 0.9999 ? g : 1.0
+    }
+
+    /// Recording delay D = what the singer's voice lags the MR they heard: input + output latency + the
+    /// two IO buffers (same formula as `routeInfo`). Applied when it moved by >= 10 ms (a smaller change
+    /// would only skip audio in the recording for nothing); never while recording (the player refuses).
+    private func updateMrRecordDelay() {
+        let session = AVAudioSession.sharedInstance()
+        let secs = session.inputLatency + session.outputLatency + session.ioBufferDuration * 2
+        let ms = min(max(secs * 1000.0 + AudioEngine.mrSyncTrimMs, 0), 500)
+        if mrDelayMs >= 0 && abs(ms - mrDelayMs) < 10 { return }
+        let rate = processingFormat?.sampleRate ?? session.sampleRate
+        if mr_set_record_delay(mr, Int32(ms * rate / 1000.0 + 0.5), isRecording) {
+            mrDelayMs = ms
+        }
+    }
+
     // MARK: - Realtime processing (hot path -- no allocations)
+
+    /// MR AVAudioSourceNode render callback: the MR player's block, master gain ramp, de-interleave.
+    /// Always writes the buffer (a fade-out after unload must reach the mixer); `isSilence` only when
+    /// the player is idle.
+    private func renderMr(isSilence: UnsafeMutablePointer<ObjCBool>,
+                          timestamp: UnsafePointer<AudioTimeStamp>,
+                          frameCount: AVAudioFrameCount,
+                          audioBufferList: UnsafeMutablePointer<AudioBufferList>) -> OSStatus {
+        let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+        let count = Int(frameCount)
+        let channels = channelCount
+
+        guard let scratch = mrScratch, count > 0, count <= dspScratchCapacityFrames else {
+            for buffer in abl {
+                if let raw = buffer.mData {
+                    memset(raw, 0, Int(buffer.mDataByteSize))
+                }
+            }
+            isSilence.pointee = true
+            return noErr
+        }
+
+        #if DEBUG
+        mrDbgRenderTime = timestamp.pointee.mSampleTime
+        #endif
+        let active = mr_render(mr, scratch, Int32(count), Int32(channels),
+                               Int64(timestamp.pointee.mSampleTime))
+        let g1 = mrMasterGain()
+        let g0 = mrGainPrev < 0 ? g1 : mrGainPrev
+        mrGainPrev = g1
+        if active && (g0 != 1.0 || g1 != 1.0) {
+            let dg = (g1 - g0) / Float(count)
+            for f in 0..<count {
+                let gf = g0 + dg * Float(f + 1)
+                for c in 0..<channels { scratch[f * channels + c] *= gf }
+            }
+        }
+        for ch in 0..<min(channels, abl.count) {
+            guard let raw = abl[ch].mData else { continue }
+            let dst = raw.assumingMemoryBound(to: Float.self)
+            for f in 0..<count {
+                dst[f] = scratch[f * channels + ch]
+            }
+        }
+        isSilence.pointee = ObjCBool(!active)
+        return noErr
+    }
 
     /// AVAudioSourceNode render callback: pulls from the ring buffer, runs
     /// the DSP chain, and de-interleaves into the node's output buffer list.

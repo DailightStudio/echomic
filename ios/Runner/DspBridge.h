@@ -2,6 +2,7 @@
 #define ECHOMIC_DSP_BRIDGE_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 // Plain C API over the shared C++ DSP (android/app/src/main/cpp), callable
 // from Swift through Runner-Bridging-Header.h. Swift sees the handle as
@@ -24,6 +25,37 @@ void pc_set_monitor(PitchCorrectorHandle* _Nonnull h, bool on);
 float pc_last_hz(const PitchCorrectorHandle* _Nonnull h);
 // Render thread: interleaved in-place, no allocation/locking.
 void pc_process(PitchCorrectorHandle* _Nonnull h, float* _Nonnull buf, int frames, int channels);
+
+// In-engine MR (accompaniment) player (android/app/src/main/cpp/mr_player.h, plan_grow_109 M6).
+// Thread contract as in mr_player.h: control calls (prepare/load/unload/set_*) one thread at a time
+// (never on the render thread); producer calls (free_frames/push/begin_seek/mark_end) the decode
+// queue only; mr_render the render thread only; mr_mix_record the tap thread only.
+typedef struct MrPlayerHandle MrPlayerHandle;
+
+MrPlayerHandle* _Nonnull mr_create(void);
+void mr_destroy(MrPlayerHandle* _Nullable h);
+// Streams stopped. False = the loaded file is above 2x the stream rate (state 4 until a usable prepare).
+bool mr_prepare(MrPlayerHandle* _Nonnull h, int streamRate);
+// 0 ok, 1 file rate above 2x the stream rate (left unloaded), 2 bad arguments. Producer stopped.
+int mr_load(MrPlayerHandle* _Nonnull h, int fileRate, int64_t durationFrames);
+void mr_unload(MrPlayerHandle* _Nonnull h);
+void mr_set_playing(MrPlayerHandle* _Nonnull h, bool on);
+void mr_set_volume(MrPlayerHandle* _Nonnull h, float v);
+// frozen = a recording runs: the call is refused (false), D must not move under it.
+bool mr_set_record_delay(MrPlayerHandle* _Nonnull h, int frames, bool frozen);
+void mr_begin_seek(MrPlayerHandle* _Nonnull h, int64_t fileFrame);
+int mr_free_frames(const MrPlayerHandle* _Nonnull h);
+// Interleaved float frames, downmixed to mono; returns the frames taken.
+int mr_push(MrPlayerHandle* _Nonnull h, const float* _Nonnull data, int frames, int channels);
+void mr_mark_end(MrPlayerHandle* _Nonnull h);
+// Overwrites out (interleaved) with the MR; false = the player is idle (silence, nothing rendering).
+bool mr_render(MrPlayerHandle* _Nonnull h, float* _Nonnull out, int frames, int channels, int64_t t);
+// voice (interleaved) += gain-ramped MR delayed by the record delay, then the recording limiter.
+void mr_mix_record(MrPlayerHandle* _Nonnull h, float* _Nonnull voice, int frames, int channels,
+                   int64_t t, float g0, float g1);
+int64_t mr_position_ms(const MrPlayerHandle* _Nonnull h);
+// 0 none, 1 paused, 2 playing, 3 ended, 4 error (loaded but unplayable at the stream rate).
+int mr_state(const MrPlayerHandle* _Nonnull h);
 
 // Lock-free float cell for main-thread -> render-thread parameter handoff
 // (std::atomic<float>, relaxed store/load; same design as the Android echo
