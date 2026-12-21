@@ -60,6 +60,11 @@ final class AudioEnginePlugin: NSObject {
                 engine.setEchoFeedback(Float(feedback))
             }
             result(nil)
+        case "setEchoTone":
+            if let tone = doubleArg(call, "tone") {
+                engine.setEchoTone(Float(tone))
+            }
+            result(nil)
         case "setReverbMix":
             if let mix = doubleArg(call, "mix") {
                 engine.setReverbMix(Float(mix))

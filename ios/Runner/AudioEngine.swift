@@ -212,6 +212,7 @@ final class AudioEngine: NSObject {
     // Cached echo params so they survive a prepare()/restart.
     private var lastDelayMs: Float = 150.0
     private var lastFeedback: Float = 0.3
+    private var lastTone: Float = 0
 
     // Cached EQ/reverb state so they survive a prepare()/restart.
     private var lastEQGains: [Float] = [Float](repeating: 0, count: 5)
@@ -250,6 +251,7 @@ final class AudioEngine: NSObject {
     func setBoost(_ enabled: Bool) { boostEnabled = enabled }
     func setEchoDelay(_ delayMs: Float) { lastDelayMs = delayMs; echo.setDelayMs(delayMs) }
     func setEchoFeedback(_ value: Float) { lastFeedback = value; echo.setFeedback(value) }
+    func setEchoTone(_ value: Float) { lastTone = value; echo.setTone(value) }
 
     // wetDryMix: 0.0(dry)~1.0(wet) -> AVAudioUnitReverb expects 0~100.
     //
@@ -369,6 +371,7 @@ final class AudioEngine: NSObject {
             echo.reset()
             echo.setDelayMs(lastDelayMs)
             echo.setFeedback(lastFeedback)
+            echo.setTone(lastTone)
 
             comp.prepare(sampleRate: Float(format.sampleRate))
             comp.reset()

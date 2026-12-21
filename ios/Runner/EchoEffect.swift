@@ -9,6 +9,11 @@ import Foundation
 ///
 /// The buffer is sized for the maximum delay (500 ms) so changing the delay at
 /// runtime never reallocates on the audio thread.
+///
+/// Tone (0..1): a one-pole low-pass on `delayed` before it is fed back, so each
+/// repeat is darker than the last. tone 0 is an exact bypass (bit-identical to
+/// the plain comb); tone 1 puts the corner at about 1.8 kHz. DC gain 1 and
+/// |H| <= 1, so the loop gain never exceeds the plain comb's.
 final class EchoEffect {
 
     static let maxDelayMs: Float = 500.0
@@ -16,6 +21,8 @@ final class EchoEffect {
     // echo -- with feedback > 0 it instead behaves as a 1-sample comb
     // filter (metallic/phasey artifact). Force echo off in that range.
     static let minEchoMs: Float = 20.0
+    // Tone below this is treated as 0 (exact bypass).
+    static let toneOffBelow: Float = 0.001
 
     private var buffer: [Float] = []
     private var sampleRate: Float = 48_000
@@ -31,6 +38,10 @@ final class EchoEffect {
     // keeps running (so re-enabling doesn't pop in with stale history) but
     // the audible output is forced dry.
     private var belowMinDelay: Bool = true
+    private var tone: Float = 0
+    private var toneCoef: Float = 1
+    // Per-channel low-pass state, sized in prepare().
+    private var lp: [Float] = []
 
     /// Allocate the delay line. Call before installing the tap (not on the
     /// audio thread).
@@ -40,10 +51,13 @@ final class EchoEffect {
         maxFrames = Int((EchoEffect.maxDelayMs / 1000.0) * sampleRate) + 1
         buffer = [Float](repeating: 0, count: maxFrames * self.channelCount)
         writeIndex = 0
+        lp = [Float](repeating: 0, count: self.channelCount)
+        setTone(tone)
     }
 
     func reset() {
         for i in buffer.indices { buffer[i] = 0 }
+        for i in lp.indices { lp[i] = 0 }
         writeIndex = 0
     }
 
@@ -60,6 +74,20 @@ final class EchoEffect {
         feedback = min(max(value, 0), 0.95)  // keep the loop stable
     }
 
+    /// 0 = off (exact bypass), 1 = darkest (corner ~1.8 kHz). Corner is
+    /// 18 kHz * 10^-t, clamped below Nyquist; coefficient a = 1 - exp(-2*pi*fc/sr).
+    func setTone(_ value: Float) {
+        var t = value
+        if !(t > 0) { t = 0 }  // also catches NaN
+        if t > 1 { t = 1 }
+        var fc = 18_000 * powf(10, -t)
+        let maxFc = 0.45 * sampleRate
+        if fc > maxFc { fc = maxFc }
+        let a = 1 - expf(-6.2831853 * fc / sampleRate)
+        toneCoef = t < EchoEffect.toneOffBelow ? 1 : a
+        tone = t
+    }
+
     /// Process interleaved float samples in place.
     func process(_ samples: UnsafeMutablePointer<Float>, frameCount: Int, gain: Float) {
         guard maxFrames > 0 else { return }
@@ -69,6 +97,8 @@ final class EchoEffect {
         // Delay line keeps running even while bypassed, so a later delay
         // increase resumes from a live feedback tail instead of dead silence.
         let bypass = belowMinDelay
+        let toneA = toneCoef
+        let toneOn = tone >= EchoEffect.toneOffBelow
 
         for frame in 0..<frameCount {
             var readIndex = writeIndex - delay
@@ -80,7 +110,15 @@ final class EchoEffect {
             for ch in 0..<channels {
                 let idx = frame * channels + ch
                 let dry = samples[idx] * gain
-                let delayed = buffer[readBase + ch]
+                var delayed = buffer[readBase + ch]
+                if toneOn {
+                    var s = lp[ch]
+                    s += toneA * (delayed - s)
+                    lp[ch] = s
+                    delayed = s
+                } else {
+                    lp[ch] = delayed  // keep state current so enabling tone does not click
+                }
                 let wet = dry + delayed * fb
                 buffer[writeBase + ch] = wet
                 samples[idx] = bypass ? dry : wet
