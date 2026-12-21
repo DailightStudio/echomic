@@ -10,7 +10,9 @@ internal object RecordingFiles {
 
     fun dir(context: Context): File = File(context.filesDir, "recordings").apply { mkdirs() }
 
-    fun hasFreeSpace(dir: File): Boolean = StatFs(dir.absolutePath).availableBytes >= MIN_FREE_BYTES
+    /** [needBytes] more than the [MIN_FREE_BYTES] margin is free in the filesystem holding [dir]. */
+    fun hasFreeSpace(dir: File, needBytes: Long = 0L): Boolean =
+        StatFs(dir.absolutePath).availableBytes >= MIN_FREE_BYTES + needBytes
 
     /** `<stem>.<ext>`, or `<stem>_2.<ext>`, `_3`, ... : the first name not taken (never reuse a name). */
     fun uniqueFile(dir: File, stem: String, ext: String = "wav"): File {

@@ -1,48 +1,38 @@
 package com.dailightstudio.echomic
 
-import android.app.Activity
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import io.flutter.embedding.engine.plugins.FlutterPlugin
-import io.flutter.embedding.engine.plugins.activity.ActivityAware
-import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
-import io.flutter.plugin.common.PluginRegistry
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * "Add echo to a file" (plan_grow_109 F2): system picker, MediaExtractor/MediaCodec decode ([PcmDecoder]), render
- * through the shared C++ `OfflineFx` + `WavWriter`, result as `recordings/echo_<name>.wav`. Separate from the live
- * engine plugin; the only engine state it reads is "is a recording running".
+ * "Add echo to a file" (plan_grow_109 F2): MediaExtractor/MediaCodec decode ([PcmDecoder]), render through the
+ * shared C++ `OfflineFx` + `WavWriter`, result as `recordings/echo_<name>.wav`. Separate from the live engine
+ * plugin; the only engine state it reads is "is a recording running". No picker of its own: the file comes from
+ * [MrImportPlugin]'s `pickUri` (`{uri, name, durationMs}`), the one document picker in the app.
  *
  * Methods (channel `com.dailightstudio.echomic/file_echo`):
- *  - `pick` -> `{uri, name, durationMs}` or null (cancelled).
  *  - `render {uri, maxSeconds, delayMs, feedback, tone, reverbMix}` -> true once started; refused with a
  *    PlatformException code `bad_args` | `busy` | `recording` | `no_space`.
- *  - `cancel` -> null; the running render ends with an `error` event, code `cancelled`.
+ *  - `cancel` -> null; the running render ends with an `error` event, code `cancelled`, at once (a decoder that
+ *    is still opening finishes and cleans up in the background, a new render queues behind it).
  * Events (`.../file_echo_events`): `{type: progress, p: 0..0.99}`, `{type: done, path}`,
- * `{type: error, code: unreadable | write_failed | cancelled}`.
+ * `{type: error, code: unreadable | write_failed | no_space | cancelled}` (`no_space`: the free space does not
+ * cover the worst-case WAV for this file, known only once it is opened).
  *
  * The WAV is written to `cacheDir/echo_render.tmp` and moved into the recordings directory only after the writer
  * closed; cancel and errors delete it and a leftover one (killed process) is deleted when the plugin attaches.
  */
 class FileEchoPlugin :
     FlutterPlugin,
-    ActivityAware,
-    MethodChannel.MethodCallHandler,
-    PluginRegistry.ActivityResultListener {
-
-    private class Job {
-        val cancelled = AtomicBoolean(false)
-    }
+    MethodChannel.MethodCallHandler {
 
     private lateinit var channel: MethodChannel
     private lateinit var eventChannel: EventChannel
@@ -50,11 +40,8 @@ class FileEchoPlugin :
     private val main = Handler(Looper.getMainLooper())
 
     private var eventSink: EventChannel.EventSink? = null
-    private var activityBinding: ActivityPluginBinding? = null
-    private var pickResult: MethodChannel.Result? = null
-
-    // Main thread only; set while a render is queued or running.
-    private var job: Job? = null
+    // Main thread only; set while a render is queued or running (freed at once by cancel).
+    private var job: FileEchoJob? = null
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         appContext = binding.applicationContext
@@ -78,84 +65,23 @@ class FileEchoPlugin :
         channel.setMethodCallHandler(null)
         eventChannel.setStreamHandler(null)
         eventSink = null
-        job?.cancelled?.set(true)  // the worker deletes its temp file and ends
+        job?.cancel()  // the worker deletes its temp file and ends
         job = null
-    }
-
-    override fun onAttachedToActivity(binding: ActivityPluginBinding) = bind(binding)
-
-    override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) = bind(binding)
-
-    // A config change keeps the open picker alive.
-    override fun onDetachedFromActivityForConfigChanges() = unbind(cancelPending = false)
-
-    override fun onDetachedFromActivity() = unbind(cancelPending = true)
-
-    private fun bind(binding: ActivityPluginBinding) {
-        activityBinding = binding
-        binding.addActivityResultListener(this)
-    }
-
-    private fun unbind(cancelPending: Boolean) {
-        activityBinding?.removeActivityResultListener(this)
-        activityBinding = null
-        if (cancelPending) finishPick { it.success(null) }
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
-            "pick" -> pick(result)
             "render" -> render(call, result)
             "cancel" -> {
-                job?.cancelled?.set(true)
+                val j = job
+                if (j != null && j.cancel()) {
+                    job = null
+                    emit(mapOf("type" to "error", "code" to "cancelled"))
+                }
                 result.success(null)
             }
             else -> result.notImplemented()
         }
-    }
-
-    // ---- Picker -----------------------------------------------------------
-
-    private fun pick(result: MethodChannel.Result) {
-        val activity = activityBinding?.activity
-        if (activity == null) {
-            result.error("no_activity", "no activity", null)
-        } else if (pickResult != null) {
-            result.error("busy", "picker is open", null)
-        } else {
-            pickResult = result
-            try {
-                activity.startActivityForResult(AudioUri.pickerIntent(), REQ_PICK)
-            } catch (e: Exception) {
-                finishPick { it.error("no_picker", e.message, null) }  // no DocumentsUI on the device
-            }
-        }
-    }
-
-    private fun finishPick(block: (MethodChannel.Result) -> Unit) {
-        val r = pickResult ?: return
-        pickResult = null
-        block(r)
-    }
-
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-        if (requestCode != REQ_PICK) return false
-        val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
-        val r = pickResult ?: return true
-        pickResult = null
-        if (uri == null) {
-            r.success(null)
-            return true
-        }
-        metaExec.execute {
-            val info: Map<String, Any?> = mapOf(
-                "uri" to uri.toString(),
-                "name" to AudioUri.displayName(appContext, uri),
-                "durationMs" to AudioUri.durationMs(appContext, uri),
-            )
-            main.post { r.success(info) }
-        }
-        return true
     }
 
     // ---- Render -----------------------------------------------------------
@@ -183,7 +109,7 @@ class FileEchoPlugin :
             result.error("no_space", "Less than 200 MB free", null)
             return
         }
-        val j = Job()
+        val j = FileEchoJob()
         job = j
         renderExec.execute {
             val outcome = try {
@@ -197,22 +123,31 @@ class FileEchoPlugin :
                     destDir = RecordingFiles.dir(appContext),
                     stem = FileEchoRender.outputStem(AudioUri.displayName(appContext, uri)),
                     maxSeconds = maxSeconds,
-                    isCancelled = { j.cancelled.get() },
+                    isCancelled = { j.isCancelled },
                     onProgress = { p -> main.post { if (job === j) emit(mapOf("type" to "progress", "p" to p)) } },
+                    hasSpace = { need ->
+                        RecordingFiles.hasFreeSpace(RecordingFiles.dir(appContext), need) &&
+                            RecordingFiles.hasFreeSpace(appContext.cacheDir, need)
+                    },
                 )
             } catch (e: Exception) {
                 android.util.Log.w(TAG, "render failed", e)
                 tempFile().delete()
                 FileEchoOutcome("unreadable")
             }
-            main.post {
-                if (job === j) {
-                    job = null
-                    emit(
-                        if (outcome.code == "done") mapOf("type" to "done", "path" to outcome.path)
-                        else mapOf("type" to "error", "code" to outcome.code),
-                    )
+            if (j.finish()) {
+                main.post {
+                    if (job === j) {
+                        job = null
+                        emit(
+                            if (outcome.code == "done") mapOf("type" to "done", "path" to outcome.path)
+                            else mapOf("type" to "error", "code" to outcome.code),
+                        )
+                    }
                 }
+            } else if (outcome.code == "done") {
+                // Cancelled (already reported) just after the last check: leave no file behind.
+                outcome.path?.let { File(it).delete() }
             }
         }
         result.success(true)
@@ -248,15 +183,9 @@ class FileEchoPlugin :
         private const val CHANNEL = "com.dailightstudio.echomic/file_echo"
         private const val EVENT_CHANNEL = "com.dailightstudio.echomic/file_echo_events"
 
-        // Distinct from MrImportPlugin's request codes (41701/41702); only the low 16 bits count.
-        private const val REQ_PICK = 41711
-
         // One render at a time per process; a second engine's plugin queues behind it.
         private val renderExec: ExecutorService = Executors.newSingleThreadExecutor { r ->
             Thread(r, "file-echo").apply { isDaemon = true }
-        }
-        private val metaExec: ExecutorService = Executors.newSingleThreadExecutor { r ->
-            Thread(r, "file-echo-meta").apply { isDaemon = true }
         }
 
         init {

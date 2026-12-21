@@ -2,6 +2,7 @@ package com.dailightstudio.echomic
 
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Pure part of "add echo to a file" (plan_grow_109 F2): decode chunks, feed an [EchoSink], write the result to a
@@ -21,14 +22,47 @@ internal interface EchoSink {
     fun release()
 }
 
-/** [code]: `done` (then [path] is set), `cancelled`, `unreadable`, `write_failed`. */
+/** [code]: `done` (then [path] is set), `cancelled`, `unreadable`, `write_failed`, `no_space`. */
 internal class FileEchoOutcome(val code: String, val path: String? = null)
+
+/**
+ * One render's life cycle, shared by the main thread (cancel) and the render thread (finish). Exactly one of
+ * [cancel] and [finish] wins: a cancel that wins frees the plugin's job slot at once even if the worker is stuck
+ * in a blocking decoder open, and the worker then emits nothing and removes whatever it produced; a render that
+ * finished first cannot be cancelled any more, so its `done` is never contradicted by a `cancelled`.
+ */
+internal class FileEchoJob {
+    private val state = AtomicInteger(RUNNING)
+    val isCancelled: Boolean get() = state.get() == CANCELLED
+
+    /** Main thread. True if this call cancelled the job (the caller reports `cancelled`). */
+    fun cancel(): Boolean = state.compareAndSet(RUNNING, CANCELLED)
+
+    /** Render thread, once the outcome is known. True if the outcome may be reported. */
+    fun finish(): Boolean = state.compareAndSet(RUNNING, FINISHED)
+
+    private companion object {
+        const val RUNNING = 0
+        const val CANCELLED = 1
+        const val FINISHED = 2
+    }
+}
 
 internal object FileEchoRender {
     const val CHUNK_FRAMES = 4096
     const val MIN_SECONDS = 1
     const val MAX_SECONDS = 600
     const val TEMP_NAME = "echo_render.tmp"
+
+    /** OfflineFx::kMinSampleRate / kMaxSampleRate (offline_fx.h); anything else cannot be rendered. */
+    const val MIN_SAMPLE_RATE = 8000
+    const val MAX_SAMPLE_RATE = 192000
+
+    /** OfflineFx::kMaxTailSeconds: the echo/reverb tail written after the last input frame. */
+    const val TAIL_SECONDS = 8
+
+    /** When maxSeconds cuts the file, the last part of the input fades out so the dry signal does not click. */
+    const val CAP_FADE_MS = 30
     private const val STEM_MAX = 60
 
     /** OfflineFx handles mono and stereo; anything wider is averaged to mono. */
@@ -46,6 +80,25 @@ internal object FileEchoRender {
     }
 
     fun clampSeconds(requested: Int): Int = requested.coerceIn(MIN_SECONDS, MAX_SECONDS)
+
+    /** Worst-case size of the 16-bit WAV for [seconds] of input plus the tail. */
+    fun neededBytes(sampleRate: Int, channels: Int, seconds: Int): Long =
+        sampleRate.toLong() * channels * 2 * (seconds + TAIL_SECONDS)
+
+    /**
+     * Linear fade-out of the last [fadeFrames] frames before [capFrames], in place, for a chunk of [frames]
+     * interleaved [ch]-channel frames that starts at global frame [startFrame]. The last frame keeps
+     * 1/(fadeFrames+1) of its level, so the step to the silence after the cut is about one fade step.
+     */
+    fun fadeOutBeforeCap(buf: FloatArray, frames: Int, ch: Int, startFrame: Long, capFrames: Long, fadeFrames: Int) {
+        if (fadeFrames <= 0) return
+        val first = (capFrames - fadeFrames - startFrame).coerceAtLeast(0L)
+        if (first >= frames) return
+        for (f in first.toInt() until frames) {
+            val g = (capFrames - (startFrame + f)).toFloat() / (fadeFrames + 1)
+            for (c in 0 until ch) buf[f * ch + c] *= g
+        }
+    }
 
     /** `echo_<name without extension>`: no path characters, at most [STEM_MAX] chars, `echo_audio` when empty. */
     fun outputStem(displayName: String?): String {
@@ -69,6 +122,8 @@ internal object FileEchoRender {
      * moved, and the source and the sink are released.
      *
      * [onProgress] gets 0.0..0.99 whenever the whole percent changes (the `done` event is the 1.0).
+     * [hasSpace] is asked, once the format is known and before the temp file exists, whether the worst-case size
+     * fits; no -> `no_space`.
      */
     fun render(
         openSource: () -> PcmSource,
@@ -79,6 +134,7 @@ internal object FileEchoRender {
         maxSeconds: Int,
         isCancelled: () -> Boolean,
         onProgress: (Double) -> Unit,
+        hasSpace: (neededBytes: Long) -> Boolean = { true },
         rename: (File, File) -> Boolean = { a, b -> a.renameTo(b) },
     ): FileEchoOutcome {
         tmp.delete()
@@ -92,13 +148,21 @@ internal object FileEchoRender {
             }
             val sr = source.sampleRate
             val srcCh = source.channels
-            if (sr <= 0 || srcCh <= 0) return FileEchoOutcome("unreadable")
+            // A cancel during a long decoder open is only seen here: nothing was created yet but the source.
+            if (isCancelled()) return FileEchoOutcome("cancelled")
+            if (sr !in MIN_SAMPLE_RATE..MAX_SAMPLE_RATE || srcCh <= 0) return FileEchoOutcome("unreadable")
             val outCh = outChannels(srcCh)
+            val capSeconds = clampSeconds(maxSeconds)
+            val dur = source.durationUs
+            val needSeconds = if (dur > 0) minOf(capSeconds.toLong(), (dur + 999_999L) / 1_000_000L).toInt() else capSeconds
+            if (!hasSpace(neededBytes(sr, outCh, needSeconds))) return FileEchoOutcome("no_space")
             sink = openSink(tmp, sr, outCh) ?: return FileEchoOutcome("write_failed")
 
-            val capFrames = clampSeconds(maxSeconds).toLong() * sr
-            val dur = source.durationUs
+            val capFrames = capSeconds.toLong() * sr
             val total = if (dur > 0) minOf(capFrames, dur * sr / 1_000_000L).coerceAtLeast(1L) else capFrames
+            // The cap cuts the input (not a natural end of the file) -> fade the last frames out.
+            val capCuts = dur <= 0 || dur * sr / 1_000_000L > capFrames
+            val fadeFrames = if (capCuts) minOf(capFrames, sr.toLong() * CAP_FADE_MS / 1000).toInt() else 0
             val inBuf = FloatArray(CHUNK_FRAMES * srcCh)
             val mono = if (srcCh > 2) FloatArray(CHUNK_FRAMES) else null
             var fed = 0L
@@ -118,6 +182,7 @@ internal object FileEchoRender {
                 } else {
                     inBuf
                 }
+                fadeOutBeforeCap(chunk, n, outCh, fed, capFrames, fadeFrames)
                 if (!sink.feed(chunk, n)) return FileEchoOutcome("write_failed")
                 fed += n
                 val pct = (minOf(fed.toDouble() / total, 1.0) * 99).toInt()

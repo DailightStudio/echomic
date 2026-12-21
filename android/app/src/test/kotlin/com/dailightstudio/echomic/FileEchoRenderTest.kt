@@ -2,6 +2,12 @@ package com.dailightstudio.echomic
 
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -17,11 +23,12 @@ class FileEchoRenderTest {
 
     private class FakeSource(
         val totalFrames: Int,
-        override val sampleRate: Int = 1000,
+        override val sampleRate: Int = 8000,
         override val channels: Int = 2,
         val failAfterFrames: Int = -1,
         val reportDuration: Boolean = true,
         val onRead: () -> Unit = {},
+        val sample: (Int) -> Float = { 0.5f },
     ) : PcmSource {
         override val durationUs = if (reportDuration) totalFrames * 1_000_000L / sampleRate else 0L
         var given = 0
@@ -30,7 +37,7 @@ class FileEchoRenderTest {
             onRead()
             if (failAfterFrames in 0..given) throw IOException("decode error")
             val n = minOf(dst.size / channels, totalFrames - given)
-            for (i in 0 until n * channels) dst[i] = 0.5f
+            for (f in 0 until n) for (c in 0 until channels) dst[f * channels + c] = sample(given + f)
             given += n
             return n
         }
@@ -49,10 +56,12 @@ class FileEchoRenderTest {
         var feeds = 0
         var released = false
         var finished = false
+        val fed = ArrayList<Float>()  // first channel of every frame fed
         init { tmp.writeText("partial") }  // the native writer creates the file at open
         override fun feed(buf: FloatArray, frames: Int): Boolean {
             if (feeds++ == failFeedAt) return false
             this.frames += frames
+            for (f in 0 until frames) fed += buf[f * ch]
             return true
         }
         override fun finish(): Boolean {
@@ -76,6 +85,7 @@ class FileEchoRenderTest {
         sinks: MutableList<FakeSink> = mutableListOf(),
         rename: (File, File) -> Boolean = { a, b -> a.renameTo(b) },
         stem: String = "echo_song",
+        hasSpace: (Long) -> Boolean = { true },
     ): FileEchoOutcome =
         FileEchoRender.render(
             openSource = { src },
@@ -86,6 +96,7 @@ class FileEchoRenderTest {
             maxSeconds = maxSeconds,
             isCancelled = cancelled,
             onProgress = { progress += it },
+            hasSpace = hasSpace,
             rename = rename,
         )
 
@@ -110,18 +121,18 @@ class FileEchoRenderTest {
     }
 
     @Test fun maxSecondsCapsTheInput() {
-        val src = FakeSource(totalFrames = 10_000, sampleRate = 1000)  // 10 s of input
+        val src = FakeSource(totalFrames = 80_000, sampleRate = 8000)  // 10 s of input
         val sinks = mutableListOf<FakeSink>()
         assertEquals("done", run(src, maxSeconds = 2, sinks = sinks).code)
-        assertEquals(2000L, sinks[0].frames)
+        assertEquals(16_000L, sinks[0].frames)
     }
 
     @Test fun capOffByOneChunkBoundary() {
         // The cap is not a multiple of the chunk size: the last chunk is cut, not dropped or overshot.
-        val src = FakeSource(totalFrames = 20_000, sampleRate = 3000)
+        val src = FakeSource(totalFrames = 40_000, sampleRate = 8000)
         val sinks = mutableListOf<FakeSink>()
         run(src, maxSeconds = 3, sinks = sinks)
-        assertEquals(9000L, sinks[0].frames)
+        assertEquals(24_000L, sinks[0].frames)
     }
 
     @Test fun shortFileIsRenderedWhole() {
@@ -149,13 +160,13 @@ class FileEchoRenderTest {
 
     @Test fun progressUsesTheCapAsTotalWhenTheFileIsLonger() {
         val p = mutableListOf<Double>()
-        run(FakeSource(100_000, sampleRate = 1000), maxSeconds = 10, progress = p)
+        run(FakeSource(800_000, sampleRate = 8000), maxSeconds = 10, progress = p)
         assertEquals(0.99, p.last(), 1e-9)  // reached 100% of the 10 s, not 10% of 100 s
     }
 
     @Test fun unknownDurationStillProgressesWithoutExceedingTheCap() {
         val p = mutableListOf<Double>()
-        run(FakeSource(2000, reportDuration = false), maxSeconds = 4, progress = p)
+        run(FakeSource(16_000, reportDuration = false), maxSeconds = 4, progress = p)
         assertTrue(p.isNotEmpty() && p.all { it < 1.0 })
     }
 
@@ -231,6 +242,126 @@ class FileEchoRenderTest {
         assertEquals("write_failed", run(FakeSource(100), finishOk = false).code)
         assertFalse(tmp.exists())
         assertEquals(emptyList<String>(), dest.list()?.toList() ?: emptyList<String>())
+    }
+
+    @Test fun capFadesTheInputSoTheCutDoesNotClick() {
+        val amp = 0.8f
+        val w = 2.0 * PI * 440.0 / 8000.0
+        // cos: near its peak at the cap, the worst case for a cut
+        val sine = { i: Int -> (amp * cos(w * i)).toFloat() }
+        val maxStep = amp * w  // steepest step of the sine itself
+        val sinks = mutableListOf<FakeSink>()
+        val out = run(FakeSource(100_000, channels = 1, sample = sine), maxSeconds = 2, sinks = sinks)
+        assertEquals("done", out.code)
+        val fed = sinks[0].fed
+        assertEquals(16_000, fed.size)
+        // The tail of the chain renders zero input after the last fed frame: the cut is a step to 0.
+        val steps = (fed + 0f).zipWithNext { a, b -> abs(b - a) }
+        assertTrue("max step ${steps.max()} vs sine ${maxStep}", steps.max() <= 1.5 * maxStep)
+        // Without the fade the same cut is a step of about 0.75: the test would catch it.
+        val raw = (0 until 16_000).map(sine)
+        assertTrue((raw + 0f).zipWithNext { x, y -> abs(y - x) }.max() > 1.5 * maxStep)
+        // Before the fade the signal is untouched.
+        assertEquals(sine(1000), fed[1000], 0f)
+        assertEquals(sine(16_000 - 241), fed[16_000 - 241], 0f)
+    }
+
+    @Test fun naturalEndIsNotFaded() {
+        val sinks = mutableListOf<FakeSink>()
+        run(FakeSource(8_000, channels = 1), maxSeconds = 600, sinks = sinks)  // ends long before the cap
+        assertEquals(0.5f, sinks[0].fed.last(), 0f)
+        sinks.clear()
+        run(FakeSource(16_000, channels = 1), maxSeconds = 2, sinks = sinks)  // ends exactly at the cap
+        assertEquals(0.5f, sinks[0].fed.last(), 0f)
+    }
+
+    @Test fun capFadeIsTheSameWhateverTheChunking() {
+        val one = FloatArray(100) { 1f }
+        FileEchoRender.fadeOutBeforeCap(one, 100, 1, startFrame = 0, capFrames = 100, fadeFrames = 40)
+        val two = FloatArray(100) { 1f }
+        val a = two.copyOfRange(0, 77)
+        val b = two.copyOfRange(77, 100)
+        FileEchoRender.fadeOutBeforeCap(a, 77, 1, 0, 100, 40)
+        FileEchoRender.fadeOutBeforeCap(b, 23, 1, 77, 100, 40)
+        assertArrayEquals(one, a + b, 0f)
+        assertEquals(1f, one[59], 0f)
+        assertEquals(1f / 41, one[99], 1e-6f)
+        for (i in 60 until 100) assertTrue(one[i] < one[i - 1])
+    }
+
+    @Test fun unsupportedSampleRateIsUnreadableAndNeverOpensTheSink() {
+        for (sr in listOf(4000, 7999, 192_001, 384_000)) {
+            val sinks = mutableListOf<FakeSink>()
+            val src = FakeSource(1000, sampleRate = sr)
+            assertEquals("unreadable", run(src, sinks = sinks).code)
+            assertTrue("sr $sr", sinks.isEmpty() && src.closed)
+            assertFalse(tmp.exists())
+        }
+        for (sr in listOf(8000, 192_000)) {
+            assertEquals("done", run(FakeSource(1000, sampleRate = sr)).code)
+        }
+    }
+
+    @Test fun cancelWhileTheDecoderOpensFreesTheJobAndCleansUpAfterwards() {
+        val inOpen = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val src = FakeSource(10_000)
+        val sinks = mutableListOf<FakeSink>()
+        val job = FileEchoJob()
+        var outcome: FileEchoOutcome? = null
+        val worker = Thread {
+            outcome = FileEchoRender.render(
+                openSource = { inOpen.countDown(); release.await(); src },
+                openSink = { t, sr, ch -> FakeSink(t, sr, ch).also { sinks += it } },
+                tmp = tmp, destDir = dest, stem = "echo_x", maxSeconds = 60,
+                isCancelled = { job.isCancelled }, onProgress = {},
+            )
+        }
+        worker.start()
+        assertTrue(inOpen.await(5, TimeUnit.SECONDS))
+        assertTrue(job.cancel())  // the caller frees its slot now; the worker is still stuck in open
+        assertTrue(worker.isAlive)
+        release.countDown()
+        worker.join(5000)
+        assertEquals("cancelled", outcome!!.code)
+        assertTrue(sinks.isEmpty() && src.closed)
+        assertFalse(job.finish())  // nothing is reported by the worker
+        assertFalse(tmp.exists())
+        assertEquals(emptyList<String>(), dest.list()?.toList() ?: emptyList<String>())
+    }
+
+    @Test fun jobCancelAndFinishAreMutuallyExclusive() {
+        val a = FileEchoJob()
+        assertTrue(a.finish())
+        assertFalse(a.cancel())
+        assertFalse(a.isCancelled)
+        val b = FileEchoJob()
+        assertTrue(b.cancel())
+        assertFalse(b.cancel())
+        assertFalse(b.finish())
+        assertTrue(b.isCancelled)
+    }
+
+    @Test fun notEnoughSpaceIsNoSpaceBeforeAnythingIsCreated() {
+        var asked = -1L
+        val sinks = mutableListOf<FakeSink>()
+        val src = FakeSource(10_000, sampleRate = 48_000, channels = 2)
+        val out = run(src, maxSeconds = 600, sinks = sinks, hasSpace = { asked = it; false })
+        assertEquals("no_space", out.code)
+        // 10_000 frames at 48 kHz is under 1 s of input: 1 s + the 8 s tail, stereo, 16 bit.
+        assertEquals(48_000L * 2 * 2 * (1 + 8), asked)
+        assertTrue(sinks.isEmpty() && src.closed)
+        assertFalse(tmp.exists())
+        assertEquals(emptyList<String>(), dest.list()?.toList() ?: emptyList<String>())
+    }
+
+    @Test fun neededBytesUsesTheCapWhenTheDurationIsUnknownOrLonger() {
+        var asked = -1L
+        run(FakeSource(1000, reportDuration = false, channels = 2), maxSeconds = 100, hasSpace = { asked = it; true })
+        assertEquals(8000L * 2 * 2 * (100 + 8), asked)
+        run(FakeSource(8000 * 200, channels = 6), maxSeconds = 100, hasSpace = { asked = it; true })
+        assertEquals(8000L * 1 * 2 * (100 + 8), asked)  // 6 channels are written as mono
+        assertEquals(48_000L * 2 * 2 * (600 + 8), FileEchoRender.neededBytes(48_000, 2, 600))
     }
 
     @Test fun surroundIsDownmixedToMono() {
