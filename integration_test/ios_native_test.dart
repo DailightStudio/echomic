@@ -80,6 +80,26 @@ Future<_Session> _render(File input, {int maxSeconds = kFileEchoFreeSeconds}) as
   return s;
 }
 
+/// An MP3 of [frames] silent frames (26.1 ms each) whose Xing header claims twice as many: the container's
+/// length is an estimate above what the decoder gives, as it can be for VBR files.
+File _writeOverstatedMp3(String path, {int frames = 1000}) {
+  // MPEG1 Layer III, 128 kbps, 44.1 kHz, mono, no padding: 417 bytes, all zero = a silent frame
+  final frame = Uint8List(417)..setAll(0, [0xFF, 0xFB, 0x90, 0xC4]);
+  final head = Uint8List.fromList(frame);
+  final tag = ByteData.sublistView(head, 21); // after the 17 bytes of mono side info
+  for (var i = 0; i < 4; i++) {
+    tag.setUint8(i, 'Xing'.codeUnitAt(i));
+  }
+  tag.setUint32(4, 3); // frames + bytes follow
+  tag.setUint32(8, frames * 2);
+  tag.setUint32(12, (frames + 1) * frame.length);
+  return File(path)
+    ..writeAsBytesSync([
+      ...head,
+      for (var i = 0; i < frames; i++) ...frame,
+    ]);
+}
+
 Future<void> _waitGone(File f, {int seconds = 30}) async {
   for (var i = 0; i < seconds * 10 && f.existsSync(); i++) {
     await Future<void>.delayed(const Duration(milliseconds: 100));
@@ -196,6 +216,24 @@ void main() {
       cleanup.add(f.path);
       await renderOk(f, rate: 44100, channels: 1, inSeconds: 3,
           minOutSeconds: 2.8, maxOutSeconds: 11.4);
+    }, timeout: _long);
+
+    // The render ended `unreadable` at the real end of such a file: AVAudioFile throws there, short of the
+    // length it claims, and every throw was taken for a broken file.
+    test('an MP3 whose header overstates its length renders what it holds', () async {
+      final f = _writeOverstatedMp3('${_tmp.path}/xing.mp3');
+      cleanup.add(f.path);
+      final s = await _render(f);
+      final end = await s.terminal;
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      await s.close();
+      print('RESULT xing.mp3 -> ${end.type} ${end.code ?? ''}');
+      expect(end.type, 'done', reason: 'terminal event: ${end.type} ${end.code}');
+      final w = parseWav(end.path!);
+      print('RESULT xing.mp3: out=${w.seconds.toStringAsFixed(3)}s');
+      // the 26.1 s it holds (plus at most the tail), not the 52.2 s of its header
+      expect(w.seconds, inInclusiveRange(26.0, 35.0));
+      expect(w.sizeConsistent, isTrue);
     }, timeout: _long);
 
     test('refusals and unreadable inputs map to the codes Dart expects', () async {
@@ -613,28 +651,13 @@ void main() {
       expect(again['durationMs'], r['durationMs']);
     }, timeout: _long);
 
-    // An MP3 whose Xing header claims twice the frames it holds (a VBR length estimate above what the
-    // decoder gives). The decoder ending cleanly is a whole read: it was judged against the container's
-    // length, called incomplete and never cached, so every open decoded the file again.
+    // The container claims 52.2 s, the decoder gives 26.1 s and AVAudioFile throws at that real end. Reaching
+    // the end of the audio is a whole read: it was judged against the container's length (then: any throw short
+    // of it), called incomplete and never cached, so every open decoded the file again.
     test('an MP3 whose header overstates its length is whole, and cached', () async {
       _mrDir.createSync(recursive: true);
-      const frames = 1000; // 26.1 s
-      // MPEG1 Layer III, 128 kbps, 44.1 kHz, mono, no padding: 417 bytes, all zero = a silent frame
-      final frame = Uint8List(417)..setAll(0, [0xFF, 0xFB, 0x90, 0xC4]);
-      final head = Uint8List.fromList(frame);
-      final tag = ByteData.sublistView(head, 21); // after the 17 bytes of mono side info
-      for (var i = 0; i < 4; i++) {
-        tag.setUint8(i, 'Xing'.codeUnitAt(i));
-      }
-      tag.setUint32(4, 3); // frames + bytes follow
-      tag.setUint32(8, frames * 2);
-      tag.setUint32(12, (frames + 1) * frame.length);
-      final f = File('${_mrDir.path}/peaks_xing.mp3');
+      final f = _writeOverstatedMp3('${_mrDir.path}/peaks_xing.mp3');
       files.add(f);
-      f.writeAsBytesSync([
-        ...head,
-        for (var i = 0; i < frames; i++) ...frame,
-      ]);
 
       final r = await ask({'path': f.path, 'count': 160});
       final again = await ask({'path': f.path, 'count': 160});
@@ -644,7 +667,7 @@ void main() {
       print('RESULT peaks xing: ${r['error'] ?? r['durationMs']} complete=${r['complete']} '
           'again cached=${again['cached']} container=${loaded.error ?? loaded.durationMs}');
       expect(r['error'], isNull, reason: '$r');
-      expect(r['durationMs'] as int, greaterThan(0));
+      expect((r['durationMs'] as int) - 26122, inInclusiveRange(-100, 100));
       expect(r['complete'], isTrue);
       expect(again['cached'], isTrue);
       expect(again['durationMs'], r['durationMs']);

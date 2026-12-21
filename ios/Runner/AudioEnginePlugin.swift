@@ -1457,12 +1457,13 @@ final class FileEchoPlugin: NSObject {
         while fed < capFrames {
             if job.isCancelled { return Outcome(code: "cancelled") }
             if fileFrames > 0 && file.framePosition >= fileFrames { break }
-            do {
-                try file.read(into: buffer, frameCount: AVAudioFrameCount(Self.chunkFrames))
-            } catch {
-                return Outcome(code: "unreadable")
+            // `fileFrames` is not where the audio ends (see AudioChunk): only a failed read is an error.
+            let got: Int
+            switch AudioChunk.next(of: file, at: url, into: buffer, frames: Self.chunkFrames) {
+            case .frames(let n): got = n
+            case .end: got = 0
+            case .failed: return Outcome(code: "unreadable")
             }
-            let got = Int(buffer.frameLength)
             if got <= 0 { break }
             guard let data = buffer.floatChannelData?[0] else { return Outcome(code: "unreadable") }
             let n = Int(min(Int64(got), capFrames - fed))
@@ -1685,6 +1686,41 @@ struct PeakAccumulator {
     }
 }
 
+/// One sequential chunk read of an AVAudioFile, for the offline decodes (file echo render, peaks): the one place
+/// that says where a file's audio ends, so the two cannot disagree about its length.
+///
+/// `AVAudioFile.length` is not that place. For an MP3 it can be an estimate (the Xing header's frame count, or a
+/// guess for VBR without one) above what the decoder gives, and a read at the real end of the data, short of that
+/// length, THROWS instead of returning no frames (simulator CI: 26.1 s decoded of a claimed 52.2 s). A throw alone
+/// therefore says nothing, so the frame it happened at is asked again on a fresh handle: no audio there either
+/// is the end of the file, audio there means the first read failed for another reason.
+enum AudioChunk {
+    /// `frames(n)`: n > 0 frames are in the buffer. `end`: the audio ends here, wherever `length` said it would.
+    /// `failed`: a read error where the file does have more audio.
+    case frames(Int), end, failed
+
+    static func next(of file: AVAudioFile, at url: URL, into buffer: AVAudioPCMBuffer, frames: Int) -> AudioChunk {
+        let position = file.framePosition
+        do {
+            try file.read(into: buffer, frameCount: AVAudioFrameCount(frames))
+            return buffer.frameLength > 0 ? .frames(Int(buffer.frameLength)) : .end
+        } catch {
+            guard let probe = try? AVAudioFile(forReading: url, commonFormat: file.processingFormat.commonFormat,
+                                               interleaved: file.processingFormat.isInterleaved),
+                  probe.processingFormat == buffer.format, position >= 0, position <= probe.length else {
+                return .failed
+            }
+            probe.framePosition = position
+            do {
+                try probe.read(into: buffer, frameCount: AVAudioFrameCount(frames))
+            } catch {
+                return .end
+            }
+            return buffer.frameLength > 0 ? .failed : .end
+        }
+    }
+}
+
 /// One request's life cycle; the main thread cancels, the worker polls.
 final class PeaksJob {
     private let lock = NSLock()
@@ -1698,8 +1734,8 @@ struct PeaksOutcome {
     var code: String?
     var peaks: [UInt8]?
     var durationMs: Int64 = 0
-    /// False when a read error stopped the decode short of the file's length: the peaks are shown but never cached
-    /// (here or in Dart, which gets this as `complete`). A clean end of the data is always complete.
+    /// False when a failed read (`AudioChunk.failed`) stopped the decode before the end of the audio: the peaks are
+    /// shown but never cached (here or in Dart, which gets this as `complete`).
     var complete = true
 }
 
@@ -2004,27 +2040,25 @@ final class PeaksPlugin: NSObject {
         let fileFrames = file.length
         var acc = PeakAccumulator()
         var frames: Int64 = 0
-        // `file.length` is not the measure of a whole read: for a VBR file it can be an estimate above what the
-        // decoder gives, and such a file would never be cached. The decoder ending cleanly is.
+        // `file.length` is not the measure of a whole read (see AudioChunk): judged by it, a file whose length is
+        // overestimated was never cached. Reaching the end of the audio is.
         var complete = true
-        while true {
+        decode: while true {
             if job.isCancelled { return PeaksOutcome(code: "cancelled") }
             let t = clock()
             active += min(max(t - last, 0), maxGapSeconds)
             last = t
             if active > budgetSeconds { return PeaksOutcome(code: "timeout") }
             if fileFrames > 0 && file.framePosition >= fileFrames { break }
-            do {
-                try file.read(into: buffer, frameCount: AVAudioFrameCount(chunkFrames))
-            } catch {
-                if frames <= 0 { return PeaksOutcome(code: "unreadable") }
-                // Keep what was read. Some streams report no length and throw at their end: that is the whole
-                // file. A throw short of a known length (50 ms of slack) is a failed read: shown, never cached.
-                complete = fileFrames <= 0 || Double(frames) + sr * 0.05 >= Double(fileFrames)
-                break
+            let got: Int
+            switch AudioChunk.next(of: file, at: url, into: buffer, frames: chunkFrames) {
+            case .frames(let n): got = n
+            case .end: break decode
+            case .failed:
+                // keep what was read: shown, never cached (nothing read at all is `unreadable` below)
+                complete = false
+                break decode
             }
-            let got = Int(buffer.frameLength)
-            if got <= 0 { break }  // clean end of the data, wherever `file.length` said it would be
             guard let data = buffer.floatChannelData?[0] else { return PeaksOutcome(code: "unreadable") }
             acc.add(data, frames: got, channels: ch)
             frames += Int64(got)
