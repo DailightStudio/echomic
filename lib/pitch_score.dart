@@ -44,7 +44,8 @@ class PitchScore {
 /// to where the step happened (least-squares changepoint over the last two
 /// windows) and the new note starts from its own raw frames, not from a mean
 /// that still contains the previous note. A run that keeps moving one way (a
-/// glide, a siren) is not held: see [_drift]. Pitch is read from the singer's
+/// glide, a siren) is not held and pays for it, and a run that is two short
+/// notes is not counted: see [_closeRun]. Pitch is read from the singer's
 /// input, so the score is the same with auto-tune held or not.
 class PitchScorer {
   PitchScorer({this.frameMs = 50});
@@ -67,17 +68,24 @@ class PitchScorer {
   /// and still cuts the second.
   static const double _scatterSlack = 0.2;
 
-  /// Trend ([_drift], semitones) a held note may have before it costs
+  /// Trend (semitones over the run) a held note may have before it costs
   /// accuracy. A glide's runs are about a semitone long, so this stays well
   /// under one.
   static const double _driftSlack = 0.4;
 
-  /// The most frames at the start of a run that can be the way into the note
-  /// (a scoop, the slide from the note before) rather than the note: 150 ms.
-  static const int _attackFrames = 3;
+  /// A long note may also move this many semitones a second: a singer sagging
+  /// 80 cents over 8 s is holding the note, a glide covers the same in under
+  /// a second. The slack is whichever of the two is more.
+  static const double _driftPerSecond = 0.5;
 
-  /// A trend is fitted to at most this many frames of a run, evenly thinned.
-  static const int _trendFrames = 64;
+  /// The most frames at either end of a run that can be the way into the note
+  /// or out of it (a scoop, a fall, the slide from or to the next note)
+  /// rather than the note: 150 ms.
+  static const int _edgeFrames = 3;
+
+  /// Two levels this far apart (semitones) inside one short run are two
+  /// notes, not one.
+  static const double _stepSemitones = 0.75;
 
   final List<double> _run = <double>[]; // raw frames of the current run
   double _runSum = 0; // sum of _run, kept so a frame is O(1)
@@ -85,6 +93,7 @@ class PitchScorer {
       <double>[]; // last frames of the run, for the mean
   double _windowSum = 0;
   final List<double> _noteDevCents = <double>[];
+  final List<int> _noteFrames = <int>[]; // how long each of them was
   final List<double> _frameDiffCents = <double>[];
   int _low = 0;
   int _high = 0;
@@ -98,6 +107,7 @@ class PitchScorer {
     _window.clear();
     _windowSum = 0;
     _noteDevCents.clear();
+    _noteFrames.clear();
     _frameDiffCents.clear();
     _low = 0;
     _high = 0;
@@ -180,12 +190,16 @@ class PitchScorer {
     return moved;
   }
 
-  static double _sse(List<double> v, int from, int to) {
+  static double _mean(List<double> v, int from, int to) {
     var sum = 0.0;
     for (var i = from; i < to; i++) {
       sum += v[i];
     }
-    final mean = sum / (to - from);
+    return sum / (to - from);
+  }
+
+  static double _sse(List<double> v, int from, int to) {
+    final mean = _mean(v, from, to);
     var e = 0.0;
     for (var i = from; i < to; i++) {
       e += (v[i] - mean) * (v[i] - mean);
@@ -193,69 +207,102 @@ class PitchScorer {
     return e;
   }
 
-  /// Semitones the run moved the way a glide does: the slope of the whole
-  /// run, as far as both of its halves carry it, times its length.
+  /// Least-squares line through [v]: its slope per frame and the squared
+  /// error left around it.
   ///
-  /// A glide keeps going, so the halves slope like the whole. A scoop into
-  /// the note is only in the first half and a fall at its end only in the
-  /// second; a vibrato cycle cut short, or one beating against the frame rate,
-  /// tilts one fit and not the others. A half that slopes the other way, or
-  /// not at all, means no trend; one with less than half the slope caps it.
-  double _drift() {
-    final n = _run.length;
-    final step = (n - 1) ~/ _trendFrames + 1;
-    final v = [for (var i = 0; i < n; i += step) _run[i]];
-    final half = (v.length + 1) ~/ 2;
-    final all = _slope(v, 0, v.length);
-    final head = _slope(v, 0, half);
-    final tail = _slope(v, v.length - half, v.length);
-    if (head * all <= 0 || tail * all <= 0) return 0;
-    return math.min(all.abs(), 2 * math.min(head.abs(), tail.abs())) *
-        (v.length - 1);
+  /// Least squares, not a median of pairwise slopes: the smoother's median of
+  /// 3 turns vibrato on a glide into plateaus, most pairs of frames then sit
+  /// on the same plateau, and their median slope is 0.
+  static (double, double) _line(List<double> v) {
+    final xm = (v.length - 1) / 2;
+    final ym = _mean(v, 0, v.length);
+    var sxy = 0.0, sxx = 0.0, syy = 0.0;
+    for (var i = 0; i < v.length; i++) {
+      sxy += (i - xm) * (v[i] - ym);
+      sxx += (i - xm) * (i - xm);
+      syy += (v[i] - ym) * (v[i] - ym);
+    }
+    final slope = sxy / sxx;
+    return (slope, math.max(0.0, syy - slope * sxy));
   }
 
-  /// Theil-Sen slope of [v] from [from] up to [to], per element: the median
-  /// slope over every pair. Unlike a least-squares fit it is not tilted by
-  /// the frame or two at either end that belong to the slide from or to the
-  /// neighbouring note.
-  static double _slope(List<double> v, int from, int to) => _median([
-        for (var i = from; i < to; i++)
-          for (var j = i + 1; j < to; j++) (v[j] - v[i]) / (j - i),
-      ]);
+  /// Whether [v] is two notes, each too short to be held, rather than one:
+  /// cut in two at the best place, the parts are [_stepSemitones] apart and
+  /// two levels fit the frames better than a slope does ([lineError]). The
+  /// windowed mean in [add] cannot see such a step: with 150 ms on each side
+  /// it never leaves the semitone between them.
+  bool _isTwoNotes(List<double> v, double lineError) {
+    var best = double.infinity;
+    var gap = 0.0;
+    final most = _minHeldFrames - 1; // frames a part may have
+    for (var k = math.max(2, v.length - most);
+        k <= math.min(v.length - 2, most);
+        k++) {
+      final cost = _sse(v, 0, k) + _sse(v, k, v.length);
+      if (cost < best) {
+        best = cost;
+        gap = (_mean(v, k, v.length) - _mean(v, 0, k)).abs();
+      }
+    }
+    return gap >= _stepSemitones && best < lineError;
+  }
+
+  /// Whether [value] is outside everything in frames [from]..[to] of the run.
+  bool _outside(double value, int from, int to) {
+    var lo = double.infinity, hi = double.negativeInfinity;
+    for (var i = from; i < to; i++) {
+      lo = math.min(lo, _run[i]);
+      hi = math.max(hi, _run[i]);
+    }
+    return value < lo || value > hi;
+  }
 
   void _closeRun() {
     final n = _run.length;
     if (n >= _minHeldFrames) {
-      // The way into a note is not the note: leading frames outside
-      // everything that follows them are left out of its centre, as long as
-      // [_minHeldFrames] remain.
-      final spare = math.min(_attackFrames, n - _minHeldFrames);
-      var lo = double.infinity, hi = double.negativeInfinity;
-      for (var i = spare; i < n; i++) {
-        lo = math.min(lo, _run[i]);
-        hi = math.max(hi, _run[i]);
+      // The way into a note and out of it are not the note: a frame at either
+      // end is left out while it lies outside everything in the rest of the
+      // run (everything after the first [_edgeFrames] for the attack, before
+      // the last for the release), down to [_minHeldFrames]. Measured against
+      // the whole rest, not only the middle, or vibrato at 3 frames a cycle
+      // loses one of its two levels at one end and reads off-centre.
+      final edge = math.min(_edgeFrames, n - _minHeldFrames);
+      var from = 0;
+      while (from < edge && _outside(_run[from], edge, n)) {
+        from++;
       }
-      var attack = 0;
-      while (attack < spare && (_run[attack] < lo || _run[attack] > hi)) {
-        attack++;
+      var to = n;
+      while (n - to < edge &&
+          to - from > _minHeldFrames &&
+          _outside(_run[to - 1], 0, n - edge)) {
+        to--;
       }
-      final body = _run.sublist(attack);
-      // Where the note sits: the median, or the mean of the middle half when
-      // that is nearer the grid. Vibrato at 4 frames a cycle leaves the frames
-      // in two clumps and the median on one of them; the middle-half mean
-      // lands between.
-      var center = _median(body);
-      final mid = _midMean(body);
-      if ((mid - mid.round()).abs() < (center - center.round()).abs()) {
-        center = mid;
+      final body = _run.sublist(from, to);
+      final (slope, lineError) = _line(body);
+      final (whole, _) = _line(_run);
+      if (_isTwoNotes(body, lineError)) {
+        _run.clear();
+        _runSum = 0;
+        return;
       }
+      final center = _center(body);
       final note = center.round();
       // A glide or a siren crosses the grid: its centre can land on a
-      // semitone, yet the singer was not holding it. Whatever trend a note has
-      // beyond [_driftSlack] counts as off-pitch.
-      final dev = math.max(
-          (center - note).abs() * 100, (_drift() - _driftSlack) * 100);
-      _noteDevCents.add(dev);
+      // semitone, yet the singer was not holding it. The trend is the slope
+      // carried over the run, and only what the body and the whole run agree
+      // on: a scoop or a fall tilts the whole run but not the body, a vibrato
+      // cycle cut short at an end tilts the body but not the whole run, a
+      // glide tilts both the same way. Within the slack the note is held and
+      // the trend costs nothing; beyond it the run is a glide and all of the
+      // trend counts as off-pitch.
+      final slack = math.max(
+          _driftSlack, _driftPerSecond * (n - 1) * frameMs / 1000);
+      final both =
+          slope * whole > 0 ? math.min(slope.abs(), whole.abs()) : 0.0;
+      final trend = both * (n - 1);
+      final drift = trend > slack ? trend : 0.0;
+      _noteDevCents.add(math.max((center - note).abs(), drift) * 100);
+      _noteFrames.add(n);
       for (var i = 1; i < n; i++) {
         _frameDiffCents.add((_run[i] - _run[i - 1]).abs() * 100);
       }
@@ -273,6 +320,7 @@ class PitchScorer {
     if (seconds < minVoicedSeconds) return null;
     final snap = PitchScorer(frameMs: frameMs)
       .._noteDevCents.addAll(_noteDevCents)
+      .._noteFrames.addAll(_noteFrames)
       .._frameDiffCents.addAll(_frameDiffCents)
       .._low = _low
       .._high = _high
@@ -281,8 +329,12 @@ class PitchScorer {
     snap._closeRun();
     if (snap._noteDevCents.length < minHeldNotes) return null;
 
+    // Every held frame counts the same: a note of 2 s weighs as much as five
+    // of 400 ms.
     final accuracy =
-        (100 - _median(snap._noteDevCents) * 2).clamp(0, 100).round();
+        (100 - _weightedMedian(snap._noteDevCents, snap._noteFrames) * 2)
+            .clamp(0, 100)
+            .round();
     final steadiness =
         (100 - _median(snap._frameDiffCents) * 0.8).clamp(0, 100).round();
     final total =
@@ -299,15 +351,37 @@ class PitchScorer {
   }
 }
 
-/// Mean of the middle half of [v] (interquartile mean).
-double _midMean(List<double> v) {
-  final s = [...v]..sort();
-  final cut = s.length ~/ 4;
-  var sum = 0.0;
-  for (var i = cut; i < s.length - cut; i++) {
-    sum += s[i];
+/// Where a note sits: the median of the means of every pair of its frames
+/// (Hodges-Lehmann), over at most 64 evenly spaced frames.
+///
+/// One estimate, so a singer 30 cents flat reads 30 cents flat (the smaller
+/// of two estimates leans towards the grid). Not the median: vibrato at 4
+/// frames a cycle leaves the frames in two clumps and a median on one of
+/// them, where the pair means sit halfway. Not a mean: what is left of a
+/// scoop or a fall pulls a mean, and moves this only when it is half the note.
+double _center(List<double> v) {
+  final step = (v.length / 64).ceil();
+  return _median([
+    for (var i = 0; i < v.length; i += step)
+      for (var j = i; j < v.length; j += step) (v[i] + v[j]) / 2,
+  ]);
+}
+
+/// Median of [v] with each value counted [weight] times.
+double _weightedMedian(List<double> v, List<int> weight) {
+  final order = [for (var i = 0; i < v.length; i++) i]
+    ..sort((a, b) => v[a].compareTo(v[b]));
+  var half = 0.0;
+  for (final w in weight) {
+    half += w / 2;
   }
-  return sum / (s.length - 2 * cut);
+  var below = 0.0;
+  for (var k = 0; k < order.length; k++) {
+    below += weight[order[k]];
+    if (below > half) return v[order[k]];
+    if (below == half) return (v[order[k]] + v[order[k + 1]]) / 2;
+  }
+  return 0;
 }
 
 double _median(List<double> v) {

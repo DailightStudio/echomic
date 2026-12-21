@@ -127,10 +127,10 @@ void main() {
   });
 
   group('glides and chromatic runs are not held notes', () {
-    // Ramps of 12 semitones with a 100 ms breath between, 35 s. 74029dc
+    // Ramps of 12 semitones with a 150 ms breath between, 35 s. 74029dc
     // scored them 95, 90 and 65 (0.05, 0.1, 0.2 st/frame) as if every
     // semitone passed through were a held note; the trend of a run now counts
-    // against it. Measured: 19, 18, 17, 15, and null at 0.3 through the
+    // against it. Measured: 19, 18, 17, 15, the same raw and through the
     // smoother.
     for (final v in [0.05, 0.1, 0.2, 0.3]) {
       test('glide at $v st/frame scores low, raw and through the smoother', () {
@@ -141,15 +141,63 @@ void main() {
       });
 
       // A voice does not slide in a straight line. Measured over 4 seeds with
-      // +-5 and +-10 cents of wobble: 19-29, 23-32, 17-25, and 32-44 at 0.3,
-      // where the smoother holds the last pitch through the breath and the
-      // end of each ramp reads as a note with a scoop into it.
+      // +-5 and +-10 cents of wobble: 19, 19, 17-18, 16-17 (c347183: 19-29,
+      // 23-33, 17-20, 17-26).
       test('glide at $v st/frame with a wobble on it scores low', () {
         for (final j in [5.0, 10.0]) {
           final t = overSeeds((s) => glide(v, jitterCents: j, seed: s));
-          expect(highest(t), lessThanOrEqualTo(v < 0.3 ? 40 : 50),
-              reason: '+-$j cents: $t');
+          expect(highest(t), lessThanOrEqualTo(30), reason: '+-$j cents: $t');
         }
+      });
+    }
+
+    // The smoother's median of 3 turns vibrato or a heavy wobble on a slide
+    // into plateaus. c347183 took the trend from a median of pairwise slopes
+    // over each half of a run, which is 0 on plateaus, and scored these 42-96;
+    // the least-squares slope sees through them. 20 seeds each, measured
+    // 18-20 except where noted.
+    for (final v in [0.05, 0.1, 0.2]) {
+      test('glide at $v st/frame with vibrato on it scores low', () {
+        for (final c in [30.0, 40.0, 60.0]) {
+          for (final hz in [4.5, 5.5]) {
+            final t = overSeeds(
+                (s) => glide(v, vibratoCents: c, vibratoHz: hz, seed: s),
+                seeds: kSeeds20);
+            // 0.1 st/frame under +-60 c at 4.5 Hz leaves the smoother as
+            // steps of a semitone, 450 ms each with a wide vibrato on them:
+            // frame for frame a chromatic scale. 34..36..58 (c347183 76-85).
+            final scale = v == 0.1 && c == 60 && hz == 4.5;
+            expect(highest(t), lessThanOrEqualTo(scale ? 60 : 30),
+                reason: '+-$c cents at $hz Hz: $t');
+          }
+        }
+      });
+
+      test('glide at $v st/frame with a heavy wobble on it scores low', () {
+        for (final j in [15.0, 20.0, 25.0]) {
+          final t = overSeeds((s) => glide(v, jitterCents: j, seed: s),
+              seeds: kSeeds20);
+          expect(highest(t), lessThanOrEqualTo(30), reason: 'sd $j cents: $t');
+        }
+        final both = overSeeds(
+            (s) => glide(v, vibratoCents: 40, jitterCents: 15, seed: s),
+            seeds: kSeeds20);
+        expect(highest(both), lessThanOrEqualTo(30), reason: '$both');
+      });
+
+      test('siren at $v st/frame with vibrato or a wobble on it scores low',
+          () {
+        for (final c in [30.0, 50.0, 60.0]) {
+          final t = overSeeds((s) => siren(v, vibratoCents: c, seed: s),
+              seeds: kSeeds20);
+          // At 0.1 st/frame and +-50 or +-60 c one seed in 20 reads 37-40:
+          // the turn at the top, held up by the vibrato, counts as a note.
+          expect(highest(t), lessThanOrEqualTo(v == 0.1 && c >= 50 ? 45 : 30),
+              reason: '+-$c cents: $t');
+        }
+        final t = overSeeds((s) => siren(v, jitterCents: 20, seed: s),
+            seeds: kSeeds20);
+        expect(highest(t), lessThanOrEqualTo(30), reason: '$t');
       });
     }
 
@@ -163,7 +211,7 @@ void main() {
 
     test('chromatic runs at 100-250 ms per semitone are null or low', () {
       for (final n in [2, 3, 4, 5]) {
-        final r = scoreSung(chromatic(n)); // measured null, 20, null, null
+        final r = scoreSung(chromatic(n)); // measured null at each
         expect(r == null || r.total <= 40, isTrue,
             reason: '${n * 50} ms: total ${r?.total}');
       }
@@ -201,25 +249,146 @@ void main() {
   group('the way into a note and a short vibrato are not a glide', () {
     // Random scale notes with +-30 cents of vibrato, 4 seeds.
     test('a plain song keeps its score', () {
-      // 74029dc 96-96, 1fb07b3 96-96, now 97-98.
+      // 74029dc 96-97, 1fb07b3 96-97, now 97-98.
       expect(lowest(overSeeds(plainSong)), greaterThanOrEqualTo(96));
     });
 
     test('a 100 cent scoop over the first 150 ms costs no more than before',
         () {
-      // 74029dc 94-96, 1fb07b3 90-93, now 96-97.
+      // 74029dc 95-96, 1fb07b3 85-92, now 97-97.
       expect(lowest(overSeeds(scoop100)), greaterThanOrEqualTo(94));
     });
 
     test('a 150 cent scoop over 200 ms on 300-600 ms notes costs no more', () {
-      // 74029dc 90-92, 1fb07b3 83-86, now 91-93.
+      // 74029dc 92-93, 1fb07b3 90-93, now 93-93.
       expect(lowest(overSeeds(scoop150Short)), greaterThanOrEqualTo(90));
     });
 
     test('+-100 cents at 5.5 Hz on 300-450 ms notes costs no more', () {
-      // Less than two cycles a note. 74029dc 75-76, 1fb07b3 54-64, now 75-80.
+      // Less than two cycles a note. 74029dc 74-75, 1fb07b3 60-64, now 75-75.
       expect(lowest(overSeeds(wideVibratoShort)), greaterThanOrEqualTo(75));
     });
+
+    test('a fall over the last 150-200 ms is not the note either', () {
+      // 100 c over 150 ms on 300 ms-1.5 s notes, lowest of 20 seeds: 74029dc
+      // 93, c347183 90, now 96. 150 c over 200 ms on 300-600 ms notes: 85,
+      // 85, now 92.
+      expect(lowest(overSeeds(fall100, seeds: kSeeds20)),
+          greaterThanOrEqualTo(95));
+      expect(lowest(overSeeds(fall150Short, seeds: kSeeds20)),
+          greaterThanOrEqualTo(90));
+    });
+
+    test('a scoop and a fall on one 300-600 ms note cost no more than before',
+        () {
+      // 100 c each way over 150 ms leaves under 300 ms on the note, often
+      // none of it: the smoother's median of 3 eats the frames between. Mean
+      // of 20 seeds: 74029dc 63, 1fb07b3 38, c347183 50, now 51 (47-54).
+      expect(lowest(overSeeds(scoopAndFall, seeds: kSeeds20)),
+          greaterThanOrEqualTo(44));
+    });
+
+    test('notes of 300-550 ms pay nothing for drift', () {
+      // Lowest of 20 seeds at +-0, 30 and 50 c of vibrato: 74029dc 100, 92,
+      // 86, now 100, 94, 88.
+      for (final (cents, floor) in [(0.0, 100), (30.0, 92), (50.0, 86)]) {
+        final t = overSeeds((s) => shortNotes(s, vibratoCents: cents),
+            seeds: kSeeds20);
+        expect(lowest(t), greaterThanOrEqualTo(floor),
+            reason: '+-$cents cents: $t');
+      }
+    });
+
+    test('the way people sing scores within 4 of what it did', () {
+      // singer(), seeds 1-20, as 74029dc scored them. Now 87 86 88 89 88 92
+      // 87 88 89 88 91 87 90 90 90 93 90 88 90 87.
+      const before = [
+        89, 87, 90, 87, 86, 91, 86, 88, 87, 87, //
+        90, 88, 89, 85, 88, 92, 90, 89, 89, 87, //
+      ];
+      final now = overSeeds((s) => singer(seed: s), seeds: kSeeds20);
+      for (var k = 0; k < before.length; k++) {
+        expect(now[k], greaterThanOrEqualTo(before[k] - 4),
+            reason: 'seed ${kSeeds20[k]}');
+      }
+    });
+  });
+
+  group('a long note may sag', () {
+    // A straight line from sharp to flat through the note, 10 notes. An
+    // absolute slack of 40 cents charged these as glides: c347183 scored 36,
+    // 83, 81 and 34 (1fb07b3 51, 99, 99, 50; 74029dc 99). Now the slack
+    // grows by 50 cents a second and they score 99-100.
+    for (final (seconds, cents) in [(8.0, 40.0), (4.0, 25.0), (2.0, 25.0)]) {
+      test('$seconds s notes sliding from +$cents to -$cents cents', () {
+        for (final vibrato in [0.0, 30.0]) {
+          final r = scoreSung(driftingNotes(
+              seconds: seconds,
+              fromCents: cents,
+              toCents: -cents,
+              vibratoCents: vibrato));
+          expect(r?.total, greaterThanOrEqualTo(95),
+              reason: '+-$vibrato cents of vibrato');
+        }
+      });
+    }
+  });
+
+  group('two notes under 300 ms are not one held note', () {
+    test('a melisma between the held notes does not cost them', () {
+      // Seven 150 ms steps up the scale after every note. The steps a
+      // semitone apart (E-F, B-C) stay inside one window of the mean and
+      // c347183 counted each pair as a note 50 cents off: 92..94..97 over 20
+      // seeds, now 97..98..98.
+      expect(lowest(overSeeds(melisma, seeds: kSeeds20)),
+          greaterThanOrEqualTo(96));
+    });
+
+    for (final frames in [3, 4, 5]) {
+      test('$frames + $frames frames a semitone apart, scorer alone', () {
+        final pairs = PitchScorer();
+        final mixed = PitchScorer();
+        for (var k = 0; k < 100; k++) {
+          for (var i = 0; i < 2 * frames; i++) {
+            pairs.add(i < frames ? 64.0 : 65.0);
+            mixed.add(i < frames ? 64.0 : 65.0);
+          }
+          pairs.add(null);
+          mixed.add(null);
+          for (var i = 0; i < 8; i++) {
+            mixed.add(60.0);
+          }
+          mixed.add(null);
+        }
+        expect(pairs.result(), isNull);
+        final r = mixed.result()!;
+        expect(r.heldNotes, 100);
+        expect(r.total, 100);
+        expect(r.high.display, contains('C4'));
+      });
+    }
+  });
+
+  group('someone off pitch is told by how much', () {
+    // Accuracy is 100 - 2 x cents off. The smaller of two estimates of where
+    // a note sits leant towards the grid: c347183 read someone 30 cents flat
+    // as 40-43, now 39-40.
+    for (final off in [10.0, 20.0, 30.0, 40.0]) {
+      test('${off.round()} cents flat', () {
+        final plain = accuracyOverSeeds(
+            (s) => song(seed: s, offsetCents: -off),
+            seeds: kSeeds20);
+        for (final a in plain) {
+          expect(a, closeTo(100 - 2 * off, 2), reason: '$plain');
+        }
+        // With scoops, falls, a wobble and 10 cents of spread from note to
+        // note: medians 77, 59, 40, 23.
+        final people = accuracyOverSeeds(
+            (s) => singer(seed: s, offsetCents: -off),
+            seeds: kSeeds20);
+        expect(middle(people), closeTo(100 - 2 * off, 4), reason: '$people');
+      });
+    }
   });
 
   group('vibrato at a fixed rate, 2 s notes, 20 phases', () {
@@ -232,8 +401,10 @@ void main() {
         5.0: (51, 98), 5.5: (100, 100), 6.0: (75, 100), 6.5: (100, 100), //
       },
       100.0: {
-        // 4.5 Hz: the median was 100 and is 97; its lowest went 75 -> 90.
-        3.0: (62, 92), 3.5: (71, 96), 4.0: (50, 91), 4.5: (75, 97),
+        // 4.0 Hz is 5 frames a cycle: at half the phases the median of 3
+        // leaves 3 frames at +31 c and 2 at -81 c, and the note reads 25 c
+        // off. Lowest 60 (c347183 83, from the luckier of its two estimates).
+        3.0: (62, 92), 3.5: (71, 96), 4.0: (50, 91), 4.5: (75, 100),
         5.0: (31, 90), 5.5: (100, 100), 6.0: (50, 100), 6.5: (75, 100), //
       },
     };
@@ -252,8 +423,8 @@ void main() {
     }
 
     test('exactly 5.0 Hz (4 frames a cycle) is not charged for its alias', () {
-      // lowest/median: +-50 c 74029dc 51/98, 1fb07b3 51/95, now 92/98;
-      // +-100 c 74029dc 31/90, 1fb07b3 31/64, now 83/95.
+      // lowest/median: +-50 c 74029dc 51/98, 1fb07b3 51/95, now 95/100;
+      // +-100 c 74029dc 31/90, 1fb07b3 31/64, now 90/100.
       final narrow = overPhases(50, 5);
       expect(lowest(narrow), greaterThanOrEqualTo(90), reason: '$narrow');
       expect(middle(narrow), greaterThanOrEqualTo(97), reason: '$narrow');
