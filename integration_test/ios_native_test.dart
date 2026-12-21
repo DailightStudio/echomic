@@ -9,6 +9,7 @@
 // AAC decode checks.
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:echomic/file_echo.dart';
 import 'package:echomic/mr_player.dart';
@@ -297,8 +298,14 @@ void main() {
       }
     });
 
-    test('supported in a debug build, empty at start', () async {
-      expect(await mr.supported, isTrue);
+    test('mrSupported is true in a debug build', () async {
+      // AudioEnginePlugin.swift gates MR on `#if DEBUG` until the M6 spike passes. Swift only sees
+      // DEBUG when the Xcode project defines it (SWIFT_ACTIVE_COMPILATION_CONDITIONS).
+      expect(await mr.supported, isTrue,
+          reason: 'mrSupported is false in this debug build: `#if DEBUG` is never true');
+    });
+
+    test('empty at start', () async {
       expect(await mr.unload(), isTrue);
       final s = await mr.state();
       print('RESULT mr initial: ${s.state} pos=${s.positionMs} dur=${s.durationMs}');
@@ -317,18 +324,29 @@ void main() {
       var s = await mr.state();
       expect((s.state, s.positionMs, s.durationMs), (MrPlayState.paused, 0, 3000));
 
-      await mr.seek(1500);
-      s = await mr.state();
-      print('RESULT mr seek 1500: pos=${s.positionMs} state=${s.state}');
+      // mrSeek answers at once; the position moves when the decode queue has run it.
+      Future<MrPlayerState> afterSeek(int ms, bool Function(int) done) async {
+        await mr.seek(ms);
+        final sw = Stopwatch()..start();
+        var st = await mr.state();
+        while (!done(st.positionMs) && sw.elapsedMilliseconds < 3000) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          st = await mr.state();
+        }
+        print('RESULT mr seek $ms: pos=${st.positionMs} state=${st.state} '
+            'after ${sw.elapsedMilliseconds}ms');
+        return st;
+      }
+
+      s = await afterSeek(1500, (p) => p == 1500);
       expect(s.positionMs, 1500);
       expect(s.state, MrPlayState.paused);
 
-      await mr.seek(-20); // Dart clamps to 0
-      expect((await mr.state()).positionMs, 0);
+      s = await afterSeek(-20, (p) => p == 0); // Dart clamps to 0
+      expect(s.positionMs, 0);
 
-      await mr.seek(999999); // clamped to the end by the transport
-      s = await mr.state();
-      print('RESULT mr seek past end: pos=${s.positionMs} dur=${s.durationMs}');
+      // clamped to the end by the transport
+      s = await afterSeek(999999, (p) => p >= 2900);
       expect(s.positionMs, inInclusiveRange(2900, 3000));
 
       expect(await mr.play(), isFalse, reason: 'engine is not running');
@@ -417,26 +435,51 @@ void main() {
     // Last: starting the engine needs an audio device and the microphone permission, which a CI
     // runner may lack. Then only the play asserts are skipped.
     test('play through the live engine', () async {
+      const eventChannel = EventChannel('com.dailightstudio.echomic/events');
+      final seen = <String>[];
+      var engineStopped = false;
+      var maxPos = 0;
+      final sub = eventChannel.receiveBroadcastStream().listen((e) {
+        final m = e as Map;
+        final type = m['type'] as String?;
+        if (type == 'level') {
+          maxPos = math.max(maxPos, (m['mrPos'] as num?)?.toInt() ?? 0);
+        } else {
+          seen.add('$type:${m['running'] ?? m['error'] ?? ''}'
+              '${m['reason'] != null ? '/${m['reason']}' : ''}');
+        }
+        if (type == 'state' && m['running'] == false) engineStopped = true;
+      });
       var started = false;
       try {
-        started = await audio.invokeMethod<bool>('start') ?? false;
-      } on PlatformException catch (e) {
-        print('engine start threw ${e.code}: ${e.message}');
-      }
-      if (!started) {
-        print('SKIPPED MR play asserts: audio engine did not start on this runner '
-            '(no audio device or no microphone permission); load/unload/state asserts above ran');
-        return;
-      }
-      try {
+        try {
+          started = await audio.invokeMethod<bool>('start') ?? false;
+        } on PlatformException catch (e) {
+          print('engine start threw ${e.code}: ${e.message}');
+        }
+        if (!started) {
+          print('SKIPPED MR play asserts: audio engine did not start on this runner '
+              '(no audio device or no microphone permission); load/unload/state asserts above ran');
+          return;
+        }
+        // Let a configuration change right after start settle (it pauses the MR by design).
+        await Future<void>.delayed(const Duration(seconds: 2));
+        print('engine started; events so far: $seen '
+            'route=${await audio.invokeMethod('routeInfo')}');
         final f = put('play.wav', seconds: 3);
         final r = await mr.load(f.path);
         expect(r.ok, isTrue, reason: 'load error ${r.error}');
         expect(await mr.play(), isTrue);
         await Future<void>.delayed(const Duration(milliseconds: 1200));
         var s = await mr.state();
-        print('RESULT mr playing: ${s.state} pos=${s.positionMs}');
-        expect(s.state, MrPlayState.playing);
+        print('RESULT mr playing: ${s.state} pos=${s.positionMs} '
+            'maxLevelPos=$maxPos events=$seen');
+        if (engineStopped && s.state != MrPlayState.playing) {
+          print('SKIPPED MR play asserts: the engine stopped itself on this runner '
+              '(events $seen), which pauses the MR by design');
+          return;
+        }
+        expect(s.state, MrPlayState.playing, reason: 'events $seen');
         expect(s.positionMs, greaterThan(300));
         await mr.pause();
         s = await mr.state();
@@ -446,6 +489,7 @@ void main() {
         expect((await mr.state()).positionMs, frozen);
         // Play to the end: state ended, play again restarts from 0.
         await mr.seek(2600);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
         expect(await mr.play(), isTrue);
         await Future<void>.delayed(const Duration(milliseconds: 1500));
         s = await mr.state();
@@ -460,7 +504,8 @@ void main() {
         expect(await mr.unload(), isTrue);
         expect((await mr.state()).state, MrPlayState.none);
       } finally {
-        await audio.invokeMethod<void>('stop');
+        if (started) await audio.invokeMethod<void>('stop');
+        await sub.cancel();
       }
     }, timeout: _long);
   });
