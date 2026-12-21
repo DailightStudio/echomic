@@ -796,7 +796,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final previous = p.getInt(_kPitchBestKey);
     final isBest = previous == null || score.total > previous;
     if (isBest) await p.setInt(_kPitchBestKey, score.total);
-    Analytics.pitchScore(score.total, best: isBest);
+    Analytics.pitchScore(score.total, best: isBest && previous != null);
     if (!mounted) return;
     await showModalBottomSheet<void>(
       context: context,

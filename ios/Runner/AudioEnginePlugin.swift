@@ -182,11 +182,17 @@ final class AudioEnginePlugin: NSObject {
         return (dir, nil)
     }
 
-    /// The error says the disk is full (ENOSPC / out-of-space), nothing else.
+    /// The error says the disk is full (out-of-space, ENOSPC or EDQUOT), itself or in its underlying
+    /// error chain (Cocoa wraps the POSIX error), nothing else.
     static func isNoSpaceError(_ error: Error) -> Bool {
-        let ns = error as NSError
-        return (ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteOutOfSpaceError)
-            || (ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOSPC))
+        isNoSpaceError(error as NSError, depth: 0)
+    }
+
+    private static func isNoSpaceError(_ ns: NSError, depth: Int) -> Bool {
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteOutOfSpaceError { return true }
+        if ns.domain == NSPOSIXErrorDomain && (ns.code == Int(ENOSPC) || ns.code == Int(EDQUOT)) { return true }
+        guard depth < 8, let under = ns.userInfo[NSUnderlyingErrorKey] as? NSError else { return false }
+        return isNoSpaceError(under, depth: depth + 1)
     }
 
     private func doubleArg(_ call: FlutterMethodCall, _ key: String) -> Double? {

@@ -664,9 +664,11 @@ final class AudioEngine: NSObject {
     /// A failed recording write caused by a full disk: the error says so, or (AVAudioFile reports most
     /// failures as a bare OSStatus) the volume holding the file is down to its last bytes.
     private static func isOutOfSpace(_ error: Error, url: URL) -> Bool {
-        let ns = error as NSError
-        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteOutOfSpaceError { return true }
-        if ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOSPC) { return true }
+        if AudioEnginePlugin.isNoSpaceError(error) { return true }
+        return isVolumeNearlyFull(url)
+    }
+
+    private static func isVolumeNearlyFull(_ url: URL) -> Bool {
         let free = (try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity
         return (free ?? Int.max) < 2 * 1024 * 1024
     }
@@ -723,10 +725,14 @@ final class AudioEngine: NSObject {
         recMixBuf = nil
         if let failed = recFailReason { reason = failed }  // a write failure beats user/cap
         recLock.unlock()
-        // After a failed write the .m4a may have no moov atom (no samples, unplayable): keep it only
-        // if it opens and has frames, else delete it and report nothing saved.
-        if reason == "no_space" || reason == "error", let path = lastRecordingPath,
-           !Self.isReadableAudio(path: path) {
+        // The moov atom is written when the file closes (recFile = nil above), which can itself run out
+        // of space, and a failed write may leave none at all: after every stop keep the .m4a only if it
+        // opens and has frames, else delete it and report nothing saved (0 ms). A stop that was fine
+        // otherwise becomes no_space when the volume is nearly full, else error.
+        if let path = lastRecordingPath, !Self.isReadableAudio(path: path) {
+            if reason != "no_space" && reason != "error" {
+                reason = Self.isVolumeNearlyFull(URL(fileURLWithPath: path)) ? "no_space" : "error"
+            }
             try? FileManager.default.removeItem(atPath: path)
             recLock.lock()
             recFrames = 0
@@ -768,6 +774,7 @@ final class AudioEngine: NSObject {
             // the two IO buffers the engine needs to turn a block around.
             let secs = session.inputLatency + session.outputLatency + session.ioBufferDuration * 2
             info["latencyMs"] = secs * 1000.0
+            info["latencyEstimated"] = false // both sides are read from the session
         }
         return info
     }

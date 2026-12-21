@@ -122,7 +122,7 @@ void main() {
     expect(find.textContaining('도 · C4'), findsOneWidget);
     expect(logged['pitch_score'], {
       'score_bucket': Analytics.pitchScoreBucket(total),
-      'best': 1,
+      'best': 0,  // nothing earlier to beat: same as the sheet (no "new best")
     });
     final p = await SharedPreferences.getInstance();
     expect(p.getInt('pitchBest'), total);

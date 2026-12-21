@@ -22,7 +22,8 @@ import java.util.concurrent.Executors
  *  - `supported` -> true. The Dart entry point shows only when this answers (a platform without the plugin throws
  *    MissingPluginException, which reads as "not supported").
  *  - `render {uri, maxSeconds, delayMs, feedback, tone, reverbMix}` -> true once started; refused with a
- *    PlatformException code `bad_args` | `busy` | `recording` | `no_space`.
+ *    PlatformException code `bad_args` | `busy` | `recording` | `no_space` | `io_error` (the Recordings folder
+ *    cannot be made and the volume is not full).
  *  - `cancel` -> null; the running render ends with an `error` event, code `cancelled`, at once (a decoder that
  *    is still opening finishes and cleans up in the background, a new render queues behind it).
  * Events (`.../file_echo_events`): `{type: progress, p: 0..0.99}`, `{type: done, path}`,
@@ -110,7 +111,13 @@ class FileEchoPlugin :
             result.error("recording", "the live engine is recording", null)
             return
         }
-        if (!RecordingFiles.hasFreeSpace(RecordingFiles.dir(appContext))) {
+        val dir = RecordingFiles.dir(appContext)
+        // A Recordings folder that cannot be made: no_space only when the volume is full, else io_error (as iOS).
+        RecordingFiles.unusableReason(dir)?.let {
+            result.error(it, "Cannot create the recordings folder", null)
+            return
+        }
+        if (!RecordingFiles.hasFreeSpace(dir)) {
             result.error("no_space", "Less than 200 MB free", null)
             return
         }
