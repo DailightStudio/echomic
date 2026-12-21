@@ -482,6 +482,8 @@ void main() {
         expect(s.state, MrPlayState.playing, reason: 'events $seen');
         expect(s.positionMs, greaterThan(300));
         await mr.pause();
+        // The audio block in flight when pause lands still advances the position once.
+        await Future<void>.delayed(const Duration(milliseconds: 300));
         s = await mr.state();
         expect(s.state, MrPlayState.paused);
         final frozen = s.positionMs;
