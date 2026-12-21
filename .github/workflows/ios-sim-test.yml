@@ -3,15 +3,23 @@ name: iOS simulator tests
 # Runs the iOS native code (file echo, MR import dir + engine) on a simulator through the real
 # platform channels: integration_test/ios_native_test.dart. Debug build, so mrSupported is true.
 # Its own workflow: Build's concurrency group cancels a run whenever another push lands, and this
-# job takes ~20 minutes.
+# job takes ~10-20 minutes. One group per commit so a later push does not drop a pending run; only
+# pushes that can change what the tests exercise start one.
 on:
   push:
     branches: [main]
-    paths-ignore: ["docs/**", "**/*.md", "assets/screenshots/**"]
+    paths:
+      - "ios/**"
+      - "integration_test/**"
+      - "android/app/src/main/cpp/**"
+      - "lib/file_echo.dart"
+      - "lib/mr_*.dart"
+      - "pubspec.yaml"
+      - ".github/workflows/ios-sim-test.yml"
   workflow_dispatch:
 
 concurrency:
-  group: ios-sim-test-${{ github.ref }}
+  group: ios-sim-test-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
