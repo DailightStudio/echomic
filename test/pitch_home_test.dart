@@ -18,9 +18,11 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final calls = <String>[];
   MockStreamHandlerEventSink? sink;
+  var nativeRoute = <String, Object?>{};
 
   setUp(() {
     calls.clear();
+    nativeRoute = {};
     SharedPreferences.setMockInitialValues({'guideShown': true});
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -28,7 +30,7 @@ void main() {
       calls.add(call.method == 'setPitchMonitor'
           ? 'monitor:${call.arguments['on']}'
           : call.method);
-      if (call.method == 'routeInfo') return <String, Object?>{};
+      if (call.method == 'routeInfo') return nativeRoute;
       if (call.method == 'start') return true;
       return null;
     });
@@ -304,5 +306,25 @@ void main() {
         expect(o.dx.isFinite && o.dy.isFinite, isTrue);
       }
     }
+  });
+
+  testWidgets('earphone tip shows only while running on the speaker',
+      (tester) async {
+    const tip = Key('speakerEarphoneTip');
+    await pumpHome(tester);
+
+    // Speaker route but not running: no tip.
+    nativeRoute = {'output': 'speaker', 'mode': 'raw'};
+    await emit(tester, {'type': 'route', ...nativeRoute});
+    expect(find.byKey(tip), findsNothing);
+
+    await emit(tester, {'type': 'state', 'running': true});
+    expect(find.byKey(tip), findsOneWidget);
+    expect(find.text('이어폰을 연결하면 하울링 없이 더 크게 들을 수 있어요'), findsOneWidget);
+
+    nativeRoute = {'output': 'wired', 'mode': 'raw'};
+    await emit(tester, {'type': 'route', ...nativeRoute});
+    await tester.pump(const Duration(seconds: 2)); // delayed route re-read
+    expect(find.byKey(tip), findsNothing);
   });
 }

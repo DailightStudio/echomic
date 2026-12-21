@@ -797,6 +797,27 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           style: tt.bodyMedium?.copyWith(color: cs.error),
                         ),
                       ),
+                    if (_running && _output == AudioOutput.speaker)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
+                        child: Row(
+                          key: const Key('speakerEarphoneTip'),
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(Icons.headphones,
+                                size: 16, color: cs.onSurfaceVariant),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                '이어폰을 연결하면 하울링 없이 더 크게 들을 수 있어요',
+                                textAlign: TextAlign.center,
+                                style: tt.bodySmall
+                                    ?.copyWith(color: cs.onSurfaceVariant),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     if (_running && _pitchView) ...[
                       PitchPanel(
                           current: _pitch,
