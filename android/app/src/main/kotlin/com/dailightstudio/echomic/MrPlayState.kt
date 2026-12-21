@@ -2,45 +2,69 @@ package com.dailightstudio.echomic
 
 /**
  * Main-thread bookkeeping of [MrController] that has no Android dependency (JVM-tested):
- * when play() must rewind an ended song, and when a polled end-of-track may release audio focus.
+ * when play() must rewind an ended song, and when the poll may release audio focus.
+ *
+ * The native state stays ENDED until the audio thread applies a queued seek, so "ENDED" alone cannot
+ * tell a finished song from one that a queued seek is about to restart. Both flags below describe
+ * such a seek. They are set only while native reads ENDED and dropped only by native itself: any
+ * reading that is not ENDED (every call here carries the current native state; the poll delivers it
+ * on every tick, not only on changes). Nothing depends on the order of polls and calls.
+ *
+ * A reading can still be missed (ENDED -> playing -> ENDED between two ticks), so a flag may outlive
+ * the seek it stands for. play() therefore trusts a user seek only when no play() has been waiting
+ * since (nothing can have played and ended again), and trusts it once: every other play() at ENDED
+ * queues its own rewind, so play() at ENDED always has a seek that restarts the song.
  */
 internal class MrPlayState {
-    // The native state stays ENDED until the audio thread applies a queued seek, so "ENDED" alone
-    // cannot tell a finished song from one the user already seeked back into.
-    private var seekedSinceEnd = false
-    private var playSeq = 0      // bumped by every play()/load/unload
-    private var polledSeq = 0    // playSeq at the previous polled state change
+    private var seekAtEnd = false    // the user seeked: the next play() resumes there, no rewind
+    private var playPending = false  // play() waits for a seek to leave ENDED: not a (new) end yet
 
-    fun onSeek() { seekedSinceEnd = true }
-
-    fun onLoadOrUnload() {
-        seekedSinceEnd = false
-        playSeq++
+    fun onSeek(nativeState: Int) {
+        observe(nativeState)
+        if (nativeState == STATE_ENDED) seekAtEnd = true
     }
 
-    /** True when play() must queue a seek to 0 first (ended, and the user has not seeked since). */
+    fun onUnload() = clear()
+
+    /**
+     * A load answered with [error] (null = loaded). True = abandon audio focus. A load refused for
+     * `recording` touched nothing: the old song keeps its focus and its seek state. [nativeState]
+     * PLAYING after a load means a play() already arrived for the new song: its focus stays.
+     */
+    fun onLoadResult(error: String?, nativeState: Int): Boolean {
+        if (error == "recording") return false
+        clear()
+        return nativeState != STATE_PLAYING
+    }
+
+    /** True when play() must queue a seek to 0 first. Call only when play() goes ahead. */
     fun onPlay(nativeState: Int): Boolean {
-        playSeq++
-        val rewind = nativeState == STATE_ENDED && !seekedSinceEnd
-        if (rewind) seekedSinceEnd = true  // a second tap must not rewind again
+        observe(nativeState)
+        if (nativeState != STATE_ENDED) return false
+        val rewind = !seekAtEnd || playPending
+        seekAtEnd = false
+        playPending = true
         return rewind
     }
 
-    /**
-     * The poll saw the native state change to [state]. True = abandon audio focus. A play() since the
-     * previous change makes an ENDED/ERROR reading stale (the native state lags a queued seek).
-     */
-    fun onStateChange(state: Int): Boolean {
-        val fresh = polledSeq == playSeq
-        polledSeq = playSeq
-        if (state != STATE_ENDED && state != STATE_ERROR) return false
-        if (!fresh) return false
-        if (state == STATE_ENDED) seekedSinceEnd = false
-        return true
+    /** Every poll tick, with the current native state. True = abandon audio focus (idempotent). */
+    fun onPoll(nativeState: Int): Boolean {
+        observe(nativeState)
+        return nativeState == STATE_ERROR || (nativeState == STATE_ENDED && !playPending)
+    }
+
+    private fun observe(nativeState: Int) {
+        if (nativeState != STATE_ENDED) clear()
+    }
+
+    private fun clear() {
+        seekAtEnd = false
+        playPending = false
     }
 
     companion object {
         const val STATE_NONE = 0
+        const val STATE_PLAYING = 2
         const val STATE_ENDED = 3
         const val STATE_ERROR = 4
     }

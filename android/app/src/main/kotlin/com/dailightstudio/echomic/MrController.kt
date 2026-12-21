@@ -41,7 +41,7 @@ class MrController(
                     result.success(false)
                 } else {
                     focus.abandon()
-                    state.onLoadOrUnload()
+                    state.onUnload()
                     transport.unload { main.post { result.success(true) } }
                 }
             }
@@ -55,7 +55,7 @@ class MrController(
                 if (ms == null) {
                     result.error("bad_args", "ms missing", null)
                 } else {
-                    state.onSeek()
+                    state.onSeek(nat.state())
                     transport.seek(ms)
                     result.success(null)
                 }
@@ -82,17 +82,16 @@ class MrController(
         focus.abandon()
     }
 
-    /** Poll loop saw the native state change: after the end of the track or an error nothing plays. */
-    fun onStateChange(nativeState: Int) {
-        if (state.onStateChange(nativeState)) focus.abandon()
+    /** Every poll tick, with the native state: after the end of the track or an error nothing plays. */
+    fun onPoll(nativeState: Int) {
+        if (state.onPoll(nativeState)) focus.abandon()
     }
 
     /** Debug builds: 10 s of 440 Hz mono at 44.1 kHz through the transport (the single producer). */
     fun debugTone(done: (Boolean) -> Unit) {
-        focus.abandon()
-        state.onLoadOrUnload()
         transport.load(DEBUG_TONE, 10_000L, { !isRecording() }) { r ->
             main.post {
+                onLoadResult(r)
                 if (r.error == null) {
                     nat.setVolume(1f)
                     nat.setPlaying(true)
@@ -129,19 +128,24 @@ class MrController(
             result.success(mapOf("error" to "unreadable"))
             return
         }
-        focus.abandon()
-        state.onLoadOrUnload()
         val hint = call.argument<Number>("durationMs")?.toLong() ?: 0L
         // The decoder opens the checked canonical file (no symlink swap after the check); recording
         // is re-checked on the decode thread.
         transport.load(canonical.path, hint, { !isRecording() }) { r ->
             main.post {
+                onLoadResult(r)
                 result.success(
                     if (r.error != null) mapOf("error" to r.error)
                     else mapOf("durationMs" to r.durationMs, "sampleRate" to r.sampleRate, "channels" to r.channels)
                 )
             }
         }
+    }
+
+    // Focus and seek state of the old song are dropped only once the load really replaced it: the
+    // decode thread may still refuse the load (a recording started), and then the old song plays on.
+    private fun onLoadResult(r: MrTransport.LoadResult) {
+        if (state.onLoadResult(r.error, nat.state())) focus.abandon()
     }
 
     private fun play(): Boolean {
@@ -151,7 +155,7 @@ class MrController(
         // A denied request (e.g. during a call) still plays: the mic session is the product and a
         // device that refuses focus must not lose the feature. Loss later pauses us.
         focus.request()
-        if (state.onPlay(s)) transport.seek(0)  // ended and not seeked since: replay from the start
+        if (state.onPlay(s)) transport.seek(0)  // ended, no seek of the user waiting: replay from the start
         nat.setPlaying(true)
         transport.wake()
         return true

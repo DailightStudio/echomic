@@ -44,6 +44,7 @@ interface MrNative {
 class MrTransport(
     private val nat: MrNative,
     private val open: (String) -> PcmSource,
+    private val ringFrames: Int = RING_FRAMES,
     private val onError: (code: String) -> Unit,
 ) {
     /** [error] null on success; else `unreadable`, `unsupportedRate` or `closed`. */
@@ -94,7 +95,8 @@ class MrTransport(
 
     /**
      * Stops the thread (after the queued commands), closes the decoder and unloads the native side.
-     * A thread that does not finish within [joinMs] is revoked: it never touches the native side again.
+     * A thread that does not finish within [joinMs] is revoked: it never touches the native side again,
+     * so the unload it can no longer do is done here.
      */
     fun shutdown(joinMs: Long = 300) {
         val t: Thread?
@@ -105,7 +107,16 @@ class MrTransport(
             t = thread
         }
         try { t?.join(joinMs) } catch (e: InterruptedException) { Thread.currentThread().interrupt() }
-        if (t != null && t.isAlive) synchronized(LOCK) { if (generation.get() == myGen) generation.incrementAndGet() }
+        if (t != null && t.isAlive) synchronized(LOCK) {
+            // Still the owner (no newer transport took over, which would load over it anyway). Under
+            // LOCK no native call of the stuck thread is running, and after the bump none can start.
+            if (generation.get() == myGen) {
+                generation.incrementAndGet()
+                durationMs = 0
+                nat.setPlaying(false)
+                nat.unload()
+            }
+        }
     }
 
     @Synchronized
@@ -149,32 +160,28 @@ class MrTransport(
     private var pendFrames = 0
     private var pushStalls = 0
 
-    // After load/beginSeek the whole ring is handed back at once, but an audio block that began before
-    // may still be reading the old data at the old tail while the new writes (which start at the old
-    // head) alias it. Until the audio thread stores a new tail (freeFrames() then differs from what the
-    // pushes alone explain), only [guardLimit] frames may be pushed: the ring minus the old content
-    // (at least [SEEK_RESERVE_FRAMES]).
+    // After load/beginSeek the whole ring is handed back at once ([ringFrames] free), but an audio block
+    // that began before may still be reading the old data at the old tail while the new writes (which
+    // start at the old head) alias it. Until the audio thread stores a tail (any block that finishes
+    // after the handover: freeFrames() then differs from the ring minus the pushes), only [guardLimit]
+    // frames may be pushed: the ring minus the old content (at least [SEEK_RESERVE_FRAMES]).
     private var guardOn = false
-    private var guardFull = 0
     private var guardLimit = 0
     private var guardPushed = 0
 
     private fun armGuard(freeBefore: Int) {
-        guardOn = false
-        if (!n.isRunning()) return  // no audio block can be in flight
-        val full = n.freeFrames()
-        val used = (full - freeBefore).coerceAtLeast(0)
-        guardFull = full
-        guardLimit = full - maxOf(used, SEEK_RESERVE_FRAMES)
         guardPushed = 0
-        guardOn = true
+        guardLimit = ringFrames - maxOf(ringFrames - freeBefore, SEEK_RESERVE_FRAMES)
+        // Not running: no audio block can be in flight. Running and already below the full ring: a
+        // block stored its tail between the handover and this read, room() sees that and disarms.
+        guardOn = n.isRunning()
     }
 
     /** Frames the producer may push now. */
     private fun room(): Int {
         val free = n.freeFrames()
         if (!guardOn) return free
-        if (free != guardFull - guardPushed) {  // a block finished after the reset
+        if (free != ringFrames - guardPushed) {  // a block finished after the handover
             guardOn = false
             return free
         }
@@ -194,12 +201,17 @@ class MrTransport(
                 val cmd = when {
                     !busy -> queue.take()
                     !backoff && r >= CHUNK_FRAMES -> queue.poll()
-                    // Ring full: consumption is imminent only while playing (or while a guard is about
-                    // to clear); otherwise sleep long, play/seek/load wake the thread.
-                    n.state() == STATE_PLAYING || (guardOn && n.isRunning()) -> queue.poll(SLEEP_MS, TimeUnit.MILLISECONDS)
+                    // No room: consumption is imminent only while playing; otherwise sleep long,
+                    // play/seek/load wake the thread (a guard that is still armed just leaves the
+                    // reserve unfilled until then).
+                    n.state() == STATE_PLAYING -> queue.poll(SLEEP_MS, TimeUnit.MILLISECONDS)
                     else -> queue.poll(IDLE_MS, TimeUnit.MILLISECONDS)
                 }
                 if (cmd != null) {
+                    if (!current()) {  // superseded while waiting: answered below, nothing is touched
+                        queue.add(cmd)
+                        break
+                    }
                     if (!handle(cmd)) break
                     continue
                 }
@@ -212,7 +224,11 @@ class MrTransport(
             // shutting down
         } finally {
             closeSource()
-            // Anything still queued (only possible after an interrupt) must not leave a caller hanging.
+            durationMs = 0
+            // The thread is gone for good (stopped, interrupted, or superseded by another transport's
+            // generation): refuse later commands first, then answer whatever is still queued, so no
+            // caller is left hanging.
+            synchronized(this) { closed = true }
             while (true) {
                 when (val c = queue.poll() ?: break) {
                     is Load -> c.done(LoadResult("closed"))
@@ -362,6 +378,9 @@ class MrTransport(
          * + kMaxTaps (72) of resampler look-around. Mirrors mr_player.h; keep in sync.
          */
         internal const val SEEK_RESERVE_FRAMES = 2 * 4096 + 40 + 72
+
+        /** mr_player.h kRingFrames: what freeFrames() reports right after a load/beginSeek. Keep in sync. */
+        internal const val RING_FRAMES = 1 shl 17
         internal const val IDLE_MS = 1000L
         private const val SLEEP_MS = 20L
         private const val MAX_PUSH_STALLS = 100  // ~2 s of the ring refusing a push it reported room for

@@ -19,6 +19,9 @@ class MrTransportTest {
         var capacity: Int = 1 shl 17,
         var loadRc: Int = 0,
         @Volatile var running: Boolean = false,  // true arms the seek guard
+        // An audio block stores its tail (flush point - 40) right after a load/seek, before the
+        // producer reads freeFrames() again.
+        val handoverLag: Int = 0,
     ) : MrNative {
         @Volatile var pushed = 0
         @Volatile var consumed = 0  // frames the "audio thread" freed (a tail store)
@@ -28,14 +31,14 @@ class MrTransportTest {
         override fun load(fileRate: Int, durationMs: Long): Int {
             log += "load($fileRate,$durationMs)"
             pushed = 0
-            consumed = 0
+            consumed = -handoverLag
             loaded++
             return loadRc
         }
         override fun unload() { log += "unload" }
         override fun setPlaying(on: Boolean) { log += "play($on)" }
         override fun setVolume(v: Float) {}
-        override fun beginSeek(ms: Long) { log += "beginSeek($ms)"; pushed = 0; consumed = 0 }
+        override fun beginSeek(ms: Long) { log += "beginSeek($ms)"; pushed = 0; consumed = -handoverLag }
         override fun freeFrames(): Int { freeCalls++; return capacity - pushed + consumed }
         override fun isRunning() = running
         override fun push(buf: ByteBuffer, frames: Int, ch: Int): Int {
@@ -75,7 +78,7 @@ class MrTransportTest {
     private val transports = mutableListOf<MrTransport>()
 
     private fun make(nat: FakeNative, sources: Map<String, () -> PcmSource>): MrTransport =
-        MrTransport(nat, { path -> sources[path]?.invoke() ?: throw java.io.IOException("no such file") }) {
+        MrTransport(nat, { path -> sources[path]?.invoke() ?: throw java.io.IOException("no such file") }, nat.capacity) {
             errors += it
         }.also { transports += it }
 
@@ -222,6 +225,7 @@ class MrTransportTest {
 
     @Test fun afterLoadAndSeekTheRingKeepsAReserveUntilABlockFinished() {
         val nat = FakeNative(running = true)
+        nat.st = MrTransport.STATE_PLAYING
         val src = FakeSource("a", 2_000_000)
         val t = make(nat, mapOf("a" to { src }))
         load(t, "a")
@@ -246,7 +250,7 @@ class MrTransportTest {
         val a = FakeSource("a", 100000, gate = gate)
         val tA = make(natA, mapOf("a" to { a }))
         load(tA, "a")  // A's thread is now stuck inside read()
-        tA.shutdown(joinMs = 50)  // gives up waiting: A is revoked
+        tA.shutdown(joinMs = 50)  // gives up waiting: A is revoked (and unloaded by shutdown itself)
         val b = FakeSource("b", 5000)
         val tB = make(natA, mapOf("b" to { b }))
         assertNull(load(tB, "b").error)
@@ -257,7 +261,8 @@ class MrTransportTest {
         Thread.sleep(50)
         assertEquals(5000, natA.pushed)
         assertEquals(1, log.count { it == "end" })
-        assertFalse(log.toString(), "unload" in log)
+        assertEquals(log.toString(), 1, log.count { it == "unload" })
+        assertTrue(log.toString(), log.indexOf("unload") < log.indexOfLast { it.startsWith("load") })
         assertTrue(log.toString(), log.drop(logSize).none { it == "unload" || it == "end" || it.startsWith("load") })
         assertTrue(errors.isEmpty())
     }
@@ -285,5 +290,100 @@ class MrTransportTest {
         assertTrue(a.closed)
         assertEquals("unload", log.last())
         assertEquals("closed", load(t, "a").error)
+    }
+
+    // Finding 2: the revoked thread can no longer unload, so shutdown must (else the native side
+    // stays loaded with no producer: the next open reads "paused" and play is silent).
+    @Test fun shutdownThatGivesUpWaitingUnloadsTheNativeSide() {
+        val nat = FakeNative()
+        val gate = CountDownLatch(1)
+        val a = FakeSource("a", 100000, gate = gate)
+        val t = make(nat, mapOf("a" to { a }))
+        load(t, "a")  // the thread is now stuck inside read()
+        t.shutdown(joinMs = 50)
+        assertEquals(log.toString(), listOf("play(false)", "unload"), log.takeLast(2))
+        assertEquals(0L, t.durationMs)
+        val logSize = log.size
+        gate.countDown()
+        waitFor("thread done") { a.closed }
+        Thread.sleep(50)
+        assertEquals(log.toString(), listOf("close(a)"), log.drop(logSize))
+        assertEquals(0, nat.pushed)
+        assertTrue(errors.isEmpty())
+    }
+
+    // Finding 3: an audio block stored its tail between the handover and the producer's next
+    // freeFrames(). Paused, the tail never moves again: the guard must not wait for a second store.
+    @Test fun tailStoredRightAfterTheHandoverReleasesTheGuard() {
+        val nat = FakeNative(running = true, handoverLag = 40)
+        nat.st = 1  // paused
+        val src = FakeSource("a", 2_000_000)
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a")
+        waitFor("whole ring filled") { nat.freeFrames() < MrTransport.CHUNK_FRAMES }
+        Thread.sleep(50)
+        val calls = nat.freeCalls
+        Thread.sleep(300)
+        assertTrue("polled ${nat.freeCalls - calls} times while paused", nat.freeCalls - calls <= 2)
+    }
+
+    // Finding 3: a guard that is still armed while paused must not keep the thread polling.
+    @Test fun armedGuardSleepsLongWhilePausedAndClearsOncePlaying() {
+        val nat = FakeNative(running = true)
+        nat.st = 1  // paused
+        val src = FakeSource("a", 2_000_000)
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a")
+        val cap = nat.capacity - MrTransport.SEEK_RESERVE_FRAMES
+        waitFor("guarded prefill") { nat.pushed > cap - MrTransport.CHUNK_FRAMES }
+        Thread.sleep(50)
+        val calls = nat.freeCalls
+        Thread.sleep(300)
+        assertTrue("polled ${nat.freeCalls - calls} times while paused", nat.freeCalls - calls <= 2)
+        assertTrue("pushed ${nat.pushed} > $cap", nat.pushed <= cap)
+        nat.st = MrTransport.STATE_PLAYING
+        nat.consumed = 1  // the first block after play stores a tail
+        t.wake()
+        val end = System.nanoTime() + (MrTransport.IDLE_MS / 2) * 1_000_000L
+        while (nat.pushed <= cap && System.nanoTime() < end) Thread.sleep(5)
+        assertTrue("reserve not filled after play", nat.pushed > cap)
+    }
+
+    // Finding 5: another transport took the native player over; this one's thread exits. Commands
+    // sent afterwards must be answered, not parked in a queue nobody reads.
+    @Test fun supersededThreadThatExitedStillAnswersCommands() {
+        val nat = FakeNative(capacity = 8192)
+        nat.st = MrTransport.STATE_PLAYING  // full ring: the thread looks at its generation every 20 ms
+        val a = FakeSource("a", 100000)
+        val tA = make(nat, mapOf("a" to { a }))
+        load(tA, "a")
+        val tB = make(nat, mapOf("b" to { FakeSource("b", 100000) }))
+        assertNull(load(tB, "b").error)
+        waitFor("a thread done") { a.closed }
+        Thread.sleep(50)  // past the thread's last look at its queue
+        assertEquals("closed", load(tA, "a").error)
+        val latch = CountDownLatch(1)
+        tA.unload { latch.countDown() }
+        assertTrue(latch.await(5, TimeUnit.SECONDS))
+        assertEquals(0L, tA.durationMs)
+        assertFalse(log.toString(), "unload" in log)
+    }
+
+    // Finding 5, the thread was idle (end of file) when it was superseded: the command that wakes it
+    // is answered "closed" and touches neither a decoder nor the new owner.
+    @Test fun supersededIdleThreadAnswersTheCommandThatWakesIt() {
+        val nat = FakeNative()
+        var opened = 0
+        val tA = make(nat, mapOf("a" to { opened++; FakeSource("a", 5000) }))
+        load(tA, "a")
+        waitFor("a end") { "end" in log }
+        val tB = make(nat, mapOf("b" to { FakeSource("b", 5000) }))
+        assertNull(load(tB, "b").error)
+        waitFor("b end") { log.count { it == "end" } == 2 }
+        val logSize = log.size
+        assertEquals("closed", load(tA, "a").error)
+        assertEquals("closed", load(tA, "a").error)
+        assertEquals(1, opened)
+        assertEquals(log.toString(), listOf("close(a)"), log.drop(logSize))
     }
 }

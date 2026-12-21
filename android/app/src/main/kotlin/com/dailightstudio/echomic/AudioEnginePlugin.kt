@@ -294,7 +294,7 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
                 if (mrState == 4 && lastMrState != 4) {
                     sink.success(mapOf("type" to "mr", "error" to "unsupportedRate"))
                 }
-                if (mrState != lastMrState) mr.onStateChange(mrState)
+                if (mrLazy.isInitialized()) mr.onPoll(mrState)  // every tick: MrPlayState needs each reading
                 lastMrState = mrState
                 // 녹음 상태 변화: native stops it on its own (cap, engine stop)
                 val recording = nativeIsRecording()
