@@ -30,6 +30,7 @@ class MrTransportTest {
         @Volatile var loaded = 0
         @Volatile var pos = 0L     // what the player says its position is: where the last seek put it
         @Volatile var first = -1L  // the frame of the file the ring got first after the last load / seek
+        @Volatile var ends = 0     // song ends the "audio thread" reached
         override fun load(fileRate: Int, durationMs: Long): Int {
             log += "load($fileRate,$durationMs)"
             pos = 0
@@ -61,7 +62,7 @@ class MrTransportTest {
         override fun markEnd() { log += "end" }
         override fun positionMs() = pos
         override fun state() = st
-        override fun endCount() = 0
+        override fun endCount() = ends
     }
 
     private inner class FakeSource(
@@ -76,22 +77,69 @@ class MrTransportTest {
         override val durationUs = (if (claimedFrames >= 0) claimedFrames else totalFrames) * 1_000_000L / sampleRate
         @Volatile var pos = 0
         @Volatile var closed = false
+        @Volatile var reads = 0L  // frames read so far
+
+        // The file as its extractor sees it: samples of [AU] frames, each with bytes of its own.
+        private val index = SampleIndex()
+        private var au = 0  // the sample the extractor is on
+        private var basisUs = 0L
+        private var basisAu = 0
+        private fun auTimeUs() = basisUs + (au - basisAu) * AU * 1_000_000L / sampleRate
+        private val cursor = object : SampleCursor {
+            // Like AOSP's MP3 extractor: the time is mapped onto the bytes in a straight line from the length the
+            // container claims (so a time below the claim always lands on audio, however little the file holds),
+            // and the sample it lands on is given the time that was asked for.
+            override fun seekTo(us: Long) {
+                au = ((us * totalFrames / durationUs).coerceIn(0L, totalFrames.toLong()) / AU).toInt()
+                basisUs = us
+                basisAu = au
+            }
+            override fun timeUs() = if (au.toLong() * AU >= totalFrames) -1L else auTimeUs()
+            override fun hash() = au * -1640531527
+            override fun advance() { au++ }
+        }
+
         override fun read(dst: FloatArray): Int {
             gate?.await(10, TimeUnit.SECONDS)
             if (failAt in 0..pos) throw java.io.IOException("boom")
             val n = minOf(dst.size / 2, totalFrames - pos).coerceAtLeast(0)
             for (i in 0 until n) dst[2 * i] = (pos + i).toFloat()  // the audio is its own frame number
             pos += n
+            reads += n
+            while (au.toLong() * AU < pos) {  // the samples that audio came from went to the codec
+                index.fed(cursor.hash(), auTimeUs())
+                au++
+            }
             return n
         }
 
-        // Like AOSP's MP3 extractor: the time is mapped onto the bytes in a straight line from the length the
-        // container claims. So a time below the claim always lands on audio, however little the file holds.
         override fun seekTo(us: Long) {
             log += "seekTo($us)"
+            cursor.seekTo(us)
             pos = (us * totalFrames / durationUs).coerceIn(0L, totalFrames.toLong()).toInt()
+            if (us == 0L) index.atStart() else index.lost()
+        }
+
+        // As PcmDecoder does it. The audio that follows is that of the sample the extractor is on, whatever the
+        // index takes that sample for.
+        override fun resumeAt(frame: Long): Long {
+            val at = index.resume(cursor, frame, sampleRate)
+            if (at == SampleIndex.NOT_KNOWN) return -1
+            if (at < 0) {
+                seekTo(0)
+                return 0
+            }
+            pos = au * AU + SampleIndex.warmFrames(sampleRate).toInt()
+            return at
         }
         override fun close() { closed = true; log += "close($name)" }
+    }
+
+    /** The decode thread has stopped reading: the ring has no room for another chunk. */
+    private fun full(nat: FakeNative) = nat.capacity - nat.pushed < MrTransport.CHUNK_FRAMES
+
+    private companion object {
+        const val AU = 1152  // frames in a sample of the fake file (an MP3 frame)
     }
 
     private val errors = Collections.synchronizedList(mutableListOf<String>())
@@ -221,10 +269,50 @@ class MrTransportTest {
         waitFor("end again") { log.count { it == "end" } == 2 }
         assertEquals(4 * sr, nat.pushed)
         assertEquals(10L * sr, seekLandsAt(t, nat, 10_000))
-        // Both targets were behind the decoder (it was at the end): from the start of the file, the one place
-        // every seek map agrees on. The extractor is never asked for a time.
-        assertEquals(listOf("seekTo(0)", "seekTo(0)"), logged().filter { it.startsWith("seekTo") })
+        // Both targets were behind the decoder (it was at the end), in a part of the file it had read: from a
+        // checkpoint, found by what the file holds there. Never by the time the extractor gives a place.
+        assertEquals(emptyList<String>(), logged().filter { it.startsWith("seekTo") })
         assertEquals(listOf(66_000L), durations.toList())
+    }
+
+    // Round 7, item 1. A seek by decoding read the file from the start for every target behind the decoder, and
+    // the decoder is ahead of the position by what the ring holds (2.97 s): 10 minutes, the container 0.5 s off,
+    // a seek to 9:00 read 539 s, a step of +1 s read 541 s again, -5 s 535 s; silent all the while.
+    @Test fun aSeekByDecodingStartsFromACheckpointInWhatWasReadBefore() {
+        val sr = 44100
+        val nat = FakeNative()  // the real ring: the decoder runs 2.97 s ahead
+        val src = FakeSource("a", 600 * sr, claimedFrames = 600 * sr + sr / 2)
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a", 600_000, decoded = true)
+        // The first pass: nothing was read yet, so this one decodes its way there.
+        assertEquals(570L * sr, seekLandsAt(t, nat, 570_000))
+        for (ms in listOf(540_000L, 541_000L, 536_000L, 60_000L, 540_000L)) {
+            waitFor("a full ring") { full(nat) }
+            val before = src.reads
+            assertEquals(ms * sr / 1000, seekLandsAt(t, nat, ms))
+            waitFor("a full ring") { full(nat) }
+            val dropped = src.reads - before - nat.pushed
+            assertTrue("the seek to $ms read and dropped $dropped frames", dropped < 6 * sr)
+        }
+        assertEquals(emptyList<String>(), logged().filter { it.startsWith("seekTo") })
+        assertTrue(errors.isEmpty())
+    }
+
+    // A target in a part of the file that was not read yet has no checkpoint: forward from where the decoder is.
+    @Test fun aSeekByDecodingPastWhatWasReadGoesOnFromWhereTheDecoderIs() {
+        val sr = 44100
+        val nat = FakeNative()
+        val src = FakeSource("a", 600 * sr, claimedFrames = 600 * sr + sr / 2)
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a", 600_000, decoded = true)
+        assertEquals(300L * sr, seekLandsAt(t, nat, 300_000))
+        waitFor("a full ring") { full(nat) }
+        val before = src.reads
+        assertEquals(400L * sr, seekLandsAt(t, nat, 400_000))
+        waitFor("a full ring") { full(nat) }
+        // The ring was full at 300 s: 100 s further (give or take the chunk the ring had no room for), none twice.
+        assertTrue("${src.reads - before}", Math.abs(src.reads - before - 100L * sr) < MrTransport.CHUNK_FRAMES)
+        assertEquals(emptyList<String>(), logged().filter { it.startsWith("seekTo") })
     }
 
     // A target ahead of the decoder is reached from where the decoder is.
@@ -237,7 +325,8 @@ class MrTransportTest {
         assertEquals(30L * sr, seekLandsAt(t, nat, 30_000))
         assertEquals(60L * sr, seekLandsAt(t, nat, 60_000))
         assertEquals(emptyList<String>(), logged().filter { it.startsWith("seekTo") })
-        assertEquals(5L * sr, seekLandsAt(t, nat, 5_000))
+        // Behind the decoder, and too near the start for a checkpoint to save anything: from 0.
+        assertEquals(1L * sr, seekLandsAt(t, nat, 1_000))
         assertEquals(listOf("seekTo(0)"), logged().filter { it.startsWith("seekTo") })
     }
 
@@ -390,11 +479,34 @@ class MrTransportTest {
         load(t, "a")
         t.seek(40_000)
         waitFor("seek") { "beginSeek(40000)" in log }
+        nat.ends++  // the audio thread played on from that seek to the end
         nat.st = MrTransport.STATE_ENDED
         t.setDuration("a", 26_000)
         Thread.sleep(80)
         assertEquals(26_000L, t.durationMs)
         assertEquals(1, seeks())
+    }
+
+    // Round 7, item 2. The native state still reads "ended" after a seek, until an audio block has run: a length
+    // that came in between took the song for ended and left the seek where the container's map had put it.
+    @Test fun aSeekMadeAfterTheEndIsMadeAgainWhenTheLengthComes() {
+        val sr = 44100
+        val nat = FakeNative(capacity = 8192)
+        val src = FakeSource("a", 26 * sr, claimedFrames = 52 * sr)
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a")
+        assertEquals(20L * sr, seekLandsAt(t, nat, 40_000))  // by the extractor: the transport cannot count now
+        nat.capacity = 1 shl 21
+        t.wake()
+        waitFor("end") { "end" in log }
+        nat.ends++  // the song ends
+        nat.st = MrTransport.STATE_ENDED
+        assertEquals(10L * sr, seekLandsAt(t, nat, 20_000))  // 20 s of 52 = 10 s of the 26 the file holds
+        // No audio block has run since that seek: the player still says "ended".
+        val before = seeks()
+        t.setDuration("a", 26_000)
+        assertEquals(20L * sr, landing(nat, before))  // the next play starts on 20 s of the audio
+        assertEquals(2, logged().count { it == "beginSeek(20000)" })
     }
 
     // The peaks pass decodes the whole file too, and usually gets to the end first.

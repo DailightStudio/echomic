@@ -18,6 +18,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 
+import 'mp3_util.dart';
 import 'wav_util.dart';
 
 const String _m4aFixture = String.fromEnvironment('M4A_FIXTURE');
@@ -888,6 +889,93 @@ void main() {
       expect(s.positionMs - 66063, inInclusiveRange(-100, 100));
       expect(s.state, MrPlayState.paused, reason: 'the end of the audio is not an error');
       expect(t.positionMs, inInclusiveRange(900, 1000));
+    }, timeout: _long);
+
+    // Waveform round 7, item 4. Where a seek lands, told by the audio (the position the player reports is the one
+    // it was asked for). The file is VBR, 64 kbps then 128, and its header says twice its length: a seek that maps
+    // the time onto the bytes in a straight line, or by that header, lands seconds away. Each second of it has a
+    // level of its own, 1.5 dB above the one before.
+    test('a seek in an MP3 whose header overstates its length lands on that time of the audio', () async {
+      const audio = MethodChannel('com.dailightstudio.echomic/audio');
+      _mrDir.createSync(recursive: true);
+      final f = writeMp3('${_mrDir.path}/mr_marker.mp3', markerFrames(1000), claimed: 2000);
+      files.add(f);
+      final mr = MrPlayer.instance;
+      final r = await ask({'path': f.path, 'count': 160});
+      expect(r['error'], isNull, reason: '$r');
+      expect((r['durationMs'] as int) - 26122, inInclusiveRange(-100, 100));
+      final loaded = await mr.load(f.path);
+      expect(loaded.error, isNull);
+      await mr.setDuration(f.path, r['durationMs'] as int);
+      await lengthSettles(26122);
+
+      /// The peak of the first audio the player's buffer got after a seek to [ms]; -1: none within 10 s.
+      Future<double> peakAt(int ms) async {
+        await mr.seek(ms);
+        final sw = Stopwatch()..start();
+        while (sw.elapsedMilliseconds < 10000) {
+          final s = (await audio.invokeMethod<Map<Object?, Object?>>('mrState'))!;
+          final peak = (s['firstPeak'] as num?)?.toDouble() ?? -1;
+          if (((s['positionMs'] as num).toInt() - ms).abs() <= 100 && peak > 0) return peak;
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        return -1;
+      }
+
+      // second 0 is second 0 wherever in it a seek lands
+      final base = await peakAt(400);
+      // forward, into the 128 kbps half, back, and near the end; .4: the first chunk stays inside the second
+      const targets = [5400, 20400, 10400, 25400, 13400, 1400];
+      final landed = <double>[];
+      for (final ms in targets) {
+        final p = await peakAt(ms);
+        landed.add(p > 0 && base > 0 ? 4 * math.log(p / base) / math.ln2 : double.nan);
+      }
+      await mr.unload();
+      print('RESULT mr marker: load=${loaded.durationMs} peaks=${r['durationMs']} base=$base '
+          'seeks to $targets land on the audio of second ${[for (final s in landed) s.toStringAsFixed(2)]}');
+      expect(base, greaterThan(0), reason: 'no audio after the seek to 400 ms');
+      for (var i = 0; i < targets.length; i++) {
+        expect((landed[i] - targets[i] ~/ 1000).abs(), lessThan(0.6),
+            reason: 'the seek to ${targets[i]} ms landed on the audio of second ${landed[i]}');
+      }
+    }, timeout: _long);
+
+    // Waveform round 7, item 3. Frames in the middle of a file that cannot be decoded are not its end: what was
+    // read up to them is shown, and is not stored as the length of the file. (Or the decoder steps over them:
+    // then the file is whole.) What must not be is a file cut there and stored as complete.
+    test('an MP3 with frames that cannot be decoded in its middle is not stored as ending there', () async {
+      _mrDir.createSync(recursive: true);
+      final rnd = math.Random(7);
+      final kinds = <String, Uint8List Function()>{
+        'zeros': () => Uint8List(417),
+        'ones': () => Uint8List(417)..fillRange(0, 417, 0xFF),
+        'noise': () => Uint8List.fromList([for (var i = 0; i < 417; i++) rnd.nextInt(256)]),
+        // a frame header as the others have, and behind it nothing a frame can hold
+        'bad_frame': () => Uint8List(417)
+          ..fillRange(0, 417, 0xFF)
+          ..setAll(0, [0xFF, 0xFB, 0x90, 0xC4]),
+        // an MPEG2 header (22.05 kHz) in an MPEG1 44.1 kHz file
+        'another_format': () => Uint8List(417)..setAll(0, [0xFF, 0xF3, 0x90, 0xC4]),
+      };
+      for (final k in kinds.entries) {
+        final f = writeMp3(
+            '${_mrDir.path}/peaks_bad_${k.key}.mp3',
+            [for (var i = 0; i < 1000; i++) i >= 500 && i < 510 ? k.value() : mp3Frame(gain: 190)],
+            claimed: 1000);
+        files.add(f);
+        final r = await ask({'path': f.path, 'count': 160});
+        final again = await ask({'path': f.path, 'count': 160});
+        print('RESULT peaks bad middle (${k.key}): ${r['error'] ?? r['durationMs']} complete=${r['complete']} '
+            'again cached=${again['cached']}');
+        expect(r['error'], isNull, reason: '${k.key}: $r');
+        if (r['complete'] == true) {
+          expect(r['durationMs'] as int, greaterThan(25000),
+              reason: '${k.key}: cut at the bad frames (13.1 s) and stored as the whole file');
+        } else {
+          expect(again['cached'], isFalse, reason: k.key);
+        }
+      }
     }, timeout: _long);
 
     test('a float WAV with inf and NaN samples gives finite peaks, no crash', () async {

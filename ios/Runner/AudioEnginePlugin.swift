@@ -412,6 +412,7 @@ final class MrTransport {
     // Frames still to read and drop before the decoder is at the seek target `skipTo` (see doSeek).
     private var skipLeft: Int64 = 0
     private var skipTo: Int64 = 0
+    private var endsAtSeek = 0  // mr_end_count when the position was last set (load, seek)
     private var readBuf: AVAudioPCMBuffer?
     private var mono = [Float](repeating: 0, count: MrTransport.chunkFrames)
     private var fileRate = 0
@@ -428,6 +429,19 @@ final class MrTransport {
     private var guardOn = false
     private var guardLimit = 0
     private var guardPushed = 0
+
+    #if DEBUG
+    // For the simulator tests: the peak of the first chunk the ring was given after the last load or seek (-1
+    // until there is one). It tells where a seek landed by the audio, not by the position the player reports.
+    private var _firstPeak: Float = -1  // under durLock
+    var firstPeak: Float {
+        durLock.lock(); defer { durLock.unlock() }
+        return _firstPeak
+    }
+    private func setFirstPeak(_ v: Float) {
+        durLock.lock(); _firstPeak = v; durLock.unlock()
+    }
+    #endif
 
     /// `onDuration(ms)` (on the queue): the decoded length of the loaded file, found at its end.
     init(mr: OpaquePointer, isRunning: @escaping () -> Bool, onDuration: @escaping (Int64) -> Void,
@@ -479,9 +493,10 @@ final class MrTransport {
             endKnown = true
             setDuration(ms)
             // A position past the new end (a seek made while the container's longer length was the limit) is
-            // brought back to it, here and nowhere else. A player that ended stays ended.
+            // brought back to it, here and nowhere else. A player that ended since the position was set stays
+            // ended. (Its state does not tell: it still reads "ended" after a seek, until an audio block has run.)
             let pos = mr_position_ms(mr)
-            if pos > ms && mr_state(mr) != MrPlayState.stateEnded {
+            if pos > ms && Int(mr_end_count(mr)) == endsAtSeek {
                 doSeek(pos)  // clamps to the new length
                 reschedule(after: 0)
             }
@@ -579,12 +594,16 @@ final class MrTransport {
         let freeBefore = Int(mr_free_frames(mr))
         // A length a whole decode counted is the length; without one, what the container says is all there is.
         let known = decodedMs > 0
+        #if DEBUG
+        setFirstPeak(-1)
+        #endif
         let rc = mr_load(mr, Int32(rate), known ? decodedMs * Int64(rate) / 1000 : f.length)
         if rc != 0 {
             mr_unload(mr)
             return LoadResult(error: rc == 1 ? "unsupportedRate" : "unreadable")
         }
         armGuard(freeBefore: freeBefore)
+        endsAtSeek = Int(mr_end_count(mr))
         file = f
         fileURL = url
         counted = 0
@@ -625,7 +644,11 @@ final class MrTransport {
 
     private func beginSeek(_ frame: Int64) {
         let freeBefore = Int(mr_free_frames(mr))
+        #if DEBUG
+        setFirstPeak(-1)
+        #endif
         mr_begin_seek(mr, frame)
+        endsAtSeek = Int(mr_end_count(mr))  // the ends counted up to here are not ends of what follows
         armGuard(freeBefore: freeBefore)
     }
 
@@ -688,6 +711,9 @@ final class MrTransport {
                 if counted >= 0 { counted += Int64(got) }
                 pendOff = 0
                 pendFrames = got
+                #if DEBUG
+                if firstPeak < 0 { setFirstPeak(mono[0..<got].reduce(0) { max($0, abs($1)) }) }
+                #endif
             }
             let off = pendOff
             let frames = pendFrames
@@ -810,11 +836,17 @@ final class MrController {
             mr_set_volume(engine.mr, Float((args?["v"] as? NSNumber)?.doubleValue ?? 1.0))
             result(nil)
         case "mrState":
-            result([
+            let state: [String: Any] = [
                 "state": Int(mr_state(engine.mr)),
                 "positionMs": Int(mr_position_ms(engine.mr)),
                 "durationMs": Int(transport.durationMs),
-            ])
+            ]
+            #if DEBUG
+            // simulator tests only (see MrTransport)
+            result(state.merging(["firstPeak": Double(transport.firstPeak)]) { $1 })
+            #else
+            result(state)
+            #endif
         default:
             return false
         }
@@ -1935,21 +1967,27 @@ enum AudioChunk {
                 }
                 try probe.read(into: buffer, frameCount: AVAudioFrameCount(frames))
             } catch {
-                return position < probe.length && audioAfter(position, in: probe, into: buffer, frames: frames)
-                    ? .failed : .end
+                return position < probe.length
+                    && audioAfter(position, of: url, like: probe, into: buffer, frames: frames) ? .failed : .end
             }
             return buffer.frameLength > 0 ? .failed : .end
         }
     }
 
-    /// Whether `probe` gives audio anywhere between `position` and its `length`: looked for at doubling distances,
-    /// so a few reads whatever the size of the file.
-    private static func audioAfter(_ position: Int64, in probe: AVAudioFile, into buffer: AVAudioPCMBuffer,
-                                   frames: Int) -> Bool {
+    /// Whether the file gives audio anywhere between `position` and its `length`: looked for at doubling distances,
+    /// so a few reads whatever the size of the file. Each on a handle of its own, opened like `probe`: `probe`
+    /// has just thrown, and a handle that threw is not asked again (what it answers from then on may be about
+    /// itself, not about the file: audio further on would be missed and the spot stored as the end of the file).
+    /// A file that cannot be opened again is not known to end here either.
+    private static func audioAfter(_ position: Int64, of url: URL, like probe: AVAudioFile,
+                                   into buffer: AVAudioPCMBuffer, frames: Int) -> Bool {
         var step = Int64(max(frames, 1))
         while position + step < probe.length {
-            probe.framePosition = position + step
-            if (try? probe.read(into: buffer, frameCount: AVAudioFrameCount(frames))) != nil, buffer.frameLength > 0 {
+            guard let fresh = try? AVAudioFile(forReading: url, commonFormat: probe.processingFormat.commonFormat,
+                                               interleaved: probe.processingFormat.isInterleaved),
+                  fresh.processingFormat == buffer.format else { return true }
+            fresh.framePosition = min(position + step, fresh.length)
+            if (try? fresh.read(into: buffer, frameCount: AVAudioFrameCount(frames))) != nil, buffer.frameLength > 0 {
                 return true
             }
             step *= 2

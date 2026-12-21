@@ -21,6 +21,14 @@ interface PcmSource : AutoCloseable {
     fun read(dst: FloatArray): Int
 
     fun seekTo(us: Long)
+
+    /**
+     * For a seek by decoding (see [MrTransport]): puts the decoder on a frame it has read before in order from
+     * the start, a few seconds before [frame] at most, found by the bytes of the file and not by the container's
+     * timeline ([SampleIndex]). Returns that frame, counted from the start of the file: the next [read] starts
+     * there. 0 when it went back to the start instead. -1, and nothing was moved, when it knows no such place.
+     */
+    fun resumeAt(frame: Long): Long = -1
 }
 
 /**
@@ -65,6 +73,21 @@ class PcmDecoder private constructor(attach: (MediaExtractor) -> Unit) : PcmSour
     private var seekTargetUs = -1L
     private var skipFrames = 0L
 
+    // After resumeAt: the frame (counted from the start of the file) to hand out first.
+    private var resumeFrame = -1L
+    private var maxInput = 0
+    private var scratch: ByteBuffer? = null
+    private val index = SampleIndex()
+    private val cursor = object : SampleCursor {
+        override fun seekTo(us: Long) = extractor.seekTo(us, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        override fun timeUs() = extractor.sampleTime
+        override fun hash(): Int {
+            val b = scratch ?: ByteBuffer.allocateDirect(maxOf(maxInput, 1 shl 16)).also { scratch = it }
+            return SampleIndex.hashOf(b, maxOf(extractor.readSampleData(b, 0), 0))
+        }
+        override fun advance() { extractor.advance() }
+    }
+
     init {
         try {
             open(attach)
@@ -91,6 +114,9 @@ class PcmDecoder private constructor(attach: (MediaExtractor) -> Unit) : PcmSour
         if (mime == null || fmt == null) throw IOException("no audio track")
         if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
             durationUs = try { fmt.getLong(MediaFormat.KEY_DURATION) } catch (e: Exception) { 0L }
+        }
+        if (fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+            maxInput = try { fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) } catch (e: Exception) { 0 }
         }
         val c = MediaCodec.createDecoderByType(mime)
         codec = c
@@ -130,13 +156,38 @@ class PcmDecoder private constructor(attach: (MediaExtractor) -> Unit) : PcmSour
         val c = codec ?: throw IOException("closed")
         val t = maxOf(us, 0L)
         extractor.seekTo(t, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        if (t == 0L) index.atStart() else index.lost()
+        restart(c)
+        seekTargetUs = t
+    }
+
+    override fun resumeAt(frame: Long): Long {
+        val c = codec ?: throw IOException("closed")
+        val at = try {
+            index.resume(cursor, frame, sampleRate)
+        } catch (e: Exception) {
+            SampleIndex.LOST
+        }
+        if (at == SampleIndex.NOT_KNOWN) return -1
+        if (at < 0) {
+            seekTo(0)
+            return 0
+        }
+        restart(c)
+        resumeFrame = at
+        return at
+    }
+
+    // The extractor was moved: nothing the codec holds or has handed out counts any more.
+    private fun restart(c: MediaCodec) {
         // flush() invalidates every outstanding buffer index: drop the held one without releasing.
         curIdx = -1
         curBuf = null
         c.flush()
         inputDone = false
         outputDone = false
-        seekTargetUs = t
+        seekTargetUs = -1
+        resumeFrame = -1
         skipFrames = 0
     }
 
@@ -185,6 +236,10 @@ class PcmDecoder private constructor(attach: (MediaExtractor) -> Unit) : PcmSour
                         skipFrames = if (d > 0) d * sampleRate / 1_000_000L else 0L
                         seekTargetUs = -1
                     }
+                    if (resumeFrame >= 0) {
+                        skipFrames = maxOf(resumeFrame - SampleIndex.frameOf(info.presentationTimeUs, sampleRate), 0L)
+                        resumeFrame = -1
+                    }
                     if (skipFrames > 0) {
                         val drop = minOf(skipFrames, (info.size / bytesPerFrame).toLong())
                         buf.position(buf.position() + (drop * bytesPerFrame).toInt())
@@ -214,7 +269,8 @@ class PcmDecoder private constructor(attach: (MediaExtractor) -> Unit) : PcmSour
                 inputDone = true
                 return
             }
-            c.queueInputBuffer(i, 0, n, extractor.sampleTime, 0)
+            // The time is the extractor's, or after resumeAt that of the read from the start (see SampleIndex).
+            c.queueInputBuffer(i, 0, n, index.fed(SampleIndex.hashOf(buf, n), extractor.sampleTime), 0)
             extractor.advance()
         }
     }

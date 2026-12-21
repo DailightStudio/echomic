@@ -47,8 +47,11 @@ interface MrNative {
  * Seek: the extractor's seek is in the container's timeline. Once the decoded length is known and differs from
  * the container's by more than [DECODE_SEEK_MS], time T of the audio is not where the extractor puts T (52 s
  * claimed, 26 s held: a seek to 20 s lands on 10 s; 58 s claimed, 66 s held: nothing past 58 s can be reached).
- * Such a file is seeked by decoding: the frames up to the target are read and dropped, from where the decoder
- * is (from the start for a target behind it), one chunk per loop pass, so a later seek, load or unload ends it.
+ * Such a file is seeked by decoding: the frames up to the target are read and dropped, one chunk per loop pass,
+ * so a later seek, load or unload ends it. From where the decoder is, when the target is a little ahead of it;
+ * else from a place shortly before the target that the decoder has read before and finds again by the bytes of
+ * the file ([PcmSource.resumeAt]: its checkpoints), so only a part of the file that was never read is read from
+ * the start, once.
  *
  * Callbacks (`done`, [onDuration], [onError]) run on the decode thread; the caller marshals to its own thread.
  *
@@ -200,6 +203,7 @@ class MrTransport(
     private var endKnown = false  // [durationMs] is a decoded length, no longer the container's
     private var claimedMs = 0L    // what the container says (the timeline of the extractor's seek), 0 = nothing
     private var skipLeft = 0L     // a seek by decoding: frames still to read and drop before the target
+    private var endsAtSeek = 0    // [MrNative.endCount] when the position was last set (load, seek)
     private var eof = false
     private var backoff = false
     private var chunk = FloatArray(0)
@@ -311,10 +315,11 @@ class MrTransport(
                 durationMs = cmd.ms
                 // The position was set under the old length: it can be past the new end, and after a seek the
                 // decoder is where the container's timeline put it, not at that time of the audio. Seek again,
-                // to the same (clamped) position. Not at the end of the song: there is nothing to put right,
-                // and a seek would take the state back from "ended".
+                // to the same (clamped) position. Not when the song ended since the position was set: there is
+                // nothing to put right, and a seek would take the state back from "ended". (The native state
+                // does not tell: it still reads "ended" after a seek, until an audio block has run.)
                 val pos = n.positionMs()
-                if (n.state() != STATE_ENDED && (pos > cmd.ms || (counted < 0 && seeksByDecoding()))) doSeek(pos)
+                if (n.endCount() == endsAtSeek && (pos > cmd.ms || (counted < 0 && seeksByDecoding()))) doSeek(pos)
             }
             Wake -> {}
             Stop -> {
@@ -357,6 +362,7 @@ class MrTransport(
             return
         }
         armGuard(freeBefore)
+        endsAtSeek = n.endCount()
         source = src
         path = cmd.path
         counted = 0
@@ -391,7 +397,7 @@ class MrTransport(
             return
         }
         val freeBefore = n.freeFrames()
-        n.beginSeek(target)
+        beginSeek(target)
         armGuard(freeBefore)
         pendOff = 0
         pendFrames = 0
@@ -402,19 +408,34 @@ class MrTransport(
             return
         }
         // The player has the position already (above); the decoder gets there in [pump], chunk by chunk.
-        // Forward from where it is; only a target behind it (or a decoder an extractor seek left at an unknown
-        // frame) starts over from 0, the one place every seek map agrees on.
+        // Forward from where it is, when the target is a little ahead. A target behind it (the decoder is ahead
+        // of the position by what the ring holds, so that is any step back and most short steps forward), far
+        // ahead, or a decoder an extractor seek left at an unknown frame: from a checkpoint shortly before the
+        // target. Without one, a target ahead is still reached from where the decoder is, the rest from 0, the
+        // one place every seek map agrees on.
         val want = target * src.sampleRate / 1000
-        if (counted < 0 || counted > want) {
+        val behind = counted < 0 || counted > want
+        if (behind || want - counted > RESUME_S * src.sampleRate) {
             try {
-                src.seekTo(0)
+                val at = src.resumeAt(want)
+                if (at in 0..want) {
+                    counted = at
+                } else if (behind || at >= 0) {
+                    src.seekTo(0)
+                    counted = 0
+                }
             } catch (e: Exception) {
                 fail()
                 return
             }
-            counted = 0
         }
         skipLeft = want - counted
+    }
+
+    /** Sets the player's position. The ends it counted up to here are not ends of what follows. */
+    private fun beginSeek(ms: Long) {
+        n.beginSeek(ms)
+        endsAtSeek = n.endCount()
     }
 
     // One chunk: decode (unless a previous partial push is pending) and push.
@@ -427,7 +448,7 @@ class MrTransport(
                 if (got <= 0) {
                     if (skipLeft > 0) {  // the audio ended before the seek target: the position is where it ended
                         skipLeft = 0
-                        n.beginSeek(counted * 1000 / src.sampleRate)
+                        beginSeek(counted * 1000 / src.sampleRate)
                     }
                     // The whole file went through the decoder, start to end: that count is its length.
                     if (counted > 0 && !endKnown) {
@@ -493,6 +514,9 @@ class MrTransport(
 
         /** Decoded and container length further apart than this: seek by decoding (see the class doc). */
         internal const val DECODE_SEEK_MS = 300L
+
+        /** A seek by decoding to a target further ahead of the decoder than this looks for a checkpoint first. */
+        internal const val RESUME_S = 5L
 
         /**
          * Frames to keep unwritten after a load/seek while a block may still be in flight: one block
