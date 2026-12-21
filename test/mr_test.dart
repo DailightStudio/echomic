@@ -31,13 +31,17 @@ const _wakelock =
     'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle';
 
 MrFile _file(String name,
-        {String title = 'Song', int durationMs = 60000, int bytes = 10}) =>
+        {String title = 'Song',
+        int durationMs = 60000,
+        int bytes = 10,
+        bool decoded = false}) =>
     MrFile(
         id: name,
         file: '/mr/$name',
         title: title,
         durationMs: durationMs,
-        bytes: bytes);
+        bytes: bytes,
+        decoded: decoded);
 
 Map<String, Object> _nativeMap(MrFile f) => {
       'id': f.id,
@@ -45,6 +49,7 @@ Map<String, Object> _nativeMap(MrFile f) => {
       'title': f.title,
       'durationMs': f.durationMs,
       'bytes': f.bytes,
+      if (f.decoded) 'decoded': true,
     };
 
 const _noReply = Object();
@@ -85,6 +90,34 @@ void main() {
       await again.load();
       expect([for (final i in again.items) i.title], ['A', 'B']);
       expect(again.items.first.durationMs, 60000);
+    });
+
+    // Waveform round 6, item 2: the flag that says "this length was decoded" is stored with it.
+    test('a decoded length keeps its mark through a reload and a lost index',
+        () async {
+      final lib = MrLibrary();
+      await lib.add(_file('a.mp3', durationMs: 52244));
+      expect(lib.items.single.decoded, isFalse, reason: "the container's");
+      expect(await lib.setDuration('/mr/a.mp3', 26122, decoded: true), isTrue);
+      expect(await lib.setDuration('/mr/a.mp3', 26122, decoded: true), isFalse);
+      expect(lib.find('/mr/a.mp3')!.decoded, isTrue);
+      expect(lib.find('/mr/zz.mp3'), isNull);
+
+      final again = MrLibrary();
+      await again.load();
+      expect(again.items.single.durationMs, 26122);
+      expect(again.items.single.decoded, isTrue);
+
+      // The index is gone: the sidecar's copy of the length comes back with its mark.
+      SharedPreferences.setMockInitialValues({});
+      final fresh = MrLibrary();
+      await fresh.load();
+      await fresh.reconcile([
+        _file('a.mp3', durationMs: 26122, decoded: true),
+        _file('b.mp3', durationMs: 9000),
+      ]);
+      expect(fresh.find('/mr/a.mp3')!.decoded, isTrue);
+      expect(fresh.find('/mr/b.mp3')!.decoded, isFalse);
     });
 
     test('adding a file twice keeps one entry', () async {
@@ -218,6 +251,7 @@ void main() {
         return [for (final f in nativeFiles) _nativeMap(f)];
       }
       if (call.method == 'delete') return true;
+      if (call.method == 'setDuration') return true;
       return null;
     });
     messenger.setMockMethodCallHandler(_peaksCh, (call) {
@@ -511,6 +545,96 @@ void main() {
           final again = MrLibrary();
           await again.load();
           expect(again.items.single.durationMs, 26122);
+          expect(again.items.single.decoded, isTrue);
+          c.dispose();
+        });
+
+        // Round 6, item 2: the next load answered with the container's 52 s again, and the card showed it
+        // until the file had been decoded once more.
+        test('a stored decoded length is the length from the load on',
+            () async {
+          // a native side that still answers with the container's: the card does not go by it
+          mrLoadReply = () async => {'durationMs': 52244};
+          nativeFiles = [_file('a.mp3', durationMs: 26122, decoded: true)];
+          final c = MrController(peaks: PeaksClient())..onMessage = (_) {};
+          await c.init();
+          await c.load(c.library.items.single);
+          expect(told(audioCalls, 'mrLoad'), [
+            {'path': '/mr/a.mp3', 'durationMs': 26122, 'decoded': true}
+          ]);
+          expect(c.durationMs, 26122);
+          await c.seek(40000);
+          expect(told(audioCalls, 'mrSeek').last, {'ms': 26122});
+          c.dispose();
+        });
+
+        test('a length the import stored is not sent as decoded', () async {
+          mrLoadReply = () async => {'durationMs': 52244};
+          nativeFiles = [_file('a.mp3', durationMs: 50000)];
+          final c = MrController(peaks: PeaksClient())..onMessage = (_) {};
+          await c.init();
+          await c.load(c.library.items.single);
+          expect(told(audioCalls, 'mrLoad'), [
+            {'path': '/mr/a.mp3', 'durationMs': 50000}
+          ]);
+          expect(c.durationMs, 52244);
+          c.dispose();
+        });
+
+        test('once counted, the same list entry loads with the decoded length',
+            () async {
+          mrLoadReply = () async => {'durationMs': 52244};
+          peaksReply = (_) async => {...reply(), 'durationMs': 26122};
+          nativeFiles = [_file('a.mp3', durationMs: 52244)];
+          final c = MrController(peaks: PeaksClient())..onMessage = (_) {};
+          await c.init();
+          final tile = c.library.items.single; // what a list row holds
+          await c.load(tile);
+          await settle();
+          await settle();
+          expect(c.durationMs, 26122);
+          await c.load(tile);
+          expect(told(audioCalls, 'mrLoad').last,
+              {'path': '/mr/a.mp3', 'durationMs': 26122, 'decoded': true});
+          expect(c.durationMs, 26122);
+          c.dispose();
+        });
+
+        // Round 6, item 9: the list had the length, so the sidecar write that failed was never made again.
+        test('a sidecar write that failed is made again at the next count',
+            () async {
+          var ok = false;
+          importReply =
+              (call) async => call.method == 'setDuration' ? ok : _noReply;
+          nativeFiles = [_file('a.mp3', durationMs: 90000)];
+          final c = MrController(peaks: PeaksClient())..onMessage = (_) {};
+          await c.init();
+          await c.load(c.library.items.single);
+          c.onMrEvent({'type': 'mr', 'durationMs': 66000});
+          await settle();
+          expect(told(importCalls, 'setDuration'), hasLength(1));
+          expect(c.library.items.single.durationMs, 66000,
+              reason: 'the list has the length');
+          expect(c.library.items.single.decoded, isFalse,
+              reason: 'not marked: the sidecar does not have it');
+          // the app is restarted; the song is loaded and counted again
+          final next = MrController(peaks: PeaksClient())..onMessage = (_) {};
+          await next.init();
+          await next.load(next.library.items.single);
+          expect(told(audioCalls, 'mrLoad').last,
+              {'path': '/mr/a.mp3', 'durationMs': 66000});
+          ok = true;
+          next.onMrEvent({'type': 'mr', 'durationMs': 66000});
+          await settle();
+          expect(told(importCalls, 'setDuration'), [
+            {'file': '/mr/a.mp3', 'durationMs': 66000},
+            {'file': '/mr/a.mp3', 'durationMs': 66000},
+          ]);
+          expect(next.library.items.single.decoded, isTrue);
+          next.onMrEvent({'type': 'mr', 'durationMs': 66000});
+          await settle();
+          expect(told(importCalls, 'setDuration'), hasLength(2));
+          next.dispose();
           c.dispose();
         });
 

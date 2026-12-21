@@ -9,13 +9,14 @@ import java.io.File
 
 /**
  * Dart-facing MR transport on the audio channel (plan_grow_109 M4), kept out of AudioEnginePlugin:
- * `mrSupported`, `mrLoad {path, durationMs?}`, `mrUnload`, `mrPlay`, `mrPause`, `mrSeek {ms}`,
+ * `mrSupported`, `mrLoad {path, durationMs?, decoded?}`, `mrUnload`, `mrPlay`, `mrPause`, `mrSeek {ms}`,
  * `mrVolume {v}`, `mrState`, `mrDuration {path, ms}`. [emit] delivers an event on the plugin's event sink
  * (main thread).
  *
  * The `durationMs` of the `mrLoad` reply is the container's, an estimate. The length is what a whole decode
  * counts: Dart hands over the one of the peaks pass (`mrDuration`), or the transport played the file from its
- * start to its end and says so (`{type: mr, durationMs}`), whichever is first.
+ * start to its end and says so (`{type: mr, durationMs}`), whichever is first. Dart stores it with the song and
+ * gives it back at the next `mrLoad` (`decoded: true`): the reply then carries that length.
  * Everything except the decode thread's callbacks runs on the main thread.
  */
 class MrController(
@@ -149,9 +150,10 @@ class MrController(
             return
         }
         val hint = call.argument<Number>("durationMs")?.toLong() ?: 0L
+        val decoded = call.argument<Boolean>("decoded") == true
         // The decoder opens the checked canonical file (no symlink swap after the check); recording
         // is re-checked on the decode thread.
-        transport.load(canonical.path, hint, { !isRecording() }) { r ->
+        transport.load(canonical.path, hint, { !isRecording() }, decoded) { r ->
             main.post {
                 onLoadResult(r)
                 result.success(

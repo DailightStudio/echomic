@@ -121,6 +121,22 @@ void main() {
     final l = await MrImport.instance.list();
     expect(l!.single.title, 'Kept');
     expect(l.single.durationMs, 180000);
+    expect(l.single.decoded, isFalse, reason: "the import's length");
+  });
+
+  // Waveform round 6, item 2: the sidecar says whether its length was decoded.
+  test('list returns whether the stored length was decoded', () async {
+    mock((c) async => [
+          {
+            'id': 'a',
+            'file': '/x/a.mp3',
+            'title': 'Kept',
+            'durationMs': 26122,
+            'decoded': true,
+            'bytes': 9,
+          }
+        ]);
+    expect((await MrImport.instance.list())!.single.decoded, isTrue);
   });
 
   test('setDuration sends the file and its decoded length', () async {

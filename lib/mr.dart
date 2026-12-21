@@ -78,6 +78,7 @@ class MrItem {
     required this.addedAt,
     required this.lastUsedAt,
     this.bytes = 0,
+    this.decoded = false,
   });
 
   final String file;
@@ -87,13 +88,20 @@ class MrItem {
   final int lastUsedAt;
   final int bytes;
 
-  MrItem copyWith({String? file, int? lastUsedAt, int? durationMs}) => MrItem(
+  /// [durationMs] was counted by a whole decode and the import's sidecar has it too: it is the length, and a
+  /// load is told so. False: it is what the container said at import, an estimate.
+  final bool decoded;
+
+  MrItem copyWith(
+          {String? file, int? lastUsedAt, int? durationMs, bool? decoded}) =>
+      MrItem(
         file: file ?? this.file,
         title: title,
         durationMs: durationMs ?? this.durationMs,
         addedAt: addedAt,
         lastUsedAt: lastUsedAt ?? this.lastUsedAt,
         bytes: bytes,
+        decoded: decoded ?? this.decoded,
       );
 
   Map<String, Object> toJson() => {
@@ -103,6 +111,7 @@ class MrItem {
         'addedAt': addedAt,
         'lastUsedAt': lastUsedAt,
         'bytes': bytes,
+        'decoded': decoded,
       };
 
   static MrItem? fromJson(Object? raw) {
@@ -117,6 +126,7 @@ class MrItem {
       addedAt: n('addedAt'),
       lastUsedAt: n('lastUsedAt'),
       bytes: n('bytes'),
+      decoded: raw['decoded'] == true,
     );
   }
 }
@@ -205,6 +215,7 @@ class MrLibrary {
         addedAt: now,
         lastUsedAt: now,
         bytes: f.bytes,
+        decoded: f.decoded,
       );
 
   /// Adds (or refreshes) an imported file and marks it as just used.
@@ -231,11 +242,22 @@ class MrLibrary {
     await _save();
   }
 
-  /// Replaces the length the import stored (the container's estimate) with the decoded one. True if it changed.
-  Future<bool> setDuration(String file, int ms) async {
+  /// The entry of [file] as it is stored now (an [MrItem] a caller holds can be older than its length).
+  MrItem? find(String file) {
+    for (final e in _items) {
+      if (e.file == file) return e;
+    }
+    return null;
+  }
+
+  /// Replaces the length the import stored (the container's estimate) with the one a whole decode counted.
+  /// [decoded]: the sidecar has it too (see [MrItem.decoded]). True if anything changed.
+  Future<bool> setDuration(String file, int ms, {required bool decoded}) async {
     final i = _items.indexWhere((e) => e.file == file);
-    if (i < 0 || ms <= 0 || _items[i].durationMs == ms) return false;
-    _items[i] = _items[i].copyWith(durationMs: ms);
+    if (i < 0 || ms <= 0) return false;
+    final it = _items[i];
+    if (it.durationMs == ms && it.decoded == decoded) return false;
+    _items[i] = it.copyWith(durationMs: ms, decoded: decoded);
     await _save();
     return true;
   }
@@ -475,7 +497,11 @@ class MrController extends ChangeNotifier {
     loading = true;
     notifyListeners();
     try {
-      final r = await _player.load(item.file, durationMs: item.durationMs);
+      // The length as it is stored now: [item] can be a copy from before its length was counted.
+      final stored = library.find(item.file) ?? item;
+      final known = stored.decoded && stored.durationMs > 0;
+      final r = await _player.load(item.file,
+          durationMs: stored.durationMs, decoded: known);
       if (!r.ok) {
         // Native unloads the old song before it decodes the new one; only the
         // `recording` refusal leaves it in place.
@@ -493,8 +519,10 @@ class MrController extends ChangeNotifier {
       loaded = item;
       state = MrPlayState.paused;
       positionMs = 0;
+      // A length a whole decode counted is the length. Without one the answer's is all there is: the
+      // container's, provisional until the peaks pass or the player has been through the file.
       final d = r.durationMs ?? 0;
-      durationMs = d > 0 ? d : item.durationMs;
+      durationMs = known || d <= 0 ? stored.durationMs : d;
       await _player.setVolume(volume);
       await library.touch(item.file);
       unawaited(_fetchPeaks(item));
@@ -526,9 +554,13 @@ class MrController extends ChangeNotifier {
   void _setLength(MrItem item, int ms) {
     durationMs = ms;
     unawaited(() async {
-      if (await library.setDuration(item.file, ms)) {
-        await _import.setDuration(item.file, ms);
-      }
+      final stored = library.find(item.file);
+      if (stored == null || (stored.decoded && stored.durationMs == ms)) return;
+      // The sidecar first: the list marks the length as decoded only once it is written there too. A write
+      // that failed leaves it unmarked, so it is made again the next time the length is counted (the next
+      // load), in this run of the app or a later one.
+      final written = await _import.setDuration(item.file, ms);
+      await library.setDuration(item.file, ms, decoded: written);
     }());
   }
 

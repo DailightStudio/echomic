@@ -26,6 +26,12 @@ void main() {
     expect(r.ok, isTrue);
     expect(r.durationMs, 1234);
 
+    // a length a whole decode counted is sent as that (waveform round 6, item 2)
+    r = await MrPlayer.instance
+        .load('/f/a.mp3', durationMs: 26122, decoded: true);
+    expect(calls.last.arguments,
+        {'path': '/f/a.mp3', 'durationMs': 26122, 'decoded': true});
+
     mock((c) async => {'error': 'unsupportedRate'});
     r = await MrPlayer.instance.load('/f/a.mp3');
     expect(calls.last.arguments, {'path': '/f/a.mp3'});

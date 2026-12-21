@@ -8,6 +8,7 @@ class MrFile {
     required this.title,
     required this.durationMs,
     required this.bytes,
+    this.decoded = false,
   });
 
   final String id;
@@ -16,12 +17,17 @@ class MrFile {
   final int durationMs;
   final int bytes;
 
+  /// [durationMs] was stored by [MrImport.setDuration] (counted by a whole decode), not by the import (the
+  /// container's estimate).
+  final bool decoded;
+
   factory MrFile.fromMap(Map<dynamic, dynamic> m) => MrFile(
         id: m['id'] as String,
         file: m['file'] as String,
         title: (m['title'] as String?) ?? '',
         durationMs: (m['durationMs'] as num?)?.toInt() ?? 0,
         bytes: (m['bytes'] as num?)?.toInt() ?? 0,
+        decoded: m['decoded'] == true,
       );
 }
 
@@ -206,7 +212,8 @@ class MrImport {
         return ok ?? false;
       }, unsupported: false, failed: false);
 
-  /// Stores the decoded length of [file] in place of the container's estimate the import stored.
+  /// Stores the decoded length of [file], marked as decoded, in place of the container's estimate the import
+  /// stored. False when it was not written.
   Future<bool> setDuration(String file, int durationMs) => _guard(() async {
         final ok = await _channel.invokeMethod<bool>(
             'setDuration', {'file': file, 'durationMs': durationMs});

@@ -368,7 +368,8 @@ final class MrPlayState {
 /// Length: `load` answers with AVAudioFile.length, the container's, which is an estimate for some files (an
 /// MP3's Xing header can say twice, or less than, what the file holds). The length is the frames decoded:
 /// `setLength` (the peaks pass counted them) or the end of a decode that ran from position 0 (`onDuration`),
-/// whichever comes first. Nothing stops at the container's length.
+/// whichever comes first. Nothing stops at the container's length. A length that was counted before and stored
+/// with the song (`load(decodedMs:)`) is the length from the load on: the container's is then not used at all.
 final class MrTransport {
     struct LoadResult {
         var error: String?
@@ -408,6 +409,9 @@ final class MrTransport {
     // Frames decoded since position 0 with no seek between (-1 after one): at the end of the file, its length.
     private var counted: Int64 = 0
     private var endKnown = false  // the duration is the decoded one already: the end reports nothing
+    // Frames still to read and drop before the decoder is at the seek target `skipTo` (see doSeek).
+    private var skipLeft: Int64 = 0
+    private var skipTo: Int64 = 0
     private var readBuf: AVAudioPCMBuffer?
     private var mono = [Float](repeating: 0, count: MrTransport.chunkFrames)
     private var fileRate = 0
@@ -440,10 +444,11 @@ final class MrTransport {
 
     /// The decision (recording or not) and the mr_load / mr_unload it allows happen inside `gate`, so a
     /// recording that starts meanwhile sees the new song or none, never one that changes under it.
-    /// Refused -> error `recording`.
-    func load(path: String, gate: @escaping Gate, done: @escaping (LoadResult) -> Void) {
+    /// Refused -> error `recording`. `decodedMs` > 0: the length of the file as a whole decode counted it
+    /// (stored with the song); it is the length from here on and the answer's.
+    func load(path: String, decodedMs: Int64 = 0, gate: @escaping Gate, done: @escaping (LoadResult) -> Void) {
         queue.async { [self] in
-            doLoad(path: path, gate: gate, done: done)
+            doLoad(path: path, decodedMs: decodedMs, gate: gate, done: done)
             reschedule(after: 0)
         }
     }
@@ -470,9 +475,16 @@ final class MrTransport {
     /// The decoded length of `path`, counted by the peaks pass. Ignored unless it is the loaded file.
     func setLength(path: String, ms: Int64) {
         queue.async { [self] in
-            guard file != nil, fileURL?.path == path, ms > 0 else { return }
+            guard file != nil, fileURL?.path == path, ms > 0, !(endKnown && durationMs == ms) else { return }
             endKnown = true
             setDuration(ms)
+            // A position past the new end (a seek made while the container's longer length was the limit) is
+            // brought back to it, here and nowhere else. A player that ended stays ended.
+            let pos = mr_position_ms(mr)
+            if pos > ms && mr_state(mr) != MrPlayState.stateEnded {
+                doSeek(pos)  // clamps to the new length
+                reschedule(after: 0)
+            }
         }
     }
 
@@ -495,7 +507,11 @@ final class MrTransport {
 
     private func tick() {
         guard file != nil, !eof else { return }
-        if !backoff && room() >= Self.chunkFrames {
+        if skipLeft > 0 {
+            // One chunk per turn of the queue: a seek, load or unload that came meanwhile runs before the next.
+            skipChunk()
+            reschedule(after: 0)
+        } else if !backoff && room() >= Self.chunkFrames {
             pump()
             reschedule(after: 0)
         } else {
@@ -528,7 +544,7 @@ final class MrTransport {
         return max(0, guardLimit - guardPushed)
     }
 
-    private func doLoad(path: String, gate: Gate, done: (LoadResult) -> Void) {
+    private func doLoad(path: String, decodedMs: Int64, gate: Gate, done: (LoadResult) -> Void) {
         // The slow part (opening the file) runs outside the gate; the old song keeps playing meanwhile.
         let opened: (file: AVAudioFile, buf: AVAudioPCMBuffer, url: URL)?
         let url = URL(fileURLWithPath: path)
@@ -543,7 +559,7 @@ final class MrTransport {
         // Checked here, in the same gate as everything that touches the player: a recording that started
         // while the file opened is not changed under. Refused: nothing touched, the current song plays on.
         var result = LoadResult()
-        if !gate({ result = commitLoad(opened) }) {
+        if !gate({ result = commitLoad(opened, decodedMs) }) {
             done(LoadResult(error: "recording"))
             return
         }
@@ -551,7 +567,8 @@ final class MrTransport {
     }
 
     // Inside the gate.
-    private func commitLoad(_ opened: (file: AVAudioFile, buf: AVAudioPCMBuffer, url: URL)?) -> LoadResult {
+    private func commitLoad(_ opened: (file: AVAudioFile, buf: AVAudioPCMBuffer, url: URL)?,
+                            _ decodedMs: Int64) -> LoadResult {
         closeSource()  // no push can follow from here on
         setDuration(0)
         guard let (f, buf, url) = opened else {
@@ -560,7 +577,9 @@ final class MrTransport {
         }
         let rate = Int(f.processingFormat.sampleRate.rounded())
         let freeBefore = Int(mr_free_frames(mr))
-        let rc = mr_load(mr, Int32(rate), f.length)
+        // A length a whole decode counted is the length; without one, what the container says is all there is.
+        let known = decodedMs > 0
+        let rc = mr_load(mr, Int32(rate), known ? decodedMs * Int64(rate) / 1000 : f.length)
         if rc != 0 {
             mr_unload(mr)
             return LoadResult(error: rc == 1 ? "unsupportedRate" : "unreadable")
@@ -569,7 +588,8 @@ final class MrTransport {
         file = f
         fileURL = url
         counted = 0
-        endKnown = false
+        endKnown = known
+        skipLeft = 0
         readBuf = buf
         fileRate = rate
         eof = false
@@ -577,35 +597,51 @@ final class MrTransport {
         pendOff = 0
         pendFrames = 0
         pushStalls = 0
-        // Provisional: what the container says (see the class doc).
-        let dur = f.length * 1000 / Int64(rate)
+        // Without a decoded length, provisional: what the container says (see the class doc).
+        let dur = known ? decodedMs : f.length * 1000 / Int64(rate)
         setDuration(dur)
         return LoadResult(error: nil, durationMs: dur, sampleRate: rate,
                           channels: Int(f.processingFormat.channelCount))
     }
 
     private func doSeek(_ ms: Int64) {
-        guard let f = file, let buf = readBuf, let url = fileURL else { return }
+        guard let f = file else { return }
         let target = min(max(ms, 0), durationMs) * Int64(fileRate) / 1000
-        // The audio can go on past AVAudioFile.length (a container that says less than the file holds): a
-        // position there is reached by reading up to it, it cannot be set.
-        var at = min(target, f.length)
-        f.framePosition = at
-        skip: while at < target {
-            let want = Int(min(Int64(Self.chunkFrames), target - at))
-            switch AudioChunk.next(of: f, at: url, into: buf, frames: want) {
-            case .frames(let n): at += Int64(n)
-            case .end, .failed: break skip  // the next decode says which
-            }
-        }
+        // The player first: it has the new position at once, whatever the decoder still has to do to get there.
         counted = target == 0 ? 0 : -1
-        let freeBefore = Int(mr_free_frames(mr))
-        mr_begin_seek(mr, target)
-        armGuard(freeBefore: freeBefore)
+        beginSeek(target)
         pendOff = 0
         pendFrames = 0
         pushStalls = 0
         eof = false
+        // The audio can go on past AVAudioFile.length (a container that says less than the file holds): a
+        // position there is reached by reading up to it, it cannot be set. `tick` reads that way a chunk at a
+        // time (skipChunk), so that a later seek, load or unload does not wait behind it.
+        let at = min(target, f.length)
+        f.framePosition = at
+        skipLeft = target - at
+        skipTo = target
+    }
+
+    private func beginSeek(_ frame: Int64) {
+        let freeBefore = Int(mr_free_frames(mr))
+        mr_begin_seek(mr, frame)
+        armGuard(freeBefore: freeBefore)
+    }
+
+    /// One chunk of the way to a seek target past AVAudioFile.length: read and dropped.
+    private func skipChunk() {
+        guard let f = file, let buf = readBuf, let url = fileURL else { return }
+        let want = Int(min(Int64(Self.chunkFrames), skipLeft))
+        if case .frames(let n) = AudioChunk.next(of: f, at: url, into: buf, frames: want), n > 0 {
+            skipLeft -= min(Int64(n), skipLeft)
+            return
+        }
+        // The audio ended (or a read failed) short of the target: the position is where the decoder got to, not
+        // where the seek asked to be. The next decode says which of the two it was.
+        let reached = skipTo - skipLeft
+        skipLeft = 0
+        beginSeek(reached)
     }
 
     /// Decodes up to one chunk into `mono` (channels averaged); 0 = end of file.
@@ -689,6 +725,7 @@ final class MrTransport {
         fileURL = nil
         readBuf = nil
         eof = false
+        skipLeft = 0
         pendOff = 0
         pendFrames = 0
         pumpGen += 1  // cancels a scheduled pump
@@ -696,7 +733,7 @@ final class MrTransport {
 }
 
 /// Dart-facing MR transport on the audio channel (port of MrController.kt): `mrSupported`,
-/// `mrLoad {path, durationMs?}`, `mrUnload`, `mrPlay`, `mrPause`, `mrSeek {ms}`, `mrVolume {v}`,
+/// `mrLoad {path, durationMs?, decoded?}`, `mrUnload`, `mrPlay`, `mrPause`, `mrSeek {ms}`, `mrVolume {v}`,
 /// `mrDuration {path, ms}` (the decoded length, from the peaks pass), `mrState`; event
 /// `{type: mr, durationMs}` when the player decoded the file to its end first. Main thread, except
 /// the decode queue's callbacks (which hop to main). iOS has no audio focus to request: the MR is a
@@ -807,8 +844,12 @@ final class MrController {
         }
         // The decoder opens the checked, symlink-resolved file; recording is re-checked on the queue,
         // atomically with the load.
+        // `decoded`: `durationMs` was counted by a whole decode of this file (stored with the song), so it is
+        // the length. Without it the stored length is not used: the container's stands in until one is counted.
+        let stored = (args?["durationMs"] as? NSNumber)?.int64Value ?? 0
+        let decodedMs = (args?["decoded"] as? Bool) == true ? stored : 0
         let eng = engine
-        transport.load(path: file.path, gate: { eng.whenNotRecording($0) }) { r in
+        transport.load(path: file.path, decodedMs: decodedMs, gate: { eng.whenNotRecording($0) }) { r in
             DispatchQueue.main.async { [self] in
                 state.onLoadResult(r.error)
                 if let e = r.error {
@@ -836,7 +877,8 @@ final class MrController {
 
 /// MR (accompaniment) import: Files picker, Open In, music library. Same
 /// channel / event contract as Android's MrImportPlugin; copies land in
-/// `Application Support/mr/<id>.<ext>` + `<id>.json` (title, durationMs).
+/// `Application Support/mr/<id>.<ext>` + `<id>.json` (title, durationMs, decoded: whether a whole decode
+/// counted the length, `setDuration`, or it is what the container said at import).
 /// Staged as `<id>.part.<ext>` (keeps the extension for the probe) until
 /// probed and its sidecar is written, then renamed into place.
 final class MrImportPlugin: NSObject {
@@ -1137,14 +1179,16 @@ final class MrImportPlugin: NSObject {
         let sidecar = dir.appendingPathComponent("\(id).json")
         let dest = dir.appendingPathComponent("\(id).\(ext)")
         // Sidecar first: a media file without one is an orphan and gets purged.
-        guard let data = try? JSONSerialization.data(withJSONObject: ["title": title, "durationMs": durationMs]),
+        let side: [String: Any] = ["title": title, "durationMs": durationMs, "decoded": false]
+        guard let data = try? JSONSerialization.data(withJSONObject: side),
               (try? data.write(to: sidecar, options: .atomic)) != nil,
               (try? fm.moveItem(at: staged, to: dest)) != nil else {
             try? fm.removeItem(at: staged)
             try? fm.removeItem(at: sidecar)
             return ["error": "unreadable"]
         }
-        return ["id": id, "file": dest.path, "title": title, "durationMs": durationMs, "bytes": Int(bytes)]
+        return ["id": id, "file": dest.path, "title": title, "durationMs": durationMs, "decoded": false,
+                "bytes": Int(bytes)]
     }
 
     /// The container's length in ms when the platform decoder can open [url], else nil. An estimate for some
@@ -1205,6 +1249,7 @@ final class MrImportPlugin: NSObject {
                 "file": f.path,
                 "title": obj["title"] as? String ?? "",
                 "durationMs": (obj["durationMs"] as? NSNumber)?.intValue ?? 0,
+                "decoded": (obj["decoded"] as? Bool) ?? false,
                 "bytes": rv?.fileSize ?? 0,
                 "modifiedMs": Int(mod.timeIntervalSince1970 * 1000),
             ]))
@@ -1223,8 +1268,8 @@ final class MrImportPlugin: NSObject {
         return PeaksCache.deleteSource(f)  // the cache entry goes with the file under one lock
     }
 
-    /// Stores the decoded length of [path] (a direct child of `mr/`) in its sidecar, in place of the
-    /// container's estimate the import wrote.
+    /// Stores the decoded length of [path] (a direct child of `mr/`) in its sidecar, marked as decoded, in
+    /// place of the container's estimate the import wrote.
     private func setDuration(_ path: String, _ durationMs: Int) -> Bool {
         guard let dir = Self.mrDir(), durationMs > 0 else { return false }
         let f = URL(fileURLWithPath: path).resolvingSymlinksInPath()
@@ -1234,6 +1279,7 @@ final class MrImportPlugin: NSObject {
         guard let old = try? Data(contentsOf: side),
               var obj = try? JSONSerialization.jsonObject(with: old) as? [String: Any] else { return false }
         obj["durationMs"] = durationMs
+        obj["decoded"] = true
         guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return false }
         return (try? data.write(to: side, options: .atomic)) != nil
     }
@@ -1349,7 +1395,7 @@ final class FileEchoJob {
 ///
 /// Methods (channel `com.dailightstudio.echomic/file_echo`):
 ///  - `supported` -> true.
-///  - `render {uri, maxSeconds, delayMs, feedback, tone, reverbMix}` -> true once started; refused with a
+///  - `render {uri, maxSeconds, decodedMs?, delayMs, feedback, tone, reverbMix}` -> true once started; refused with a
 ///    FlutterError code `bad_args` | `busy` | `recording` | `no_space`.
 ///  - `discardPicked {uri}` -> true; deletes the picker's temp copy of a flow that ends without a render.
 ///  - `cancel` -> nil; the running render ends with an `error` event, code `cancelled`, at once.
@@ -1371,6 +1417,10 @@ final class FileEchoPlugin: NSObject {
     private static let minRate = 8000
     private static let maxRate = 192000
     private static let tailSeconds = 8
+    /// Where `progress` stands when the input reaches the length its container gave.
+    private static let claimShare = 0.97
+    /// The space asked for an input whose length is only the container's word: that length times this.
+    private static let claimMargin = 1.5
     /// When maxSeconds cuts the file the last part of the input fades out so the dry signal does not click.
     private static let capFadeMs = 30
     private static let stemMax = 60
@@ -1432,6 +1482,8 @@ final class FileEchoPlugin: NSObject {
             result(FlutterError(code: "bad_args", message: "uri (file) and maxSeconds required", details: nil))
             return
         }
+        // The file's length when a whole decode counted it (the peaks pass), else 0.
+        let decodedMs = (args["decodedMs"] as? NSNumber)?.int64Value ?? 0
         let delayMs = (args["delayMs"] as? NSNumber)?.floatValue ?? 0
         let feedback = (args["feedback"] as? NSNumber)?.floatValue ?? 0
         let tone = (args["tone"] as? NSNumber)?.floatValue ?? 0
@@ -1464,7 +1516,8 @@ final class FileEchoPlugin: NSObject {
         job = j
         work.async { [self] in
             let outcome = runRender(url: url, destDir: dir, maxSeconds: min(max(maxS, Self.minSeconds), Self.maxSeconds),
-                                    delayMs: delayMs, feedback: feedback, tone: tone, reverbMix: reverbMix, job: j)
+                                    decodedMs: decodedMs, delayMs: delayMs, feedback: feedback, tone: tone,
+                                    reverbMix: reverbMix, job: j)
             if j.finish() {
                 DispatchQueue.main.async { [self] in
                     guard job === j else { return }
@@ -1494,8 +1547,8 @@ final class FileEchoPlugin: NSObject {
         var path: String?
     }
 
-    private func runRender(url: URL, destDir: URL, maxSeconds: Int, delayMs: Float, feedback: Float,
-                           tone: Float, reverbMix: Float, job: FileEchoJob) -> Outcome {
+    private func runRender(url: URL, destDir: URL, maxSeconds: Int, decodedMs: Int64, delayMs: Float,
+                           feedback: Float, tone: Float, reverbMix: Float, job: FileEchoJob) -> Outcome {
         let fm = FileManager.default
         let tmp = Self.tempURL()
         try? fm.removeItem(at: tmp)
@@ -1519,8 +1572,11 @@ final class FileEchoPlugin: NSObject {
         if sr < Self.minRate || sr > Self.maxRate || srcCh <= 0 { return Outcome(code: "unreadable") }
         let outCh = srcCh <= 2 ? srcCh : 1
         let capFrames = Int64(maxSeconds) * Int64(sr)
-        // Room for the cap, the most that can come out: the container's length is not how much audio there is.
-        let need = Int64(sr) * Int64(outCh) * 2 * Int64(maxSeconds + Self.tailSeconds)
+        // Room for the audio expected (see spaceSeconds), not for the cap: that refused a short clip on a device
+        // that had room for it. An input that outruns its container's length fails at the write: no_space too.
+        let spaceFor = Self.spaceSeconds(cap: maxSeconds, claimSeconds: Double(file.length) / Double(sr),
+                                         decodedMs: decodedMs)
+        let need = Int64(sr) * Int64(outCh) * 2 * Int64(spaceFor + Self.tailSeconds)
         if !Self.hasFreeSpace(destDir, need: need) || !Self.hasFreeSpace(tmp.deletingLastPathComponent(), need: need) {
             return Outcome(code: "no_space")
         }
@@ -1529,8 +1585,10 @@ final class FileEchoPlugin: NSObject {
         }) else { return Outcome(code: "write_failed") }
         sink = handle
 
-        // The container length only shapes the progress (see `progress`): decoded audio can be longer or shorter.
-        let claim = file.length
+        // Either length only shapes the progress (see `progress`): the container's is an estimate, decoded audio
+        // can be longer or shorter; the decoded one, when the caller has it, is the length.
+        let decoded = decodedMs > 0
+        let claim = decoded ? decodedMs * Int64(sr) / 1000 : file.length
         // The last `fadeFrames` before the cap are held back, not fed: only once the cap is reached and the
         // decoder still has audio after it is it known that the cap CUTS the input and they must fade.
         let fadeFrames = Int(min(capFrames, Int64(sr) * Int64(Self.capFadeMs) / 1000))
@@ -1577,7 +1635,7 @@ final class FileEchoPlugin: NSObject {
                 tailN += n - now
             }
             fed += Int64(n)
-            let pct = Int(Self.progress(fed: fed, claim: claim, cap: capFrames) * 99)
+            let pct = Int(Self.progress(fed: fed, claim: claim, cap: capFrames, decoded: decoded) * 99)
             if pct > lastPct {
                 lastPct = pct
                 let p = Double(pct) / 100
@@ -1630,15 +1688,33 @@ final class FileEchoPlugin: NSObject {
 
     // MARK: Helpers
 
-    /// Port of FileEchoRender.progress (Kotlin; see there): how far the input is, 0..1, when the only end known for
-    /// sure is the cap. Up to the container's length it runs to 0.9 (or the length's share of the cap, if more);
-    /// audio that goes on past it takes the rest on a log scale, so it keeps moving and is 1 only at the cap.
-    static func progress(fed: Int64, claim: Int64, cap: Int64) -> Double {
+    /// Port of FileEchoRender.spaceSeconds (Kotlin): the seconds of input the free space is checked for, of at most
+    /// `cap`. The decoded length when it is known; else the container's with `claimMargin`, an estimate the audio
+    /// can outrun; the cap when nothing is known.
+    static func spaceSeconds(cap: Int, claimSeconds: Double, decodedMs: Int64) -> Int {
+        let s: Double
+        if decodedMs > 0 {
+            s = (Double(decodedMs) / 1000).rounded(.up)
+        } else if claimSeconds > 0 {
+            s = (claimSeconds * claimMargin).rounded(.up)
+        } else {
+            return cap
+        }
+        return Int(min(Double(cap), s))
+    }
+
+    /// Port of FileEchoRender.progress (Kotlin; see there): how far the input is, 0..1. `decoded`: `claim` was
+    /// counted by a whole decode, so it is the length: linear up to it, all of the scale, nothing held back.
+    /// Otherwise the claim is the container's and the only end known for sure is the cap: up to the claim it runs
+    /// to `claimShare` (or the claim's share of the cap, if more); audio that goes on past it takes the rest on a
+    /// log scale, so it keeps moving and is 1 only at the cap.
+    static func progress(fed: Int64, claim: Int64, cap: Int64, decoded: Bool = false) -> Double {
         let f = Double(min(max(fed, 0), cap))
         let c = Double(cap)
         if claim <= 0 || claim >= cap { return f / c }
         let k = Double(claim)
-        let atClaim = max(0.9, k / c)
+        if decoded { return min(f / k, 1) }
+        let atClaim = max(claimShare, k / c)
         if f <= k { return f / k * atClaim }
         return atClaim + (1 - atClaim) * log(f / k) / log(c / k)
     }
@@ -1824,13 +1900,16 @@ struct PeakAccumulator {
 /// `AVAudioFile.length` is not that place. For an MP3 it can be an estimate (the Xing header's frame count, or a
 /// guess for VBR without one) above what the decoder gives, and a read at the real end of the data, short of that
 /// length, THROWS instead of returning no frames (simulator CI: 26.1 s decoded of a claimed 52.2 s). A throw alone
-/// therefore says nothing, so the frame it happened at is asked again on a fresh handle: no audio there either
-/// is the end of the file, audio there means the first read failed for another reason. The estimate can also be
-/// below what the decoder gives: sequential reads go on past `length`, and nobody stops at it. The length of a
-/// file is the frames these reads gave from its start to `end`.
+/// therefore says nothing, so the frame it happened at is asked again on a fresh handle: audio there means the
+/// first read failed for another reason. No audio there either is the end of the file when the frame is at or past
+/// `length`; short of it, only when nothing after it can be read either (an overstated length). Audio further on
+/// means a spot in the middle that cannot be decoded: a failure, or the place it happens at would be taken, and
+/// stored, as the length of the file. The estimate can also be below what the decoder gives: sequential reads go
+/// on past `length`, and nobody stops at it. The length of a file is the frames these reads gave from its start
+/// to `end`.
 enum AudioChunk {
     /// `frames(n)`: n > 0 frames are in the buffer. `end`: the audio ends here, wherever `length` said it would.
-    /// `failed`: a read error where the file does have more audio.
+    /// `failed`: a read error where the file does have more audio (at that frame, or after it).
     case frames(Int), end, failed
 
     static func next(of file: AVAudioFile, at url: URL, into buffer: AVAudioPCMBuffer, frames: Int) -> AudioChunk {
@@ -1856,10 +1935,26 @@ enum AudioChunk {
                 }
                 try probe.read(into: buffer, frameCount: AVAudioFrameCount(frames))
             } catch {
-                return .end
+                return position < probe.length && audioAfter(position, in: probe, into: buffer, frames: frames)
+                    ? .failed : .end
             }
             return buffer.frameLength > 0 ? .failed : .end
         }
+    }
+
+    /// Whether `probe` gives audio anywhere between `position` and its `length`: looked for at doubling distances,
+    /// so a few reads whatever the size of the file.
+    private static func audioAfter(_ position: Int64, in probe: AVAudioFile, into buffer: AVAudioPCMBuffer,
+                                   frames: Int) -> Bool {
+        var step = Int64(max(frames, 1))
+        while position + step < probe.length {
+            probe.framePosition = position + step
+            if (try? probe.read(into: buffer, frameCount: AVAudioFrameCount(frames))) != nil, buffer.frameLength > 0 {
+                return true
+            }
+            step *= 2
+        }
+        return false
     }
 }
 
@@ -1883,12 +1978,14 @@ struct PeaksOutcome {
 
 /// `Library/Caches/peaks/<sha1(path)>.pk` per MR path (mirrors Android's PeaksCache). A read is valid only if magic,
 /// version, source size, source mtime and count all match, so a replaced file is re-analysed and overwrites the same
-/// entry. Header (big endian): "EMPK", version 1, size i64, mtime ms i64, durationMs i64, count i32, then the bytes.
+/// entry. Header (big endian): "EMPK", version 2, size i64, mtime ms i64, durationMs i64, count i32, then the bytes.
+/// Version 2: an entry is the frames decoded to the end of the audio (version 1 stopped at AVAudioFile.length, and
+/// its duration would now be taken for the decoded length).
 /// [path] is always `resolvingSymlinksInPath().path` of the MR file, here and in MrImportPlugin.deleteFile.
 enum PeaksCache {
     private static let lock = NSLock()
     private static let magic: UInt32 = 0x454D_504B
-    private static let version: UInt32 = 1
+    private static let version: UInt32 = 2
     private static let headerBytes = 36
 
     static func cacheDir(create: Bool) -> URL? {

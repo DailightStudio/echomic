@@ -69,10 +69,10 @@ class _Session {
 }
 
 /// Started render; fails the test if the native side refuses it.
-Future<_Session> _render(File input, {int maxSeconds = kFileEchoFreeSeconds}) async {
+Future<_Session> _render(File input, {int maxSeconds = kFileEchoFreeSeconds, int? decodedMs}) async {
   final s = await _Session.open();
   final refused = await FileEcho.instance
-      .render(uri: _uri(input), maxSeconds: maxSeconds, preset: _preset);
+      .render(uri: _uri(input), maxSeconds: maxSeconds, preset: _preset, decodedMs: decodedMs);
   if (refused != null) {
     await s.close();
     fail('render refused: $refused');
@@ -234,6 +234,27 @@ void main() {
       // the 26.1 s it holds (plus at most the tail), not the 52.2 s of its header
       expect(w.seconds, inInclusiveRange(26.0, 35.0));
       expect(w.sizeConsistent, isTrue);
+    }, timeout: _long);
+
+    // Waveform round 6: told the length a whole decode counted (the peaks pass), the progress is a line to the end
+    // of the audio. Going by the header's 52.2 s it stood at 0.45 when the input ended, then jumped to 0.99.
+    test('an MP3 rendered with its decoded length: the progress runs evenly to its end', () async {
+      final f = _writeOverstatedMp3('${_tmp.path}/xing_known.mp3');
+      cleanup.add(f.path);
+      final s = await _render(f, maxSeconds: 60, decodedMs: 26122);
+      final end = await s.terminal;
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      await s.close();
+      final p = [0.0, ...s.progress];
+      var step = 0.0;
+      for (var i = 1; i < p.length; i++) {
+        step = math.max(step, p[i] - p[i - 1]);
+      }
+      print('RESULT xing known: ${end.type} ${end.code ?? ''} progress=${s.progress.length} '
+          'largest step=${step.toStringAsFixed(2)}');
+      expect(end.type, 'done', reason: 'terminal event: ${end.type} ${end.code}');
+      expect(s.progress.last, 0.99);
+      expect(step, lessThanOrEqualTo(0.05), reason: '${s.progress}');
     }, timeout: _long);
 
     // Container 58 s, decoder 66 s, cap 60 s (and the reverse, 62 s / 58 s): the cap and the progress follow what
@@ -785,6 +806,88 @@ void main() {
       await mr.unload();
       expect(s.state, MrPlayState.paused, reason: 'a seek past the container length is not an error');
       expect(s.positionMs, inInclusiveRange(61900, 62000));
+    }, timeout: _long);
+
+    /// The player's state once its position is [want] ms (to 100 ms), or as it is after 10 s.
+    Future<MrPlayerState> positionSettles(int want) async {
+      final sw = Stopwatch()..start();
+      var st = await MrPlayer.instance.state();
+      while ((st.positionMs - want).abs() > 100 && sw.elapsedMilliseconds < 10000) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        st = await MrPlayer.instance.state();
+      }
+      return st;
+    }
+
+    // Waveform round 6. A length that was decoded is stored with the song and handed to the next load: it is the
+    // length from then on, in the answer and as the seek limit. (Every load answered with the container's 52.2 s
+    // again, and it stood until the file had been decoded once more.)
+    test('a stored decoded length is the length from the load on', () async {
+      _mrDir.createSync(recursive: true);
+      final f = _writeOverstatedMp3('${_mrDir.path}/mr_xing_known.mp3');
+      files.add(f);
+      final mr = MrPlayer.instance;
+      final loaded = await mr.load(f.path, durationMs: 26122, decoded: true);
+      final s = await mr.state();
+      await mr.seek(40000);
+      final at = await positionSettles(26122);
+      // a stored length that is not marked as decoded is the import's: the container's stands
+      final plain = await mr.load(f.path, durationMs: 26122);
+      await mr.unload();
+      print('RESULT mr xing known: load=${loaded.error ?? loaded.durationMs} state=${s.durationMs} '
+          'seek 40000: pos=${at.positionMs} ${at.state}; not decoded: load=${plain.error ?? plain.durationMs}');
+      expect(loaded.error, isNull);
+      expect(loaded.durationMs, 26122);
+      expect(s.durationMs, 26122);
+      expect(at.positionMs, inInclusiveRange(26000, 26200));
+      expect(at.state, MrPlayState.paused);
+      expect(plain.durationMs, greaterThan(40000));
+    }, timeout: _long);
+
+    // A seek made while the container's 52.2 s were the limit is past the end once the decoded 26.1 s arrive. The
+    // position stayed where it was, beyond the length.
+    test('a position past the decoded length comes back to it when the length arrives', () async {
+      _mrDir.createSync(recursive: true);
+      final f = _writeOverstatedMp3('${_mrDir.path}/mr_xing_seek.mp3');
+      files.add(f);
+      final mr = MrPlayer.instance;
+      final loaded = await mr.load(f.path);
+      await mr.seek(40000);
+      final before = await positionSettles(40000);
+      await mr.setDuration(f.path, 26122);
+      final s = await positionSettles(26122);
+      await mr.unload();
+      print('RESULT mr xing seek: load=${loaded.error ?? loaded.durationMs} seek 40000: pos=${before.positionMs} '
+          '${before.state}; after the length: ${s.durationMs} pos=${s.positionMs} ${s.state}');
+      expect(loaded.error, isNull);
+      expect(before.positionMs, inInclusiveRange(39900, 40000));
+      expect(s.durationMs, 26122);
+      expect(s.positionMs, inInclusiveRange(26000, 26200));
+      expect(s.state, MrPlayState.paused);
+    }, timeout: _long);
+
+    // A seek to where the file has no audio any more (the player was given a length above what it holds; the
+    // container says 58.0 s, so the 66.1 s are reached by reading on). The position is where the audio ended, not
+    // where the seek asked to be, and the next seek does not wait behind it.
+    test('a seek past the end of the audio lands where the audio ends', () async {
+      _mrDir.createSync(recursive: true);
+      final f = _writeOverstatedMp3('${_mrDir.path}/mr_under_seek.mp3', frames: 2529, claimed: 2220);
+      files.add(f);
+      final mr = MrPlayer.instance;
+      final loaded = await mr.load(f.path);
+      await mr.setDuration(f.path, 70000);
+      final len = await lengthSettles(70000);
+      await mr.seek(69000);
+      final s = await positionSettles(66063);
+      await mr.seek(1000);
+      final t = await positionSettles(1000);
+      await mr.unload();
+      print('RESULT mr 58/66 past the end: load=${loaded.error ?? loaded.durationMs} length=${len.durationMs} '
+          'seek 69000: pos=${s.positionMs} ${s.state}; seek 1000: pos=${t.positionMs} ${t.state}');
+      expect(loaded.error, isNull);
+      expect(s.positionMs - 66063, inInclusiveRange(-100, 100));
+      expect(s.state, MrPlayState.paused, reason: 'the end of the audio is not an error');
+      expect(t.positionMs, inInclusiveRange(900, 1000));
     }, timeout: _long);
 
     test('a float WAV with inf and NaN samples gives finite peaks, no crash', () async {

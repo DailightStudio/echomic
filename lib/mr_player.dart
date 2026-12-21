@@ -60,12 +60,17 @@ class MrPlayer {
       failed: false);
 
   /// Decodes [path] (a file under the app's `mr/` directory) and loads it paused at 0.
-  /// [durationMs] is only a fallback for containers that carry no duration. The answer's length is the
-  /// container's, an estimate: the decoded one follows ([setDuration], or the `durationMs` event).
-  Future<MrLoadResult> load(String path, {int? durationMs}) => _guard(() async {
+  /// [durationMs] is the length stored with the song. With [decoded] a whole decode counted it: it is the
+  /// length, for the seek limit and in the answer. Without, it is only a fallback for containers that carry
+  /// no duration, and the answer's length is the container's, an estimate: the decoded one follows
+  /// ([setDuration], or the `durationMs` event).
+  Future<MrLoadResult> load(String path,
+          {int? durationMs, bool decoded = false}) =>
+      _guard(() async {
         final raw = await _channel.invokeMethod<Map>('mrLoad', {
           'path': path,
           if (durationMs != null) 'durationMs': durationMs,
+          if (decoded) 'decoded': true,
         });
         if (raw == null) return const MrLoadResult.fail('unreadable');
         final err = raw['error'] as String?;

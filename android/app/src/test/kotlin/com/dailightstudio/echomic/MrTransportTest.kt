@@ -28,8 +28,12 @@ class MrTransportTest {
         @Volatile var st = 0
         @Volatile var freeCalls = 0
         @Volatile var loaded = 0
+        @Volatile var pos = 0L     // what the player says its position is: where the last seek put it
+        @Volatile var first = -1L  // the frame of the file the ring got first after the last load / seek
         override fun load(fileRate: Int, durationMs: Long): Int {
             log += "load($fileRate,$durationMs)"
+            pos = 0
+            first = -1
             pushed = 0
             consumed = -handoverLag
             loaded++
@@ -38,17 +42,24 @@ class MrTransportTest {
         override fun unload() { log += "unload" }
         override fun setPlaying(on: Boolean) { log += "play($on)" }
         override fun setVolume(v: Float) {}
-        override fun beginSeek(ms: Long) { log += "beginSeek($ms)"; pushed = 0; consumed = -handoverLag }
+        override fun beginSeek(ms: Long) {
+            pos = ms
+            first = -1
+            pushed = 0
+            consumed = -handoverLag
+            log += "beginSeek($ms)"
+        }
         override fun freeFrames(): Int { freeCalls++; return capacity - pushed + consumed }
         override fun isRunning() = running
         override fun push(buf: ByteBuffer, frames: Int, ch: Int): Int {
             check(buf.isDirect && ch == 2)
             val n = minOf(frames, freeFrames())
+            if (n > 0 && first < 0) first = buf.asFloatBuffer().get(0).toLong()
             pushed += n
             return n
         }
         override fun markEnd() { log += "end" }
-        override fun positionMs() = 0L
+        override fun positionMs() = pos
         override fun state() = st
         override fun endCount() = 0
     }
@@ -69,6 +80,7 @@ class MrTransportTest {
             gate?.await(10, TimeUnit.SECONDS)
             if (failAt in 0..pos) throw java.io.IOException("boom")
             val n = minOf(dst.size / 2, totalFrames - pos).coerceAtLeast(0)
+            for (i in 0 until n) dst[2 * i] = (pos + i).toFloat()  // the audio is its own frame number
             pos += n
             return n
         }
@@ -98,12 +110,31 @@ class MrTransportTest {
 
     @After fun tearDown() { transports.forEach { it.shutdown() } }
 
-    private fun load(t: MrTransport, path: String): MrTransport.LoadResult {
+    private fun load(t: MrTransport, path: String, hintMs: Long = 0, decoded: Boolean = false): MrTransport.LoadResult {
         val latch = CountDownLatch(1)
         var res: MrTransport.LoadResult? = null
-        t.load(path, 0) { res = it; latch.countDown() }
+        t.load(path, hintMs, decoded = decoded) { res = it; latch.countDown() }
         assertTrue(latch.await(5, TimeUnit.SECONDS))
         return res!!
+    }
+
+    /** The log as it is now (the decode thread goes on writing to it). */
+    private fun logged(): List<String> = synchronized(log) { log.toList() }
+
+    private fun seeks() = logged().count { it.startsWith("beginSeek") }
+
+    /** Waits for one more seek to be served than [before], then for audio: the frame of the file it starts at. */
+    private fun landing(nat: FakeNative, before: Int): Long {
+        waitFor("seek") { seeks() > before }
+        waitFor("audio after the seek") { nat.first >= 0 }
+        return nat.first
+    }
+
+    /** Seeks to [ms] and answers the frame of the file the ring gets first. */
+    private fun seekLandsAt(t: MrTransport, nat: FakeNative, ms: Long): Long {
+        val before = seeks()
+        t.seek(ms)
+        return landing(nat, before)
     }
 
     private fun waitFor(what: String, cond: () -> Boolean) {
@@ -160,6 +191,210 @@ class MrTransportTest {
         assertEquals(listOf(66_000L), durations.toList())
         t.seek(70_000)
         waitFor("clamp") { "beginSeek(66000)" in log }
+    }
+
+    // Round 6, item 1. The clamp was in decoded time, the extractor's seek in the container's: 52 s claimed, 26 s
+    // held, a seek to 20 s put the decoder on 10 s (and the position then ran 6 s past the end).
+    @Test fun afterTheCorrectionASeekLandsOnThatTimeOfAnOverstatedFile() {
+        val sr = 44100
+        val nat = FakeNative(capacity = 1 shl 21)
+        val src = FakeSource("a", 26 * sr, claimedFrames = 52 * sr)
+        val t = make(nat, mapOf("a" to { src }))
+        assertEquals(52_000L, load(t, "a").durationMs)
+        waitFor("end") { "end" in log }
+        assertEquals(26_000L, t.durationMs)
+        assertEquals(20L * sr, seekLandsAt(t, nat, 20_000))
+        assertTrue(log.toString(), "beginSeek(20000)" in log)
+        waitFor("end again") { log.count { it == "end" } == 2 }
+        assertEquals(6 * sr, nat.pushed)  // and plays the 6 s that are left, no more
+    }
+
+    // 58 s claimed, 66 s held: every time past 58 s was the end of the file for the extractor.
+    @Test fun afterTheCorrectionTheAudioPastTheContainerLengthCanBeSeeked() {
+        val sr = 44100
+        val nat = FakeNative(capacity = 1 shl 22)
+        val src = FakeSource("a", 66 * sr, claimedFrames = 58 * sr)
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a")
+        waitFor("end") { "end" in log }
+        assertEquals(62L * sr, seekLandsAt(t, nat, 62_000))
+        waitFor("end again") { log.count { it == "end" } == 2 }
+        assertEquals(4 * sr, nat.pushed)
+        assertEquals(10L * sr, seekLandsAt(t, nat, 10_000))
+        // Both targets were behind the decoder (it was at the end): from the start of the file, the one place
+        // every seek map agrees on. The extractor is never asked for a time.
+        assertEquals(listOf("seekTo(0)", "seekTo(0)"), logged().filter { it.startsWith("seekTo") })
+        assertEquals(listOf(66_000L), durations.toList())
+    }
+
+    // A target ahead of the decoder is reached from where the decoder is.
+    @Test fun aSeekByDecodingGoesForwardFromWhereTheDecoderIs() {
+        val sr = 44100
+        val nat = FakeNative(capacity = 8192)  // a full ring: the decoder stays near the start
+        val src = FakeSource("a", 66 * sr, claimedFrames = 58 * sr)
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a", 66_000, decoded = true)
+        assertEquals(30L * sr, seekLandsAt(t, nat, 30_000))
+        assertEquals(60L * sr, seekLandsAt(t, nat, 60_000))
+        assertEquals(emptyList<String>(), logged().filter { it.startsWith("seekTo") })
+        assertEquals(5L * sr, seekLandsAt(t, nat, 5_000))
+        assertEquals(listOf("seekTo(0)"), logged().filter { it.startsWith("seekTo") })
+    }
+
+    // The frames before the target are dropped one chunk per loop pass: the next command is served in between.
+    @Test fun aLaterSeekTakesOverFromASeekThatIsStillDecoding() {
+        val sr = 44100
+        val gate = CountDownLatch(1)
+        val nat = FakeNative()
+        val src = FakeSource("a", 66 * sr, claimedFrames = 58 * sr, gate = gate)
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a", 66_000, decoded = true)  // the thread is now stuck in its first read
+        t.seek(60_000)
+        t.seek(1_000)
+        gate.countDown()
+        assertEquals(1L * sr, landing(nat, 1))
+        // The first seek never got to 60 s: from there, 1 s would have been reached from the start of the file.
+        assertEquals(listOf("beginSeek(60000)", "beginSeek(1000)"), logged().filter { it.startsWith("beginSeek") })
+        assertEquals(emptyList<String>(), logged().filter { it.startsWith("seekTo") })
+    }
+
+    @Test fun anUnloadEndsASeekThatIsStillDecoding() {
+        val sr = 44100
+        val gate = CountDownLatch(1)
+        val src = FakeSource("a", 66 * sr, claimedFrames = 58 * sr, gate = gate)
+        val t = make(FakeNative(), mapOf("a" to { src }))
+        load(t, "a", 66_000, decoded = true)
+        t.seek(60_000)
+        val done = CountDownLatch(1)
+        t.unload { done.countDown() }
+        gate.countDown()
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+        assertTrue(src.closed)
+        assertTrue("decoded on to frame ${src.pos}", src.pos <= 2 * MrTransport.CHUNK_FRAMES)
+    }
+
+    // The stored length said more than the decoder gives: the position is where the audio ended.
+    @Test fun aSeekByDecodingThatRunsOutOfAudioReportsWhereItEnded() {
+        val sr = 44100
+        val nat = FakeNative(capacity = 8192)
+        val src = FakeSource("a", 30 * sr, claimedFrames = 58 * sr)
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a", 66_000, decoded = true)
+        t.seek(50_000)
+        waitFor("end") { "end" in log }
+        assertEquals(listOf("beginSeek(50000)", "beginSeek(30000)", "end"), logged().takeLast(3))
+        assertEquals(30_000L, nat.pos)
+        assertTrue(errors.isEmpty())
+    }
+
+    // A file whose container is right (or as good as: [MrTransport.DECODE_SEEK_MS]) keeps the extractor's seek.
+    @Test fun aFileWhoseContainerIsRightIsSeekedByTheExtractor() {
+        val sr = 44100
+        val nat = FakeNative(capacity = 1 shl 20)
+        val src = FakeSource("a", 10 * sr, claimedFrames = 10 * sr + sr / 5)  // 200 ms off
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a")
+        waitFor("end") { "end" in log }
+        assertEquals(10_000L, t.durationMs)
+        t.seek(5_000)
+        waitFor("seek") { "beginSeek(5000)" in log }
+        assertEquals(listOf("seekTo(5000000)"), logged().filter { it.startsWith("seekTo") })
+    }
+
+    // Item 2. The decoded length was stored with the song; the next load answered with the container's again
+    // (52 s on the card until the file had been decoded to its end once more).
+    @Test fun aStoredDecodedLengthIsTheLengthFromTheLoad() {
+        val sr = 44100
+        val nat = FakeNative(capacity = 1 shl 21)
+        val src = FakeSource("a", 26 * sr, claimedFrames = 52 * sr)
+        val t = make(nat, mapOf("a" to { src }))
+        val r = load(t, "a", 26_000, decoded = true)
+        assertNull(r.error)
+        assertEquals(26_000L, r.durationMs)
+        assertEquals(26_000L, t.durationMs)
+        assertTrue(log.toString(), "load(44100,26000)" in log)
+        // Seeks go by it at once, without the file having been decoded to its end first.
+        assertEquals(20L * sr, seekLandsAt(t, nat, 20_000))
+        t.seek(40_000)
+        waitFor("clamp") { "beginSeek(26000)" in log }
+        waitFor("end") { "end" in log }
+        assertTrue(durations.isEmpty())  // known already: nothing to tell
+    }
+
+    // A stored length that is not marked as decoded is the import's copy of the container's: it only stands in
+    // for a container that says nothing.
+    @Test fun aStoredLengthThatWasNotDecodedDoesNotReplaceTheContainerLength() {
+        val sr = 44100
+        val src = FakeSource("a", 26 * sr, claimedFrames = 52 * sr)
+        val t = make(FakeNative(capacity = 8192), mapOf("a" to { src }))
+        assertEquals(52_000L, load(t, "a", 26_000).durationMs)
+        t.seek(40_000)
+        waitFor("seek") { "beginSeek(40000)" in log }
+        assertTrue(log.toString(), "seekTo(40000000)" in log)
+    }
+
+    // Item 3. The length shrank under a position that was already past it.
+    @Test fun aLengthThatShrinksBelowThePositionSeeksToTheNewEnd() {
+        val sr = 44100
+        val nat = FakeNative(capacity = 8192)
+        val src = FakeSource("a", 26 * sr, claimedFrames = 52 * sr)
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a")
+        t.seek(40_000)
+        waitFor("seek") { "beginSeek(40000)" in log }
+        t.setDuration("a", 26_000)
+        waitFor("seek to the new end") { "beginSeek(26000)" in log }
+        waitFor("end") { "end" in log }
+        assertEquals(26_000L, nat.pos)
+        // The same length again changes nothing.
+        t.setDuration("a", 26_000)
+        t.seek(1_000)
+        waitFor("seek") { "beginSeek(1000)" in log }
+        assertEquals(1, logged().count { it == "beginSeek(26000)" })
+    }
+
+    // A seek made while the length was the container's put the decoder where the container's map has that time.
+    @Test fun aSeekMadeUnderTheContainerLengthIsMadeAgainWhenTheLengthComes() {
+        val sr = 44100
+        val nat = FakeNative(capacity = 8192)
+        val src = FakeSource("a", 26 * sr, claimedFrames = 52 * sr)
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a")
+        assertEquals(10L * sr, seekLandsAt(t, nat, 20_000))  // 20 s of 52 = 10 s of the 26 the file holds
+        val before = seeks()
+        t.setDuration("a", 26_000)
+        assertEquals(20L * sr, landing(nat, before))
+        assertEquals(2, logged().count { it == "beginSeek(20000)" })
+    }
+
+    // No seek was made and the position is inside the new length: the audio in the ring is the right audio.
+    @Test fun aNewLengthLeavesAPlayerThatNeverSeekedAlone() {
+        val sr = 44100
+        val nat = FakeNative(capacity = 8192)
+        val src = FakeSource("a", 26 * sr, claimedFrames = 52 * sr)
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a")
+        t.setDuration("a", 26_000)
+        t.setDuration("b", 1_000)
+        Thread.sleep(80)
+        assertEquals(26_000L, t.durationMs)
+        assertEquals(0, seeks())
+    }
+
+    // At the end of the song there is nothing to put right, and a seek would take "ended" back to "paused".
+    @Test fun aNewLengthDoesNotSeekAPlayerThatEnded() {
+        val sr = 44100
+        val nat = FakeNative(capacity = 8192)
+        val src = FakeSource("a", 26 * sr, claimedFrames = 52 * sr)
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a")
+        t.seek(40_000)
+        waitFor("seek") { "beginSeek(40000)" in log }
+        nat.st = MrTransport.STATE_ENDED
+        t.setDuration("a", 26_000)
+        Thread.sleep(80)
+        assertEquals(26_000L, t.durationMs)
+        assertEquals(1, seeks())
     }
 
     // The peaks pass decodes the whole file too, and usually gets to the end first.

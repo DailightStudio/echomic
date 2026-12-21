@@ -522,7 +522,7 @@ class MrImportPlugin :
         }
         val title = (name ?: uri.lastPathSegment ?: "MR").substringBeforeLast('.').ifBlank { "MR" }
         // Sidecar first: a media file without one is an orphan and gets purged.
-        if (!writeSidecar(sidecar, title, dur) || !part.renameTo(dest)) {
+        if (!writeSidecar(sidecar, title, dur, decoded = false) || !part.renameTo(dest)) {
             part.delete()
             sidecar.delete()
             return mapOf("error" to "unreadable")
@@ -532,16 +532,21 @@ class MrImportPlugin :
             "file" to dest.absolutePath,
             "title" to title,
             "durationMs" to dur,
+            "decoded" to false,
             "bytes" to dest.length(),
         )
     }
 
-    /** Writes `{title, durationMs}` via a temp file + rename so it is never torn. */
-    private fun writeSidecar(target: File, title: String, durationMs: Long): Boolean {
+    /**
+     * Writes `{title, durationMs, decoded}` via a temp file + rename so it is never torn. [decoded]: the length
+     * was counted by a whole decode ([setDuration]); false: it is what the container said at import.
+     */
+    private fun writeSidecar(target: File, title: String, durationMs: Long, decoded: Boolean): Boolean {
         val tmp = File(target.parentFile, target.name + ".tmp")
         return try {
             FileOutputStream(tmp).use { out ->
-                out.write(JSONObject().put("title", title).put("durationMs", durationMs).toString().toByteArray())
+                val json = JSONObject().put("title", title).put("durationMs", durationMs).put("decoded", decoded)
+                out.write(json.toString().toByteArray())
                 out.fd.sync()
             }
             tmp.renameTo(target)
@@ -629,6 +634,7 @@ class MrImportPlugin :
                     "file" to f.absolutePath,
                     "title" to side.optString("title", ""),
                     "durationMs" to side.optLong("durationMs", 0L),
+                    "decoded" to side.optBoolean("decoded", false),
                     "bytes" to f.length(),
                     "modifiedMs" to f.lastModified(),
                 ),
@@ -638,8 +644,8 @@ class MrImportPlugin :
     }
 
     /**
-     * Stores the decoded length of [path] (a direct child of `mr/`) in its sidecar, in place of the container's
-     * estimate the import wrote; the title stays.
+     * Stores the decoded length of [path] (a direct child of `mr/`) in its sidecar, marked as decoded, in place of
+     * the container's estimate the import wrote; the title stays.
      */
     private fun setDuration(path: String, durationMs: Long): Boolean {
         val f = File(path).canonicalFile
@@ -647,7 +653,7 @@ class MrImportPlugin :
         if (durationMs <= 0 || f.parentFile != dir || !isMedia(f)) return false
         val sidecar = File(dir, f.nameWithoutExtension + ".json")
         val side = readSidecar(sidecar) ?: return false
-        return writeSidecar(sidecar, side.optString("title", ""), durationMs)
+        return writeSidecar(sidecar, side.optString("title", ""), durationMs, decoded = true)
     }
 
     /** Deletes [path] (and its sidecar) only when it is a direct child of `mr/`. */

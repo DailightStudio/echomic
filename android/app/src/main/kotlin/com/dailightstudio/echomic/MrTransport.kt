@@ -41,7 +41,14 @@ interface MrNative {
  * holds, and the extractor's seek only maps time onto bytes from that same claim, so no seek can check it).
  * The load answers with it at once, as provisional. The length is the number of frames decoded from the start
  * to the end of the file, from whichever gets there first: the peaks pass ([setDuration]) or this thread
- * ([onDuration]). [durationMs], and with it the seek clamp, is that value from then on.
+ * ([onDuration]). [durationMs], and with it the seek clamp, is that value from then on. It is stored with the
+ * song, and a later load hands it back (`decoded`): then it is the length from the start.
+ *
+ * Seek: the extractor's seek is in the container's timeline. Once the decoded length is known and differs from
+ * the container's by more than [DECODE_SEEK_MS], time T of the audio is not where the extractor puts T (52 s
+ * claimed, 26 s held: a seek to 20 s lands on 10 s; 58 s claimed, 66 s held: nothing past 58 s can be reached).
+ * Such a file is seeked by decoding: the frames up to the target are read and dropped, from where the decoder
+ * is (from the start for a target behind it), one chunk per loop pass, so a later seek, load or unload ends it.
  *
  * Callbacks (`done`, [onDuration], [onError]) run on the decode thread; the caller marshals to its own thread.
  *
@@ -57,13 +64,17 @@ class MrTransport(
     private val onDuration: (ms: Long) -> Unit = {},
     private val onError: (code: String) -> Unit,
 ) {
-    /** [error] null on success; else `unreadable`, `unsupportedRate` or `closed`. [durationMs] is the container's. */
+    /**
+     * [error] null on success; else `unreadable`, `unsupportedRate` or `closed`. [durationMs] is the container's,
+     * or the decoded length the load was given.
+     */
     class LoadResult(val error: String?, val durationMs: Long = 0, val sampleRate: Int = 0, val channels: Int = 0)
 
     private sealed interface Cmd
     private class Load(
         val path: String,
         val hintMs: Long,
+        val decoded: Boolean,
         val allowed: () -> Boolean,
         val done: (LoadResult) -> Unit,
     ) : Cmd
@@ -86,9 +97,19 @@ class MrTransport(
         private set
 
     // ---- any thread ---------------------------------------------------------------------------
-    /** [allowed] is re-checked on the decode thread right before the load; false -> error `recording`. */
-    fun load(path: String, durationHintMs: Long, allowed: () -> Boolean = { true }, done: (LoadResult) -> Unit) {
-        if (!submit(Load(path, durationHintMs, allowed, done))) done(LoadResult("closed"))
+    /**
+     * [allowed] is re-checked on the decode thread right before the load; false -> error `recording`.
+     * [durationHintMs] is the length stored with the song: with [decoded] it was counted by a whole decode and is
+     * the length; without, it only stands in for a container that gives none.
+     */
+    fun load(
+        path: String,
+        durationHintMs: Long,
+        allowed: () -> Boolean = { true },
+        decoded: Boolean = false,
+        done: (LoadResult) -> Unit,
+    ) {
+        if (!submit(Load(path, durationHintMs, decoded, allowed, done))) done(LoadResult("closed"))
     }
 
     fun unload(done: () -> Unit) {
@@ -177,6 +198,8 @@ class MrTransport(
     // then only what the container's seek map says it is, so the count would not be a length).
     private var counted = 0L
     private var endKnown = false  // [durationMs] is a decoded length, no longer the container's
+    private var claimedMs = 0L    // what the container says (the timeline of the extractor's seek), 0 = nothing
+    private var skipLeft = 0L     // a seek by decoding: frames still to read and drop before the target
     private var eof = false
     private var backoff = false
     private var chunk = FloatArray(0)
@@ -227,10 +250,11 @@ class MrTransport(
         try {
             while (current()) {
                 val busy = source != null && !eof
-                val r = if (busy) room() else 0
+                val skipping = busy && skipLeft > 0  // dropped frames need no room in the ring
+                val r = if (busy && !skipping) room() else 0
                 val cmd = when {
                     !busy -> queue.take()
-                    !backoff && r >= CHUNK_FRAMES -> queue.poll()
+                    skipping || (!backoff && r >= CHUNK_FRAMES) -> queue.poll()
                     // No room: consumption is imminent only while playing; otherwise sleep long,
                     // play/seek/load wake the thread (a guard that is still armed just leaves the
                     // reserve unfilled until then).
@@ -247,7 +271,7 @@ class MrTransport(
                 }
                 if (busy) {
                     backoff = false
-                    if (room() >= CHUNK_FRAMES) pump()
+                    if (skipping || room() >= CHUNK_FRAMES) pump()
                 }
             }
         } catch (e: InterruptedException) {
@@ -280,9 +304,17 @@ class MrTransport(
                 cmd.done()
             }
             is Seek -> doSeek(cmd.ms)
-            is SetDuration -> if (source != null && cmd.path == path && cmd.ms > 0) {
+            is SetDuration -> if (
+                source != null && cmd.path == path && cmd.ms > 0 && !(endKnown && durationMs == cmd.ms)
+            ) {
                 endKnown = true
                 durationMs = cmd.ms
+                // The position was set under the old length: it can be past the new end, and after a seek the
+                // decoder is where the container's timeline put it, not at that time of the audio. Seek again,
+                // to the same (clamped) position. Not at the end of the song: there is nothing to put right,
+                // and a seek would take the state back from "ended".
+                val pos = n.positionMs()
+                if (n.state() != STATE_ENDED && (pos > cmd.ms || (counted < 0 && seeksByDecoding()))) doSeek(pos)
             }
             Wake -> {}
             Stop -> {
@@ -311,8 +343,11 @@ class MrTransport(
             cmd.done(LoadResult("unreadable"))
             return
         }
-        // Provisional (see the class doc): nothing is decoded to answer the load.
-        val dur = if (src.durationUs > 0) src.durationUs / 1000 else cmd.hintMs
+        // The decoded length, when one was stored. Else provisional (see the class doc): nothing is decoded to
+        // answer the load.
+        val claimed = if (src.durationUs > 0) src.durationUs / 1000 else 0L
+        val known = cmd.decoded && cmd.hintMs > 0
+        val dur = if (known || claimed <= 0) cmd.hintMs else claimed
         val freeBefore = n.freeFrames()
         val rc = if (dur > 0) n.load(src.sampleRate, dur) else 2
         if (rc != 0) {
@@ -325,7 +360,9 @@ class MrTransport(
         source = src
         path = cmd.path
         counted = 0
-        endKnown = false
+        endKnown = known
+        claimedMs = claimed
+        skipLeft = 0
         eof = false
         backoff = false
         pendOff = 0
@@ -337,12 +374,18 @@ class MrTransport(
         cmd.done(LoadResult(null, dur, src.sampleRate, src.channels))
     }
 
+    /** The extractor's seek would land elsewhere (see the class doc): the target is reached by decoding. */
+    private fun seeksByDecoding() =
+        endKnown && claimedMs > 0 && Math.abs(durationMs - claimedMs) > DECODE_SEEK_MS
+
     private fun doSeek(ms: Long) {
         val src = source ?: return
         val dur = durationMs
         val target = if (dur > 0) ms.coerceIn(0, dur) else maxOf(ms, 0)
+        val byDecoding = seeksByDecoding()
+        skipLeft = 0
         try {
-            src.seekTo(target * 1000)
+            if (!byDecoding) src.seekTo(target * 1000)
         } catch (e: Exception) {
             fail()
             return
@@ -353,8 +396,25 @@ class MrTransport(
         pendOff = 0
         pendFrames = 0
         pushStalls = 0
-        counted = if (target == 0L) 0 else -1
         eof = false
+        if (!byDecoding) {
+            counted = if (target == 0L) 0 else -1
+            return
+        }
+        // The player has the position already (above); the decoder gets there in [pump], chunk by chunk.
+        // Forward from where it is; only a target behind it (or a decoder an extractor seek left at an unknown
+        // frame) starts over from 0, the one place every seek map agrees on.
+        val want = target * src.sampleRate / 1000
+        if (counted < 0 || counted > want) {
+            try {
+                src.seekTo(0)
+            } catch (e: Exception) {
+                fail()
+                return
+            }
+            counted = 0
+        }
+        skipLeft = want - counted
     }
 
     // One chunk: decode (unless a previous partial push is pending) and push.
@@ -365,6 +425,10 @@ class MrTransport(
             if (pendFrames == 0) {
                 val got = src.read(chunk)
                 if (got <= 0) {
+                    if (skipLeft > 0) {  // the audio ended before the seek target: the position is where it ended
+                        skipLeft = 0
+                        n.beginSeek(counted * 1000 / src.sampleRate)
+                    }
                     // The whole file went through the decoder, start to end: that count is its length.
                     if (counted > 0 && !endKnown) {
                         endKnown = true
@@ -377,8 +441,12 @@ class MrTransport(
                     return
                 }
                 if (counted >= 0) counted += got
-                pendOff = 0
-                pendFrames = got
+                val skip = minOf(skipLeft, got.toLong()).toInt()
+                skipLeft -= skip
+                pendOff = skip
+                pendFrames = got - skip
+                // What is left of the chunk that crossed the target is pushed on a later pass, when the ring has room.
+                if (skip > 0) return
             }
             bb.clear()
             bb.asFloatBuffer().put(chunk, pendOff * ch, pendFrames * ch)
@@ -411,6 +479,7 @@ class MrTransport(
         val s = source
         source = null
         path = null
+        skipLeft = 0
         pendOff = 0
         pendFrames = 0
         try { s?.close() } catch (e: Exception) { }
@@ -420,6 +489,10 @@ class MrTransport(
         const val CHUNK_FRAMES = 4096
 
         internal const val STATE_PLAYING = 2
+        internal const val STATE_ENDED = 3
+
+        /** Decoded and container length further apart than this: seek by decoding (see the class doc). */
+        internal const val DECODE_SEEK_MS = 300L
 
         /**
          * Frames to keep unwritten after a load/seek while a block may still be in flight: one block

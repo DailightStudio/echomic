@@ -37,12 +37,12 @@ bool fileEchoTooLong(int? durationMs, int maxSeconds) =>
 /// container estimate that is seconds off for VBR files) only stands in until the peaks arrive, or when there
 /// are none. Nothing else in the flow may read the metadata length.
 class FileEchoLength {
-  const FileEchoLength._(this.ms, this.span);
+  const FileEchoLength._(this.ms, this.span, {this.decoded = false});
 
   factory FileEchoLength(int? metaMs, Peaks? peaks) {
     final decoded = peaks?.durationMs ?? 0;
     if (peaks == null || decoded <= 0) return FileEchoLength._(metaMs, null);
-    if (peaks.complete) return FileEchoLength._(decoded, 1);
+    if (peaks.complete) return FileEchoLength._(decoded, 1, decoded: true);
     // A decode that stopped early is a lower bound of the length, not the length.
     if (metaMs == null) return const FileEchoLength._(null, null);
     final ms = math.max(metaMs, decoded);
@@ -51,6 +51,13 @@ class FileEchoLength {
 
   /// Null = not known.
   final int? ms;
+
+  /// [ms] was counted by a whole decode: it is the length the render will see, not an estimate of it.
+  final bool decoded;
+
+  /// [ms] when a whole decode counted it, else null. The render is told: its progress and the space it asks
+  /// for then go by the length, not by the container's estimate.
+  int? get decodedMs => decoded ? ms : null;
 
   /// Share of the range bar the peaks fill: the bar is always the whole file ([ms]), never a crop of the peaks,
   /// so this is 1 unless the decode was partial. Null = no waveform to draw.
@@ -173,16 +180,19 @@ class FileEcho {
 
   /// Starts a render; null when it started, else the refusal code
   /// (`bad_args | busy | recording | no_space | io_error | unsupported`). Progress and the
-  /// result arrive on [events].
+  /// result arrive on [events]. [decodedMs]: the file's length when a whole decode counted it
+  /// ([FileEchoLength.decodedMs]).
   Future<String?> render({
     required String uri,
     required int maxSeconds,
     required FileEchoPreset preset,
+    int? decodedMs,
   }) async {
     try {
       await _channel.invokeMethod<bool>('render', {
         'uri': uri,
         'maxSeconds': maxSeconds,
+        if (decodedMs != null) 'decodedMs': decodedMs,
         'delayMs': preset.delayMs,
         'feedback': preset.feedback,
         'tone': preset.tone,
@@ -309,6 +319,7 @@ Future<String?> addEchoToFile(
     uri: picked.uri,
     maxSeconds: fileEchoMaxSeconds(premium),
     preset: preset,
+    decodedMs: choice.length.decodedMs,
   );
   if (refused != null) {
     await sub.cancel();

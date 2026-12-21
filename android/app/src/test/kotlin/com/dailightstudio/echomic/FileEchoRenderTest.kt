@@ -89,6 +89,7 @@ class FileEchoRenderTest {
         stem: String = "echo_song",
         hasSpace: (Long) -> Boolean = { true },
         diskFull: () -> Boolean = { false },
+        decodedMs: Long = 0,
     ): FileEchoOutcome =
         FileEchoRender.render(
             openSource = { src },
@@ -102,6 +103,7 @@ class FileEchoRenderTest {
             hasSpace = hasSpace,
             rename = rename,
             diskFull = diskFull,
+            decodedMs = decodedMs,
         )
 
     @Test fun writeFailuresOnAFullDiskAreNoSpaceNotWriteFailed() {
@@ -209,10 +211,48 @@ class FileEchoRenderTest {
         assertTrue(p.all { it in 0.0..0.99 })
         assertEquals(0.99, p.last(), 1e-9)
         assertEquals(120 * sr, at.last())  // the top only with the last frame
-        // never silent for long: no stretch without a report is half of the render
-        val gaps = (listOf(0) + at).zipWithNext { a, b -> b - a }
-        assertTrue("longest stretch without progress: ${gaps.max()} frames, $at", gaps.max() < 60 * sr)
-        assertTrue("reports after the claim: $at", at.count { it > 4 * sr && it < 100 * sr } >= 5)
+        // Past the claim it still moves: the three percent the claim leaves (round 6, item 4) are spent one per
+        // third of the log scale, so the reports get rarer the further the audio outruns its container.
+        assertTrue("reports after the claim: $at", at.count { it > 4 * sr && it < 100 * sr } >= 2)
+    }
+
+    // Round 6, item 4: an input exactly as long as its container says stood at 0.89 when its last frame went in,
+    // and the next report was 0.99.
+    @Test fun progressDoesNotJumpAtTheEndOfAnInputAsLongAsItsContainerSays() {
+        val p = mutableListOf<Double>()
+        run(FakeSource(800_000, sampleRate = 8000), maxSeconds = 600, progress = p)
+        assertEquals(0.99, p.last(), 1e-9)
+        val steps = (listOf(0.0) + p).zipWithNext { a, b -> b - a }
+        assertTrue("largest step ${steps.max()}: $p", steps.max() <= 0.03 + 1e-9)
+    }
+
+    // A length a whole decode counted is the length: a straight line to the end, nothing held back.
+    @Test fun progressIsAStraightLineOverADecodedLength() {
+        val sr = 8000
+        val at = mutableListOf<Int>()
+        val p = mutableListOf<Double>()
+        // The container says 5 s; the decode counted the 66 s the file holds.
+        val src = FakeSource(66 * sr, channels = 1, claimedFrames = 5 * sr)
+        val out = FileEchoRender.render(
+            openSource = { src },
+            openSink = { t, r, ch -> FakeSink(t, r, ch) },
+            tmp = tmp, destDir = dest, stem = "echo_song", maxSeconds = 600, isCancelled = { false },
+            onProgress = { p += it; at += src.given },
+            decodedMs = 66_000,
+        )
+        assertEquals("done", out.code)
+        assertEquals(p.sorted(), p)
+        assertEquals(0.99, p.last(), 1e-9)
+        val steps = (listOf(0.0) + p).zipWithNext { a, b -> b - a }
+        assertTrue("largest step ${steps.max()}: $p", steps.max() <= 0.02 + 1e-9)
+        // Every report is where the frames are: p of the way through the 66 s (to a chunk and a percent).
+        for ((v, frames) in p.zip(at)) {
+            assertEquals("$v at $frames", frames.toDouble() / (66 * sr), v / 0.99, 0.02)
+        }
+        assertEquals(1.0, FileEchoRender.progress(10, 10, 1000, decoded = true), 1e-12)
+        assertEquals(0.5, FileEchoRender.progress(5, 10, 1000, decoded = true), 1e-12)
+        assertEquals(1.0, FileEchoRender.progress(20, 10, 1000, decoded = true), 1e-12)
+        assertEquals(0.5, FileEchoRender.progress(500, 2000, 1000, decoded = true), 1e-12)  // the cap cuts it
     }
 
     @Test fun progressRuleNeverGoesBackAndReachesTheEndOnlyAtTheCap() {
@@ -231,12 +271,12 @@ class FileEchoRenderTest {
             assertEquals(1.0, FileEchoRender.progress(cap + 5, claim, cap), 1e-12)
         }
         // An input as long as its container says moves in a straight line, and is not at the end before the cap.
-        assertEquals(0.45, FileEchoRender.progress(5, 10, 1000), 1e-12)
-        assertEquals(0.9, FileEchoRender.progress(10, 10, 1000), 1e-12)
+        assertEquals(0.485, FileEchoRender.progress(5, 10, 1000), 1e-12)
+        assertEquals(0.97, FileEchoRender.progress(10, 10, 1000), 1e-12)
         // Past the claim: the same step for every doubling.
         val a = FileEchoRender.progress(20, 10, 1000) - FileEchoRender.progress(10, 10, 1000)
         val b = FileEchoRender.progress(400, 10, 1000) - FileEchoRender.progress(200, 10, 1000)
-        assertTrue(a > 0.01)
+        assertTrue(a > 0.004)
         assertEquals(a, b, 1e-12)
     }
 
@@ -449,19 +489,35 @@ class FileEchoRenderTest {
         val src = FakeSource(10_000, sampleRate = 48_000, channels = 2)
         val out = run(src, maxSeconds = 600, sinks = sinks, hasSpace = { asked = it; false })
         assertEquals("no_space", out.code)
-        // The cap + the 8 s tail, stereo, 16 bit: the container's "under 1 s" is no bound on what gets written
-        // (round 5, finding 6: the claim was asked for, and a file that decodes longer could fill the disk).
-        assertEquals(48_000L * 2 * 2 * (600 + 8), asked)
+        // The container's length with its margin (under 1 s: 1 s) + the 8 s tail, stereo, 16 bit.
+        assertEquals(48_000L * 2 * 2 * (1 + 8), asked)
         assertTrue(sinks.isEmpty() && src.closed)
         assertFalse(tmp.exists())
         assertEquals(emptyList<String>(), dest.list()?.toList() ?: emptyList<String>())
     }
 
-    @Test fun neededBytesUsesTheCapWhateverTheContainerSays() {
+    // Round 6, item 5: the cap (10 minutes, 200 MB and more) was asked for whatever the file, and a 10 s clip was
+    // refused on a device that had room for a hundred of it.
+    @Test fun spaceIsAskedForTheDecodedLengthElseTheContainerLengthWithAMargin() {
         var asked = -1L
+        // Nothing known: the cap.
         run(FakeSource(1000, reportDuration = false, channels = 2), maxSeconds = 100, hasSpace = { asked = it; true })
         assertEquals(8000L * 2 * 2 * (100 + 8), asked)
+        // The container's 10 s: half as much again (the audio can outrun it; a write that fails is no_space too).
         run(FakeSource(8000 * 66, channels = 2, claimedFrames = 8000 * 10), maxSeconds = 100, hasSpace = { asked = it; true })
+        assertEquals(8000L * 2 * 2 * (15 + 8), asked)
+        // ...but never more than the cap.
+        run(FakeSource(8000 * 90, channels = 2), maxSeconds = 100, hasSpace = { asked = it; true })
+        assertEquals(8000L * 2 * 2 * (100 + 8), asked)
+        // A decoded length is the length: no margin, whatever the container says.
+        run(
+            FakeSource(8000 * 66, channels = 2, claimedFrames = 8000 * 10), maxSeconds = 100, decodedMs = 66_000,
+            hasSpace = { asked = it; true },
+        )
+        assertEquals(8000L * 2 * 2 * (66 + 8), asked)
+        run(FakeSource(8000 * 10, channels = 2), maxSeconds = 100, decodedMs = 9_500, hasSpace = { asked = it; true })
+        assertEquals(8000L * 2 * 2 * (10 + 8), asked)
+        run(FakeSource(8000 * 200, channels = 2), maxSeconds = 100, decodedMs = 200_000, hasSpace = { asked = it; true })
         assertEquals(8000L * 2 * 2 * (100 + 8), asked)
         run(FakeSource(8000 * 200, channels = 6), maxSeconds = 100, hasSpace = { asked = it; true })
         assertEquals(8000L * 1 * 2 * (100 + 8), asked)  // 6 channels are written as mono

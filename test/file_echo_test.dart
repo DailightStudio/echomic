@@ -65,6 +65,18 @@ void main() {
         expect(FileEchoLength(58000, peaks(0)).span, isNull);
       });
 
+      // Waveform round 6, items 4 and 5: the render is told the length only when a whole decode counted it.
+      test('only a whole decode is a decoded length', () {
+        expect(FileEchoLength(58000, peaks(66000)).decodedMs, 66000);
+        expect(FileEchoLength(null, peaks(66000)).decodedMs, 66000);
+        expect(FileEchoLength(58000, null).decodedMs, isNull);
+        expect(FileEchoLength(58000, peaks(0)).decodedMs, isNull);
+        expect(FileEchoLength(58000, peaks(50000, complete: false)).decodedMs,
+            isNull);
+        expect(FileEchoLength(40000, peaks(50000, complete: false)).decodedMs,
+            isNull);
+      });
+
       test('a whole decode is the length, whatever the metadata says', () {
         for (final meta in [58000, 66000, 700000, 0, null]) {
           final l = FileEchoLength(meta, peaks(66000));
@@ -209,6 +221,12 @@ void main() {
         'tone': 0.7,
         'reverbMix': 0.25,
       });
+      await FileEcho.instance.render(
+          uri: 'content://a/1',
+          maxSeconds: 60,
+          preset: _presets[1],
+          decodedMs: 66000);
+      expect(seen!.arguments['decodedMs'], 66000);
       messenger.setMockMethodCallHandler(
           _echoChannel, (c) async => throw PlatformException(code: 'busy'));
       expect(
@@ -402,6 +420,8 @@ void main() {
       final render = calls.firstWhere((c) => c.method == 'render');
       expect(render.arguments['maxSeconds'], 60);
       expect(render.arguments['uri'], 'content://x/1');
+      expect((render.arguments as Map).containsKey('decodedMs'), isFalse,
+          reason: 'only the metadata is known: no decoded length to tell');
       expect(logged['file_echo'],
           {'file_echo_result': 'done', 'len_bucket': '3-6m', 'premium': 0});
       // Reloaded: the new file is listed under its source name.
@@ -438,6 +458,8 @@ void main() {
       }
       final render = calls.firstWhere((c) => c.method == 'render');
       expect(render.arguments['maxSeconds'], 60);
+      // Round 6: the render is told the 66 s, so its progress and its space check go by them too.
+      expect(render.arguments['decodedMs'], 66000);
       expect(logged['file_echo'],
           {'file_echo_result': 'done', 'len_bucket': '1-3m', 'premium': 0});
     });

@@ -21,14 +21,14 @@ import java.util.concurrent.Executors
  * Methods (channel `com.dailightstudio.echomic/file_echo`):
  *  - `supported` -> true. The Dart entry point shows only when this answers (a platform without the plugin throws
  *    MissingPluginException, which reads as "not supported").
- *  - `render {uri, maxSeconds, delayMs, feedback, tone, reverbMix}` -> true once started; refused with a
+ *  - `render {uri, maxSeconds, decodedMs?, delayMs, feedback, tone, reverbMix}` -> true once started; refused with a
  *    PlatformException code `bad_args` | `busy` | `recording` | `no_space` | `io_error` (the Recordings folder
  *    cannot be made and the volume is not full).
  *  - `cancel` -> null; the running render ends with an `error` event, code `cancelled`, at once (a decoder that
  *    is still opening finishes and cleans up in the background, a new render queues behind it).
  * Events (`.../file_echo_events`): `{type: progress, p: 0..0.99}`, `{type: done, path}`,
  * `{type: error, code: unreadable | write_failed | no_space | cancelled}` (`no_space`: the free space does not
- * cover the worst-case WAV for this file, known only once it is opened).
+ * cover the WAV expected for this file, known only once it is opened).
  *
  * The WAV is written to `cacheDir/echo_render.tmp` and moved into the recordings directory only after the writer
  * closed; cancel and errors delete it and a leftover one (killed process) is deleted when the plugin attaches.
@@ -99,6 +99,7 @@ class FileEchoPlugin :
             result.error("bad_args", "uri (content://) and maxSeconds required", null)
             return
         }
+        val decodedMs = call.argument<Number>("decodedMs")?.toLong() ?: 0L
         val delayMs = (call.argument<Number>("delayMs") ?: 0).toFloat()
         val feedback = (call.argument<Number>("feedback") ?: 0).toFloat()
         val tone = (call.argument<Number>("tone") ?: 0).toFloat()
@@ -135,6 +136,7 @@ class FileEchoPlugin :
                     destDir = RecordingFiles.dir(appContext),
                     stem = FileEchoRender.outputStem(AudioUri.displayName(appContext, uri)),
                     maxSeconds = maxSeconds,
+                    decodedMs = decodedMs,
                     isCancelled = { j.isCancelled },
                     onProgress = { p -> main.post { if (job === j) emit(mapOf("type" to "progress", "p" to p)) } },
                     diskFull = {
