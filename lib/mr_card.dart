@@ -16,6 +16,8 @@ class _MrCard extends StatefulWidget {
 class _MrCardState extends State<_MrCard> {
   // Seek position while the thumb is down; the live position is ignored then.
   double? _drag;
+  // The song the drag belongs to: a drag does not outlive its song or the player.
+  MrItem? _dragItem;
 
   MrController get _c => widget.controller;
 
@@ -44,6 +46,10 @@ class _MrCardState extends State<_MrCard> {
     final d = await _c.deviceSongs();
     if (!mounted) return;
     final messenger = ScaffoldMessenger.of(context);
+    if (d.failed) {
+      messenger.showSnackBar(const SnackBar(content: Text('음악 목록을 불러오지 못했어요')));
+      return;
+    }
     if (!d.granted) {
       messenger.showSnackBar(SnackBar(
         content: Text(d.permanentlyDenied
@@ -56,8 +62,8 @@ class _MrCardState extends State<_MrCard> {
       return;
     }
     if (d.items.isEmpty) {
-      messenger.showSnackBar(
-          const SnackBar(content: Text('30초 이상인 노래가 폰에 없어요')));
+      messenger
+          .showSnackBar(const SnackBar(content: Text('30초 이상인 노래가 폰에 없어요')));
       return;
     }
     final song = await showModalBottomSheet<DeviceSong>(
@@ -75,6 +81,7 @@ class _MrCardState extends State<_MrCard> {
       listenable: _c,
       builder: (context, _) {
         if (!_c.supported) return const SizedBox.shrink();
+        if (_c.loaded == null || _c.importing || _c.loading) _drag = null;
         final tt = Theme.of(context).textTheme;
         return Card(
           key: const Key('mrCard'),
@@ -142,6 +149,7 @@ class _MrCardState extends State<_MrCard> {
   List<Widget> _player(TextTheme tt) {
     final cs = Theme.of(context).colorScheme;
     final item = _c.loaded!;
+    if (!identical(_dragItem, item)) _drag = null;
     final dur = _c.durationMs;
     final max = dur > 0 ? dur.toDouble() : 1.0;
     final pos = (_drag ?? _c.positionMs.toDouble()).clamp(0.0, max);
@@ -188,7 +196,12 @@ class _MrCardState extends State<_MrCard> {
         min: 0,
         max: max,
         valueLabel: '${formatMmSs(pos.round())} / ${formatMmSs(dur)}',
-        onChanged: dur > 0 && !broken ? (v) => setState(() => _drag = v) : null,
+        onChanged: dur > 0 && !broken
+            ? (v) => setState(() {
+                  _drag = v;
+                  _dragItem = item;
+                })
+            : null,
         onChangeEnd: (v) {
           setState(() => _drag = null);
           _c.seek(v.round());
@@ -332,7 +345,8 @@ class _DeviceSongsSheetState extends State<_DeviceSongsSheet> {
                 s,
           ];
     return Padding(
-      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+      padding:
+          EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,

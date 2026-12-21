@@ -77,9 +77,14 @@ class DeviceSongs {
     this.permanentlyDenied = false,
     this.items = const [],
     this.imported,
+    this.failed = false,
   });
 
+  /// The request itself failed (busy, no activity, bad reply): not a denial.
+  const DeviceSongs.failure() : this(granted: false, failed: true);
+
   final bool granted;
+  final bool failed;
   final bool permanentlyDenied;
   final List<DeviceSong> items;
 
@@ -104,7 +109,7 @@ class PickedUri {
 /// No call throws: a missing plugin and the native `no_picker` code map to the
 /// "unsupported" value, every other native failure (`busy`, `no_activity`,
 /// `detached`, `bad_args`, ...) to the "failed" value (`unreadable`, null,
-/// not granted, empty, false).
+/// [DeviceSongs.failed], false).
 class MrImport {
   MrImport._();
 
@@ -145,7 +150,8 @@ class MrImport {
   /// Call only when the user opens the list.
   Future<DeviceSongs> deviceSongs() => _guard(() async {
         final raw = await _channel.invokeMethod<Map>('deviceSongs');
-        if (raw == null) return const DeviceSongs(granted: false);
+        if (raw == null || raw['error'] != null)
+          return const DeviceSongs.failure();
         return DeviceSongs(
           granted: raw['granted'] == true,
           permanentlyDenied: raw['permanentlyDenied'] == true,
@@ -158,8 +164,8 @@ class MrImport {
               : null,
         );
       },
-          unsupported: const DeviceSongs(granted: false),
-          failed: const DeviceSongs(granted: false));
+          unsupported: const DeviceSongs.failure(),
+          failed: const DeviceSongs.failure());
 
   Future<MrImportResult> importDeviceSong(int id) => _guard(() async {
         final raw =
@@ -178,18 +184,21 @@ class MrImport {
           unsupported: null, failed: null);
 
   /// Files currently in app MR storage (newest first), with the title and
-  /// duration stored at import time.
-  Future<List<MrFile>> list() => _guard(() async {
-        final raw = await _channel.invokeMethod<List>('list');
+  /// duration stored at import time. Null when the listing failed (native
+  /// answers `{error: unreadable}` when its worker throws): an empty list
+  /// means "no files", null means "unknown".
+  Future<List<MrFile>?> list() => _guard(() async {
+        final raw = await _channel.invokeMethod<Object>('list');
+        if (raw is! List) return null;
         return [
-          for (final m in (raw ?? const []))
+          for (final m in raw)
             MrFile.fromMap({
               'title': '',
               'durationMs': 0,
               ...(m as Map),
             }),
         ];
-      }, unsupported: const <MrFile>[], failed: const <MrFile>[]);
+      }, unsupported: null, failed: null);
 
   /// Deletes a file under app MR storage; false if refused or missing.
   Future<bool> delete(String file) => _guard(() async {
@@ -208,6 +217,8 @@ class MrImport {
       return unsupported;
     } on PlatformException catch (e) {
       return e.code == 'no_picker' ? unsupported : failed;
+    } on TypeError {
+      return failed; // a reply of the wrong shape
     }
   }
 }

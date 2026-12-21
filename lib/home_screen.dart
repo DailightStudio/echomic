@@ -167,7 +167,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Timer? _latencyTimer;
   StreamSubscription? _eventSub;
   final MrController _mr = MrController();
-  bool _mrAtRecordStart = false;
 
   final Map<String, DateTime> _lastParamSend = {};
   final Map<String, Timer> _pendingSend = {};
@@ -218,7 +217,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               final reason = event['reason'] as String? ?? 'unknown';
               final path = event['path'] as String?;
               final durationMs = (event['durationMs'] as num?)?.toInt() ?? 0;
-              Analytics.recordStop(reason, durationMs, mr: _mrAtRecordStart);
+              Analytics.recordStop(reason, durationMs, mr: _mr.playedInTake);
               if (path != null && reason != 'engine' && durationMs >= 10000) {
                 Engagement.recordingSaved();
               }
@@ -226,7 +225,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             }
             if (rec && !_recording) {
               _recStart = DateTime.now();
-              _mrAtRecordStart = _mr.loaded != null;
             }
             _mr.setRecording(rec);
             if (!rec) _recStart = null;

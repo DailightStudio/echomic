@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:echomic/ads.dart';
@@ -39,6 +41,11 @@ Map<String, Object> _nativeMap(MrFile f) => {
       'durationMs': f.durationMs,
       'bytes': f.bytes,
     };
+
+const _noReply = Object();
+
+MrItem _item(String name, {String title = 'Song'}) => MrItem(
+    file: '/mr/$name', title: title, durationMs: 1, addedAt: 0, lastUsedAt: 0);
 
 double _hz(int midi) => 440 * math.pow(2, (midi - 69) / 12).toDouble();
 
@@ -105,8 +112,8 @@ void main() {
       expect(again.items, hasLength(2));
       expect(await again.reconcile([_file('a.mp3'), _file('stray.m4a')]),
           isTrue); // path moved back
-      expect(await again.reconcile([_file('a.mp3'), _file('stray.m4a')]),
-          isFalse);
+      expect(
+          await again.reconcile([_file('a.mp3'), _file('stray.m4a')]), isFalse);
     });
 
     test('over 1 GB shows the delete hint', () async {
@@ -160,6 +167,9 @@ void main() {
   var nativeFiles = <MrFile>[];
   final logged = <String, Map<String, Object>>{};
   var routeOutput = 'wired';
+  late Future<Object?> Function() mrLoadReply;
+  late Future<Object?> Function()? listReply;
+  late Future<Object?> Function(MethodCall)? importReply;
 
   void installChannels() {
     audioCalls = [];
@@ -176,7 +186,7 @@ void main() {
         case 'mrSupported':
           return mrSupported;
         case 'mrLoad':
-          return {'durationMs': 90000};
+          return mrLoadReply();
         case 'mrPlay':
           return true;
         case 'mrUnload':
@@ -188,7 +198,14 @@ void main() {
     });
     messenger.setMockMethodCallHandler(_import, (call) async {
       importCalls.add(call);
+      final custom = importReply;
+      if (custom != null) {
+        final r = await custom(call);
+        if (r != _noReply) return r;
+      }
       if (call.method == 'list') {
+        final custom = listReply;
+        if (custom != null) return custom();
         return [for (final f in nativeFiles) _nativeMap(f)];
       }
       if (call.method == 'delete') return true;
@@ -209,12 +226,12 @@ void main() {
     });
     messenger.setMockStreamHandler(_events,
         MockStreamHandler.inline(onListen: (a, s) {
-          engineSink = s;
-        }));
+      engineSink = s;
+    }));
     messenger.setMockStreamHandler(_importEvents,
         MockStreamHandler.inline(onListen: (a, s) {
-          importSink = s;
-        }));
+      importSink = s;
+    }));
   }
 
   void removeChannels() {
@@ -231,6 +248,9 @@ void main() {
     mrSupported = true;
     nativeFiles = [];
     routeOutput = 'wired';
+    mrLoadReply = () async => {'durationMs': 90000};
+    listReply = null;
+    importReply = null;
     logged.clear();
     Analytics.logTap = (name, params) => logged[name] = params;
     SharedPreferences.setMockInitialValues({'guideShown': true});
@@ -355,6 +375,222 @@ void main() {
       c.dispose();
     });
 
+    test('a load that fails with anything but "recording" unloads the card',
+        () async {
+      final messages = <String>[];
+      final c = MrController()..onMessage = messages.add;
+      await c.init();
+      expect(await c.load(_item('a.mp3')), isTrue);
+      expect(c.loaded, isNotNull);
+
+      mrLoadReply = () async => {'error': 'recording'};
+      expect(await c.load(_item('b.mp3')), isFalse);
+      expect(c.loaded?.file, '/mr/a.mp3'); // refused: native kept the song
+      expect(c.state, MrPlayState.paused);
+
+      for (final err in ['unreadable', 'unsupportedRate']) {
+        mrLoadReply = () async => {'durationMs': 90000};
+        expect(await c.load(_item('a.mp3')), isTrue);
+        mrLoadReply = () async => {'error': err};
+        expect(await c.load(_item('b.mp3')), isFalse, reason: err);
+        expect(c.loaded, isNull, reason: err);
+        expect(c.state, MrPlayState.none, reason: err);
+        expect(c.durationMs, 0, reason: err);
+      }
+      c.dispose();
+    });
+
+    test('a level event without mrState while loaded means nothing is loaded',
+        () async {
+      final c = MrController()..onMessage = (_) {};
+      await c.init();
+      await c.load(_item('a.mp3'));
+      c.onLevel({'type': 'level', 'mrPos': 10, 'mrState': 1});
+      expect(c.loaded, isNotNull);
+      c.onLevel({'type': 'level', 'rms': 0.1}); // native omits state 0
+      expect(c.loaded, isNull);
+      expect(c.state, MrPlayState.none);
+      c.dispose();
+    });
+
+    test('a level event during a load in flight does not unload it', () async {
+      final gate = Completer<Object?>();
+      final c = MrController()..onMessage = (_) {};
+      await c.init();
+      mrLoadReply = () => gate.future;
+      final f = c.load(_item('a.mp3'));
+      await Future<void>.delayed(Duration.zero);
+      expect(c.loading, isTrue);
+      c.onLevel({'type': 'level', 'rms': 0.1});
+      gate.complete({'durationMs': 5000});
+      expect(await f, isTrue);
+      expect(c.loaded, isNotNull);
+      c.dispose();
+    });
+
+    test('a share during a user pick neither loads nor leaves importing set',
+        () async {
+      final pick = Completer<Object?>();
+      importReply =
+          (call) async => call.method == 'pick' ? pick.future : _noReply;
+      final messages = <String>[];
+      final c = MrController()..onMessage = messages.add;
+      await c.init();
+      final picking = c.pickFile();
+      await Future<void>.delayed(Duration.zero);
+      expect(c.importing, isTrue);
+
+      importSink!
+          .success({'type': 'imported', ..._nativeMap(_file('share.mp3'))});
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      expect(c.library.items.single.file, '/mr/share.mp3');
+      expect(c.loaded, isNull);
+      expect(audioCalls.where((m) => m.method == 'mrLoad'), isEmpty);
+      expect(messages.single, contains('목록에 담았어요'));
+      expect(c.importing, isTrue);
+
+      pick.complete(_nativeMap(_file('pick.mp3', title: 'Picked')));
+      await picking;
+      expect(c.importing, isFalse);
+      expect(c.busy, isFalse);
+      expect(c.loaded?.title, 'Picked');
+      expect(messages.last, 'MR을 불러왔어요');
+      expect(logged['mr_import']!['mr_src'], 'pick');
+      c.dispose();
+    });
+
+    test('a share during a load in flight is kept and reported, not dropped',
+        () async {
+      final gate = Completer<Object?>();
+      final messages = <String>[];
+      final c = MrController()..onMessage = messages.add;
+      await c.init();
+      mrLoadReply = () => gate.future;
+      final f = c.load(_item('a.mp3'));
+      await Future<void>.delayed(Duration.zero);
+
+      importSink!
+          .success({'type': 'imported', ..._nativeMap(_file('late.mp3'))});
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      expect(c.library.items.single.file, '/mr/late.mp3');
+      expect(messages.single, contains('목록에 담았어요'));
+      expect(audioCalls.where((m) => m.method == 'mrLoad'), hasLength(1));
+      expect(logged['mr_import']!['mr_result'], 'ok');
+
+      gate.complete({'durationMs': 5000});
+      await f;
+      expect(c.loaded?.file, '/mr/a.mp3');
+      c.dispose();
+    });
+
+    test('init survives a failing listing: volume, share-in, index kept',
+        () async {
+      SharedPreferences.setMockInitialValues({
+        'guideShown': true,
+        kMrVolumeKey: 0.3,
+        kMrIndexKey: jsonEncode([_item('a.mp3', title: 'Kept').toJson()]),
+      });
+      for (final reply in <Future<Object?> Function()>[
+        () async => {'error': 'unreadable'}, // Android runOn reply
+        () async => throw PlatformException(code: 'busy'),
+      ]) {
+        listReply = reply;
+        importSink = null;
+        final c = MrController()..onMessage = (_) {};
+        await c.init();
+        expect(c.supported, isTrue);
+        expect(c.volume, closeTo(0.3, 1e-9));
+        expect(importSink, isNotNull, reason: 'share-in subscribed');
+        expect(c.library.items.single.title, 'Kept',
+            reason: 'a failed listing must not erase the library');
+        c.dispose();
+      }
+    });
+
+    test('init still subscribes when the library work throws', () async {
+      SharedPreferences.setMockInitialValues(
+          {'guideShown': true, kMrVolumeKey: 0.4});
+      listReply = () async => [
+            {'id': 'x'} // no file: MrFile.fromMap throws
+          ];
+      final c = MrController()..onMessage = (_) {};
+      await c.init();
+      expect(c.supported, isTrue);
+      expect(c.volume, closeTo(0.4, 1e-9));
+      expect(importSink, isNotNull);
+      c.dispose();
+    });
+
+    test('supported turns true only when init is done', () async {
+      final gate = Completer<Object?>();
+      listReply = () => gate.future;
+      final c = MrController()..onMessage = (_) {};
+      final f = c.init();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(c.supported, isFalse);
+      gate.complete(<Object?>[]);
+      await f;
+      expect(c.supported, isTrue);
+      c.dispose();
+    });
+
+    test('playedInTake is true only if the MR played during the take',
+        () async {
+      final c = MrController()..onMessage = (_) {};
+      await c.init();
+      await c.load(_item('a.mp3'));
+      c.setRunning(true);
+
+      c.setRecording(true); // loaded, never played
+      expect(c.playedInTake, isFalse);
+      c.setRecording(false);
+      expect(c.playedInTake, isFalse);
+
+      c.setRecording(true); // starts playing mid-take (play button)
+      expect(await c.play(), isTrue);
+      expect(c.playedInTake, isTrue);
+      c.setRecording(false);
+      expect(c.playedInTake, isTrue, reason: 'readable after the stop event');
+
+      await c.pause();
+      c.setRecording(true); // new take: paused throughout
+      expect(c.playedInTake, isFalse);
+      c.onLevel(
+          {'type': 'level', 'mrPos': 5, 'mrState': 2}); // native says playing
+      expect(c.playedInTake, isTrue);
+      c.setRecording(false);
+
+      c.onLevel({'type': 'level', 'mrPos': 5, 'mrState': 2});
+      c.setRecording(true); // already playing when the take starts
+      expect(c.playedInTake, isTrue);
+      c.dispose();
+    });
+
+    test('a failed song list is logged as unreadable, a denial as denied',
+        () async {
+      final c = MrController()..onMessage = (_) {};
+      await c.init();
+      for (final code in ['busy', 'no_activity', 'detached']) {
+        importReply = (call) async => call.method == 'deviceSongs'
+            ? throw PlatformException(code: code)
+            : _noReply;
+        logged.clear();
+        final d = await c.deviceSongs();
+        expect(d.failed, isTrue, reason: code);
+        expect(logged['mr_import']!['mr_result'], 'unreadable', reason: code);
+      }
+      importReply = (call) async => call.method == 'deviceSongs'
+          ? {'granted': false, 'permanentlyDenied': false, 'items': []}
+          : _noReply;
+      logged.clear();
+      final d = await c.deviceSongs();
+      expect(d.failed, isFalse);
+      expect(logged['mr_import']!['mr_result'], 'denied');
+      c.dispose();
+    });
+
     test('a native MR left from before is unloaded on init', () async {
       messenger.setMockMethodCallHandler(_audio, (call) async {
         audioCalls.add(call);
@@ -455,9 +691,8 @@ void main() {
     testWidgets('load and close are disabled while recording', (tester) async {
       nativeFiles = [_file('a.mp3')];
       await pumpHome(tester);
-      FilledButton add() => tester.widget<FilledButton>(
-          find.ancestor(
-              of: find.text('MR 넣기'), matching: find.byType(FilledButton)));
+      FilledButton add() => tester.widget<FilledButton>(find.ancestor(
+          of: find.text('MR 넣기'), matching: find.byType(FilledButton)));
       expect(add().onPressed, isNotNull);
       engineSink!.success({'type': 'record', 'recording': true});
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
@@ -493,7 +728,55 @@ void main() {
       });
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
       await tester.pump();
+      expect(logged['record_stop']!['mr'], 0,
+          reason: 'loaded but never played during the take');
+    });
+
+    testWidgets('record_stop mr is 1 when the MR played during the take',
+        (tester) async {
+      nativeFiles = [_file('a.mp3')];
+      await pumpHome(tester);
+      await loadFromRecent(tester);
+      await startEngine(tester);
+      await tester.tap(find.byKey(const Key('mrPlay')));
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
+      engineSink!.success({'type': 'record', 'recording': true});
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
+      engineSink!.success({
+        'type': 'record',
+        'recording': false,
+        'reason': 'user',
+        'durationMs': 3000,
+        'path': '/r.m4a',
+      });
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
       expect(logged['record_stop']!['mr'], 1);
+    });
+
+    testWidgets('a seek drag does not outlive its song', (tester) async {
+      nativeFiles = [_file('a.mp3')];
+      await pumpHome(tester);
+      await loadFromRecent(tester);
+      expect(find.text('00:00 / 01:30'), findsOneWidget);
+
+      final slider = find.byType(Slider).first;
+      final g = await tester.startGesture(tester.getCenter(slider));
+      await g.moveBy(const Offset(40, 0));
+      await tester.pump();
+      expect(find.text('00:00 / 01:30'), findsNothing); // thumb is mid-track
+
+      await tester.tap(find.byKey(const Key('mrClose')));
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
+      expect(find.byKey(const Key('mrAdd')), findsOneWidget);
+
+      await loadFromRecent(tester);
+      expect(find.text('00:00 / 01:30'), findsOneWidget,
+          reason: 'the new song starts at 0, not at the old drag position');
+      await g.up();
     });
 
     testWidgets('a session with the MR on the speaker gets no pitch score',

@@ -240,6 +240,7 @@ class MrController extends ChangeNotifier {
   /// can steer the pitch detector, so the session gets no score.
   bool speakerTainted = false;
   bool _playLogged = false;
+  bool _playedInTake = false;
   bool _disposed = false;
   StreamSubscription<Map<String, dynamic>>? _importSub;
 
@@ -249,16 +250,24 @@ class MrController extends ChangeNotifier {
   bool get canChange => !recording && !busy;
 
   Future<void> init() async {
-    supported = await _player.supported;
+    final native = await _player.supported;
     if (_disposed) return;
-    if (!supported) {
+    if (!native) {
       notifyListeners();
       return;
     }
-    final p = await SharedPreferences.getInstance();
-    volume = (p.getDouble(kMrVolumeKey) ?? kMrDefaultVolume).clamp(0.0, 1.0);
-    await library.load();
-    await library.reconcile(await _import.list());
+    // The library is best effort: whatever fails here, the volume, the leftover
+    // unload and the share-in subscription below still happen.
+    try {
+      final p = await SharedPreferences.getInstance();
+      volume = (p.getDouble(kMrVolumeKey) ?? kMrDefaultVolume).clamp(0.0, 1.0);
+      await library.load();
+      // A failed listing (null) says nothing about the files: keep the index.
+      final files = await _import.list();
+      if (files != null) await library.reconcile(files);
+    } catch (e) {
+      debugPrint('mr init: $e');
+    }
     // A native MR left from an earlier Dart state would still be mixed into
     // recordings while the card shows nothing.
     if ((await _player.state()).state != MrPlayState.none) {
@@ -269,6 +278,7 @@ class MrController extends ChangeNotifier {
     _importSub = _import.events.listen(_onImportEvent, onError: (Object e) {
       debugPrint('mr import events: $e');
     });
+    supported = true; // the card shows only once everything is set up
     notifyListeners();
   }
 
@@ -301,9 +311,14 @@ class MrController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// The MR was playing at some point of the current (or just ended) take.
+  /// Valid until the next take starts.
+  bool get playedInTake => _playedInTake;
+
   void setRecording(bool r) {
     if (r == recording) return;
     recording = r;
+    if (r) _playedInTake = state == MrPlayState.playing;
     notifyListeners();
   }
 
@@ -315,14 +330,22 @@ class MrController extends ChangeNotifier {
   }
 
   /// `mrPos` / `mrState` ride on every level event while an MR is loaded.
+  /// Native leaves `mrState` out when nothing is loaded (state 0), e.g. after a
+  /// failed load or an engine-side unload: the card must drop the song too.
   void onLevel(Map<String, dynamic> e) {
+    if (loaded == null || loading) return; // a load in flight settles itself
     final s = (e['mrState'] as num?)?.toInt();
-    if (s == null || loaded == null) return;
+    if (s == null) {
+      _clearLoaded();
+      notifyListeners();
+      return;
+    }
     final st = MrPlayer.parseState(s);
     final pos = (e['mrPos'] as num?)?.toInt() ?? positionMs;
     final moved = (pos - positionMs).abs() >= 250;
     if (st == state && !moved) return;
     state = st;
+    if (recording && st == MrPlayState.playing) _playedInTake = true;
     positionMs = pos;
     notifyListeners();
   }
@@ -350,16 +373,31 @@ class MrController extends ChangeNotifier {
         _ => '이 파일은 재생할 수 없어요',
       };
 
+  void _clearLoaded() {
+    loaded = null;
+    state = MrPlayState.none;
+    positionMs = 0;
+    durationMs = 0;
+  }
+
   Future<bool> load(MrItem item) async {
     if (!canChange) {
       if (recording) _say(_loadMessage('recording'));
       return false;
     }
+    return _load(item);
+  }
+
+  /// [load] without the busy check (a user import loads its own result).
+  Future<bool> _load(MrItem item) async {
     loading = true;
     notifyListeners();
     try {
       final r = await _player.load(item.file, durationMs: item.durationMs);
       if (!r.ok) {
+        // Native unloads the old song before it decodes the new one; only the
+        // `recording` refusal leaves it in place.
+        if (r.error != 'recording') _clearLoaded();
         _say(_loadMessage(r.error));
         return false;
       }
@@ -380,10 +418,7 @@ class MrController extends ChangeNotifier {
   Future<void> close() async {
     if (loaded == null || !canChange) return;
     if (await _player.unload()) {
-      loaded = null;
-      state = MrPlayState.none;
-      positionMs = 0;
-      durationMs = 0;
+      _clearLoaded();
       notifyListeners();
     } else {
       _say(_loadMessage('recording'));
@@ -404,6 +439,7 @@ class MrController extends ChangeNotifier {
       return false;
     }
     state = MrPlayState.playing;
+    if (recording) _playedInTake = true;
     if (output == AudioOutput.speaker) speakerTainted = true;
     if (!_playLogged) {
       _playLogged = true;
@@ -476,7 +512,11 @@ class MrController extends ChangeNotifier {
   /// Android: lists phone songs (asks for the permission); logs a denial.
   Future<DeviceSongs> deviceSongs() async {
     final d = await _import.deviceSongs();
-    if (!d.granted) Analytics.mrImport(MrSrc.device.name, 'denied', 'unknown');
+    if (d.failed) {
+      Analytics.mrImport(MrSrc.device.name, 'unreadable', 'unknown');
+    } else if (!d.granted) {
+      Analytics.mrImport(MrSrc.device.name, 'denied', 'unknown');
+    }
     return d;
   }
 
@@ -494,6 +534,11 @@ class MrController extends ChangeNotifier {
     if (!_begin()) return;
     try {
       final d = await _import.deviceSongs();
+      if (d.failed) {
+        Analytics.mrImport(MrSrc.device.name, 'unreadable', 'unknown');
+        _say('음악 목록을 불러오지 못했어요');
+        return;
+      }
       if (!d.granted) {
         Analytics.mrImport(MrSrc.device.name, 'denied', 'unknown');
         _say('설정에서 음악 접근을 허용해 주세요');
@@ -508,9 +553,8 @@ class MrController extends ChangeNotifier {
   Future<void> cancelImport() => _import.cancelImport();
 
   Future<void> _onImportEvent(Map<String, dynamic> e) async {
-    final src = defaultTargetPlatform == TargetPlatform.iOS
-        ? MrSrc.open
-        : MrSrc.share;
+    final src =
+        defaultTargetPlatform == TargetPlatform.iOS ? MrSrc.open : MrSrc.share;
     try {
       if (e['type'] == 'imported') {
         await _handle(MrImportResult.ok(MrFile.fromMap(e)), src);
@@ -542,7 +586,9 @@ class MrController extends ChangeNotifier {
         _ => '이 파일은 재생할 수 없어요',
       };
 
-  /// Logs, adds to the library and loads (unless a recording holds the MR).
+  /// Logs, adds to the library and loads (unless a recording or another load
+  /// holds the MR). A pick / device import holds [importing] itself and loads
+  /// its own result; a share / open event loads only when the card is idle.
   Future<void> _handle(MrImportResult? r, MrSrc src) async {
     if (r == null) {
       Analytics.mrImport(src.name, 'cancel', 'unknown');
@@ -563,11 +609,11 @@ class MrController extends ChangeNotifier {
       _say('MR을 목록에 담았어요. 녹음이 끝나면 불러올 수 있어요');
       return;
     }
-    // A user import holds [importing] itself; a share event does not.
-    final wasImporting = importing;
-    importing = false;
-    final ok = await load(item);
-    importing = wasImporting;
-    if (ok) _say('MR을 불러왔어요');
+    final own = src == MrSrc.pick || src == MrSrc.device;
+    if (!own && !canChange) {
+      _say('MR을 목록에 담았어요. 지금 하는 일이 끝나면 불러올 수 있어요');
+      return;
+    }
+    if (await _load(item)) _say('MR을 불러왔어요');
   }
 }

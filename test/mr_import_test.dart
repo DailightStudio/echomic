@@ -87,7 +87,8 @@ void main() {
       expect(d.permanentlyDenied, isFalse, reason: code);
       expect((await MrImport.instance.importDeviceSong(1)).error, 'unreadable',
           reason: code);
-      expect(await MrImport.instance.list(), isEmpty, reason: code);
+      expect(await MrImport.instance.list(), isNull, reason: code);
+      expect(d.failed, isTrue, reason: code);
       expect(await MrImport.instance.delete('/x'), isFalse, reason: code);
       await MrImport.instance.cancelImport();
     }
@@ -118,7 +119,7 @@ void main() {
           }
         ]);
     final l = await MrImport.instance.list();
-    expect(l.single.title, 'Kept');
+    expect(l!.single.title, 'Kept');
     expect(l.single.durationMs, 180000);
   });
 
@@ -132,8 +133,32 @@ void main() {
     expect((await MrImport.instance.pick())!.error, 'unsupported');
     expect(await MrImport.instance.pickUri(), isNull);
     expect((await MrImport.instance.deviceSongs()).granted, isFalse);
-    expect(await MrImport.instance.list(), isEmpty);
+    expect(await MrImport.instance.list(), isNull);
     expect(await MrImport.instance.delete('/x'), isFalse);
     await MrImport.instance.cancelImport();
+  });
+
+  test('list: an error map or a bad reply is null, an empty list is empty',
+      () async {
+    mock((c) async => {'error': 'unreadable'}); // Android runOn worker failure
+    expect(await MrImport.instance.list(), isNull);
+    mock((c) async => 'nope');
+    expect(await MrImport.instance.list(), isNull);
+    mock((c) async => []);
+    expect(await MrImport.instance.list(), isEmpty);
+    mock((c) async => null);
+    expect(await MrImport.instance.list(), isNull);
+  });
+
+  test('deviceSongs: a failure is told apart from a denial', () async {
+    mock((c) async => {'error': 'unreadable'});
+    var d = await MrImport.instance.deviceSongs();
+    expect((d.granted, d.failed), (false, true));
+    mock((c) async => throw PlatformException(code: 'busy'));
+    d = await MrImport.instance.deviceSongs();
+    expect((d.granted, d.failed), (false, true));
+    mock((c) async => {'granted': false, 'permanentlyDenied': true});
+    d = await MrImport.instance.deviceSongs();
+    expect((d.granted, d.failed), (false, false));
   });
 }

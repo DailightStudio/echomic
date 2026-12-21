@@ -136,7 +136,7 @@ class Analytics {
 
   static void presetSelect(String name) => _log('preset_select', {'name': name});
   static void recordStart() => _log('record_start', {});
-  /// [mr]: an MR was loaded when the recording started (its mix is in the file).
+  /// [mr]: the MR played at some point of the take (its mix is in the file).
   static void recordStop(String reason, int durationMs, {bool mr = false}) =>
       _log('record_stop', {
         'reason': reason,
