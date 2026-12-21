@@ -254,6 +254,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             _routeEvents++;
             _applyRoute(RouteInfo.fromMap(event));
             _refreshRouteAfterSwitch();
+            // The streams reopen after the event: only a read taken once they
+            // have settled is worth remembering (see _refreshRoute).
+            if (_running) _scheduleLatencySample();
           } else if (type == 'mr') {
             _mr.onMrEvent(event);
           } else if (type == 'state') {
@@ -402,7 +405,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final wasSpeakerOut = _output == AudioOutput.speaker;
     final wasSpeakerAec = _speakerAec;
     _mr.onRoute(info.output);
-    unawaited(_latency.record(info.output, info.latencyMs));
     setState(() {
       _output = info.output;
       _latencyMs = info.latencyMs;
@@ -418,7 +420,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // The one place route advice is given while singing (no snackbars).
   String? get _routeTip => switch (_output) {
         AudioOutput.speaker => '이어폰을 연결하면 하울링 없이 더 크게 들을 수 있어요',
-        AudioOutput.bluetooth => '블루투스 때문에 목소리가 늦게 들려요. 유선 이어폰이나 LE 오디오는 지연이 더 짧아요',
+        AudioOutput.bluetooth => '블루투스 때문에 목소리가 늦게 들려요. 유선 이어폰은 지연이 더 짧아요',
         _ => null,
       };
 
@@ -431,12 +433,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   // [since]: the _routeEvents count when this read was asked for; defaults to
   // now. Delayed reads pass the count from when they were scheduled.
+  // [sample]: the settled latency read; only that one is remembered. A route
+  // event carries the new output with the OLD streams' latency (they reopen
+  // ~300 ms later), so neither it nor the quick re-read may be saved.
   Future<RouteInfo?> _refreshRoute({Timer? sample, int? since}) async {
     final asked = since ?? _routeEvents;
     try {
       final info = await _engine.routeInfo();
       if (sample != null && sample != _latencyTimer) return null;
       _applyRoute(info);
+      if (sample != null && _routeEvents == asked) {
+        unawaited(_latency.record(info.output, info.latencyMs,
+            aec: info.speakerAec));
+      }
       // Only a polled read settles the session's route, and only if no route
       // event came in since it was asked for: that event can be an unplug
       // whose own stop event has not arrived yet, and this read may already
@@ -471,7 +480,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       // Stop and restart can both happen while the native query is in flight.
       if (!mounted || !_running || sample != _latencyTimer) return;
       _latencyTimer = null;
-      Analytics.echoLatency(_output, _speakerAec, info?.latencyMs);
+      Analytics.echoLatency(_output, _speakerAec, info?.latencyMs,
+          estimated: info?.latencyEstimated ?? false);
     });
   }
 
@@ -998,7 +1008,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               _LiveStage(
                   recording: _recording,
                   status: _status,
-                  latency: _latency.label(_output, _latencyMs),
+                  latency: _latency.label(_output, _latencyMs, aec: _speakerAec),
                   level: _rmsLevel),
             Expanded(
               child: SingleChildScrollView(

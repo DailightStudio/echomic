@@ -242,12 +242,18 @@ double AudioEngine::getLatencyMs() {
     double total = 0.0;
     auto in = inputStream_->calculateLatencyMillis();
     auto out = outputStream_->calculateLatencyMillis();
-    if (!in && !out) return -1.0;
-    if (in) total += in.value();
-    if (out) total += out.value();
+    // No output reading (or 0, which is a missing measurement) is only half the round trip: report none.
+    if (!out || out.value() <= 0.0) {
+        latencyEstimated_.store(false);
+        return -1.0;
+    }
+    total += out.value();
     // Oboe gives no input timestamp: without it only half the round trip is known. Add the same typical
     // input latency the MR record delay (updateMrRecordDelayLocked, lastTry) assumes, one source.
-    if (!in) total += kMrInputLatencyFallbackMs;
+    const bool inOk = in && in.value() > 0.0;
+    if (inOk) total += in.value();
+    else total += kMrInputLatencyFallbackMs;
+    latencyEstimated_.store(!inOk);
     return total;
 }
 

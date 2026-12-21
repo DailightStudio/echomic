@@ -150,7 +150,12 @@ enum AudioOutput { speaker, wired, bluetooth, other }
 
 /// Where the sound is going and how late it gets there.
 class RouteInfo {
-  const RouteInfo({required this.output, this.latencyMs, this.speakerAec = false});
+  const RouteInfo({
+    required this.output,
+    this.latencyMs,
+    this.speakerAec = false,
+    this.latencyEstimated = false,
+  });
 
   final AudioOutput output;
 
@@ -160,6 +165,10 @@ class RouteInfo {
 
   /// True while the engine runs in speaker mode (platform AEC input).
   final bool speakerAec;
+
+  /// True when [latencyMs] includes a typical-input-latency guess because the
+  /// platform gave no input timestamp (Android Oboe). iOS reads both sides.
+  final bool latencyEstimated;
 
   static RouteInfo fromMap(Map raw) {
     final output = switch (raw['output']) {
@@ -172,6 +181,7 @@ class RouteInfo {
       output: output,
       latencyMs: (raw['latencyMs'] as num?)?.toDouble(),
       speakerAec: raw['mode'] == 'speaker_aec',
+      latencyEstimated: raw['latencyEstimated'] == true,
     );
   }
 }

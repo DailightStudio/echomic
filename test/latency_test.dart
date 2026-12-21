@@ -7,10 +7,18 @@ void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
   test('usable rejects null, NaN, zero, negative and absurd readings', () {
-    for (final bad in [null, double.nan, double.infinity, 0.0, -1.0, 2001.0]) {
+    for (final bad in [
+      null,
+      double.nan,
+      double.infinity,
+      0.0,
+      0.5,
+      -1.0,
+      2001.0
+    ]) {
       expect(LatencyMemory.usable(bad), isFalse, reason: '$bad');
     }
-    expect(LatencyMemory.usable(0.5), isTrue);
+    expect(LatencyMemory.usable(1), isTrue);
     expect(LatencyMemory.usable(2000), isTrue);
   });
 
@@ -55,5 +63,23 @@ void main() {
     final second = LatencyMemory();
     await second.load();
     expect(second.of(AudioOutput.speaker), 77);
+  });
+
+  test('speaker raw and speaker AEC are separate entries', () async {
+    final m = LatencyMemory();
+    expect(await m.record(AudioOutput.speaker, 45), isTrue);
+    expect(await m.record(AudioOutput.speaker, 95, aec: true), isTrue);
+    expect(m.of(AudioOutput.speaker), 45);
+    expect(m.of(AudioOutput.speaker, aec: true), 95);
+    expect(m.label(AudioOutput.speaker, null, aec: true), '지연 약 95ms');
+    expect(m.label(AudioOutput.wired, null, aec: true), isNull);
+
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getInt('latencyMs.speaker'), 45);
+    expect(prefs.getInt('latencyMs.speaker.aec'), 95);
+    final again = LatencyMemory();
+    await again.load();
+    expect(again.of(AudioOutput.speaker, aec: true), 95);
+    expect(again.of(AudioOutput.speaker), 45);
   });
 }

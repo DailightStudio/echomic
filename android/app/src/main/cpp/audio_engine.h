@@ -102,6 +102,8 @@ public:
     // Mic -> callback -> speaker round-trip estimate in ms (input + output
     // stream latency as Oboe reports them); < 0 while not running.
     double getLatencyMs();
+    // True when the last getLatencyMs() included the typical input latency instead of a reading.
+    bool isLatencyEstimated() const   { return latencyEstimated_.load(); }
 
     // oboe::AudioStreamErrorCallback (registered on the output stream only;
     // FullDuplexStream's contract is that the caller stops/closes the input
@@ -191,6 +193,7 @@ private:
     // streams were opened with (read by runDsp() for the gain caps).
     std::atomic<bool> speakerAecDesired_{false};
     std::atomic<bool> speakerAecActive_{false};
+    std::atomic<bool> latencyEstimated_{false};
 
     // Scratch buffer the DSP chain processes in place before it is copied to
     // the (read-only, from our side) output buffer. Sized once in

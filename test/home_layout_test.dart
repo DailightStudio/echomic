@@ -101,6 +101,15 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
   }
 
+  // Past the 2 s settled-latency read after a route change.
+  Future<void> settle(WidgetTester tester) async {
+    await tester.pump(const Duration(milliseconds: 2100));
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pump();
+  }
+
   Future<void> pumpHome(WidgetTester tester, {bool running = false}) async {
     tester.view.physicalSize = const Size(800, 1600);
     tester.view.devicePixelRatio = 1;
@@ -183,7 +192,8 @@ void main() {
 
       await route(tester, 'bluetooth', 'raw');
       expect(tip, findsOneWidget);
-      expect(find.textContaining('LE 오디오'), findsOneWidget);
+      expect(find.textContaining('블루투스 때문에'), findsOneWidget);
+      expect(find.textContaining('LE 오디오'), findsNothing);
       expect(find.textContaining('이어폰을 연결하면'), findsNothing);
       expect(find.byType(SnackBar), findsNothing);
 
@@ -200,12 +210,16 @@ void main() {
 
       await route(tester, 'wired', 'raw', latencyMs: 31.6);
       expect(tester.widget<Text>(chip).data, '지연 약 32ms');
+      await settle(tester);
       await route(tester, 'bluetooth', 'raw', latencyMs: 188.2);
       expect(tester.widget<Text>(chip).data, '지연 약 188ms');
-      expect(find.textContaining('LE 오디오'), findsOneWidget);
+      await settle(tester);
+      expect(find.textContaining('유선 이어폰은'), findsOneWidget);
+      expect(find.textContaining('LE 오디오'), findsNothing);
 
       // A reading the engine could not make keeps the last one for that output.
       await route(tester, 'wired', 'raw');
+      await settle(tester);
       expect(tester.widget<Text>(chip).data, '지연 약 32ms');
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getInt('latencyMs.wired'), 32);
@@ -217,6 +231,96 @@ void main() {
           findsOneWidget);
       expect(tester.getSize(find.byKey(const Key('liveStage'))).height,
           lessThan(160));
+    });
+
+    testWidgets(
+        'a route event carrying the old streams latency is not remembered; '
+        'the settled poll is', (tester) async {
+      await pumpHome(tester, running: true);
+      final chip = find.byKey(const Key('latencyChip'));
+      final prefs = await SharedPreferences.getInstance();
+
+      // Wired 30 ms was read on the old streams; the output is now the speaker.
+      nativeRoute = {'output': 'speaker', 'mode': 'raw', 'latencyMs': 30.0};
+      await emit(tester, {'type': 'route', ...nativeRoute});
+      await tester.pump(const Duration(milliseconds: 800)); // the quick re-read
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
+      expect(prefs.getInt('latencyMs.speaker'), isNull,
+          reason: 'neither the event nor the 700 ms re-read may be saved');
+
+      // Streams reopened: the poll after the debounce is the real reading.
+      nativeRoute = {'output': 'speaker', 'mode': 'raw', 'latencyMs': 62.0};
+      await settle(tester);
+      expect(prefs.getInt('latencyMs.speaker'), 62);
+      expect(tester.widget<Text>(chip).data, '지연 약 62ms');
+    });
+
+    testWidgets('a new route event re-arms the settled read', (tester) async {
+      await pumpHome(tester, running: true);
+      final prefs = await SharedPreferences.getInstance();
+      nativeRoute = {'output': 'wired', 'mode': 'raw', 'latencyMs': 28.0};
+      await emit(tester, {'type': 'route', ...nativeRoute});
+      await tester.pump(const Duration(milliseconds: 1500));
+      // Second route change before the first settled read: only the last one counts.
+      nativeRoute = {'output': 'bluetooth', 'mode': 'raw', 'latencyMs': 180.0};
+      await emit(tester, {'type': 'route', ...nativeRoute});
+      await tester.pump(const Duration(milliseconds: 1500));
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      expect(prefs.getInt('latencyMs.wired'), isNull);
+      await settle(tester);
+      expect(prefs.getInt('latencyMs.bluetooth'), 180);
+      expect(prefs.getInt('latencyMs.wired'), isNull);
+    });
+
+    testWidgets('speaker raw and speaker AEC are remembered apart',
+        (tester) async {
+      await pumpHome(tester, running: true);
+      final chip = find.byKey(const Key('latencyChip'));
+      final prefs = await SharedPreferences.getInstance();
+      nativeRoute = {'output': 'speaker', 'mode': 'raw', 'latencyMs': 45.0};
+      await emit(tester, {'type': 'route', 'output': 'speaker', 'mode': 'raw'});
+      await settle(tester);
+      nativeRoute = {
+        'output': 'speaker',
+        'mode': 'speaker_aec',
+        'latencyMs': 95.0
+      };
+      await emit(
+          tester, {'type': 'route', 'output': 'speaker', 'mode': 'speaker_aec'});
+      await settle(tester);
+      expect(prefs.getInt('latencyMs.speaker'), 45);
+      expect(prefs.getInt('latencyMs.speaker.aec'), 95);
+
+      // No live reading: the chip shows the one for the mode in use.
+      nativeRoute = {'output': 'speaker', 'mode': 'raw'};
+      await emit(tester, {'type': 'route', ...nativeRoute});
+      await settle(tester);
+      expect(tester.widget<Text>(chip).data, '지연 약 45ms');
+    });
+
+    testWidgets('echo_latency marks an estimated input latency (lat_est)',
+        (tester) async {
+      final logged = <Map<String, Object>>[];
+      Analytics.logTap = (name, p) {
+        if (name == 'echo_latency') logged.add(p);
+      };
+      addTearDown(() => Analytics.logTap = null);
+      await pumpHome(tester, running: true);
+      nativeRoute = {
+        'output': 'wired',
+        'mode': 'raw',
+        'latencyMs': 50.0,
+        'latencyEstimated': true,
+      };
+      await emit(tester, {'type': 'route', 'output': 'wired', 'mode': 'raw'});
+      await settle(tester);
+      nativeRoute = {'output': 'wired', 'mode': 'raw', 'latencyMs': 40.0};
+      await emit(tester, {'type': 'route', 'output': 'wired', 'mode': 'raw'});
+      await settle(tester);
+      expect(logged.length, 2);
+      expect(logged[0]['lat_est'], 1);
+      expect(logged[1].containsKey('lat_est'), isFalse);
     });
 
     testWidgets('the session button says 끝내기 and nothing else stops it',

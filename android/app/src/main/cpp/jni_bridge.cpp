@@ -91,6 +91,12 @@ Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeGetLatencyMs(JNIEnv * /*
 }
 
 JNIEXPORT jboolean JNICALL
+Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeIsLatencyEstimated(JNIEnv * /*env*/,
+                                                                            jobject /*thiz*/) {
+    return (gEngine && gEngine->isLatencyEstimated()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeIsRunning(JNIEnv * /*env*/,
                                                                    jobject /*thiz*/) {
     return (gEngine && gEngine->isRunning()) ? JNI_TRUE : JNI_FALSE;

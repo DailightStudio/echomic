@@ -406,18 +406,25 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
         nativeSetSpeakerAec(speakerAecPolicyAuto && kind == "speaker")
     }
 
-    private fun routeInfo(): Map<String, Any> {
+    private fun routeInfo(withLatency: Boolean = true): Map<String, Any> {
         val info = mutableMapOf<String, Any>("output" to outputKind())
         info["mode"] = if (nativeIsSpeakerAecActive()) "speaker_aec" else "raw"
-        val latency = nativeGetLatencyMs()
-        if (latency >= 0) info["latencyMs"] = latency
+        if (withLatency) {
+            val latency = nativeGetLatencyMs()
+            if (latency >= 0) {
+                info["latencyMs"] = latency
+                info["latencyEstimated"] = nativeIsLatencyEstimated()
+            }
+        }
         return info
     }
 
     private fun emitRoute() {
         val sink = eventSink ?: return
         val event = mutableMapOf<String, Any>("type" to "route")
-        event.putAll(routeInfo())
+        // No latency here: the new output kind would be paired with the OLD streams' reading (they reopen
+        // ~300 ms later via the restart debounce / scheduleModeSwitch). The UI polls routeInfo once settled.
+        event.putAll(routeInfo(withLatency = false))
         sink.success(event)
     }
 
@@ -460,6 +467,7 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
     private external fun nativeGetRmsLevel(): Float
     private external fun nativeIsRunning(): Boolean
     private external fun nativeGetLatencyMs(): Double
+    private external fun nativeIsLatencyEstimated(): Boolean
     private external fun nativeSetReverbWet(wet: Float)
     private external fun nativeSetMasterGain(gain: Float)
     private external fun nativeSetGateThreshold(db: Float)

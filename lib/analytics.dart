@@ -96,10 +96,13 @@ class Analytics {
     return '400+';
   }
 
-  static void echoLatency(AudioOutput output, bool speakerAec, double? ms) =>
+  /// [estimated]: the reading includes a guessed input latency (lat_est: 1).
+  static void echoLatency(AudioOutput output, bool speakerAec, double? ms,
+          {bool estimated = false}) =>
       _log('echo_latency', {
         ..._echoRoute(output, speakerAec),
         'latency_bucket': latencyBucket(ms),
+        if (estimated) 'lat_est': 1,
       });
 
   static String durationBucket(Duration? d) {
