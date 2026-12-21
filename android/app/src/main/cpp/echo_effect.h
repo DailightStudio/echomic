@@ -37,18 +37,13 @@ public:
         maxFrames_ = maxFrames;
         writeIndex_ = 0;
         lp_.assign(static_cast<size_t>(channelCount_), 0.0f);
-        setDelayMs(delayMs_.load());
-        setTone(tone_.load());
+        coefTone_ = -1.0f;  // force the audio side to recompute the tone coefficient for the new rate
     }
 
     void setDelayMs(float delayMs) {
         if (delayMs < 0.0f) delayMs = 0.0f;
         if (delayMs > kMaxDelayMs) delayMs = kMaxDelayMs;
-        delayMs_.store(delayMs);
-        int frames = static_cast<int>((delayMs / 1000.0f) * sampleRate_);
-        if (frames < 1) frames = 1;
-        if (frames >= maxFrames_) frames = maxFrames_ - 1;
-        delayFrames_.store(frames);
+        delayMs_.store(delayMs);  // frames are derived on the audio side (sampleRate_ is not atomic)
     }
 
     void setFeedback(float feedback) {
@@ -57,17 +52,12 @@ public:
         feedback_.store(feedback);
     }
 
-    // 0 = off (exact bypass), 1 = darkest (corner ~1.8 kHz). Corner is
-    // 18 kHz * 10^-t, clamped below Nyquist; coefficient a = 1 - exp(-2*pi*fc/sr).
+    // 0 = off (exact bypass), 1 = darkest (corner ~1.8 kHz). Stores only the
+    // atomic value; process() derives the coefficient (see updateToneCoef).
     void setTone(float tone) {
         if (!(tone > 0.0f)) tone = 0.0f;  // also catches NaN
         if (tone > 1.0f) tone = 1.0f;
         tone_.store(tone);
-        float fc = 18000.0f * std::pow(10.0f, -tone);
-        const float maxFc = 0.45f * static_cast<float>(sampleRate_);
-        if (fc > maxFc) fc = maxFc;
-        const float a = 1.0f - std::exp(-6.2831853f * fc / static_cast<float>(sampleRate_));
-        toneCoef_.store(tone < kToneOffBelow ? 1.0f : a);
     }
 
     void reset() {
@@ -91,10 +81,14 @@ public:
         if (maxFrames_ <= 0) return;
         const int channels = channelCount_;
         const bool bypass = delayMs_.load() < kMinAudibleDelayMs;
-        const int delayFrames = delayFrames_.load();
+        int delayFrames = static_cast<int>((delayMs_.load() / 1000.0f) * sampleRate_);
+        if (delayFrames < 1) delayFrames = 1;
+        if (delayFrames >= maxFrames_) delayFrames = maxFrames_ - 1;
         const float feedback = bypass ? 0.0f : feedback_.load();
-        const float toneA = toneCoef_.load();
-        const bool toneOn = tone_.load() >= kToneOffBelow;
+        const float tone = tone_.load();
+        const bool toneOn = tone >= kToneOffBelow;
+        if (toneOn && tone != coefTone_) updateToneCoef(tone);
+        const float toneA = toneCoef_;
 
         for (int frame = 0; frame < numFrames; ++frame) {
             int readIndex = writeIndex_ - delayFrames;
@@ -110,6 +104,9 @@ public:
                 if (toneOn) {
                     float &lp = lp_[ch];
                     lp += toneA * (delayed - lp);
+                    // In silence lp would otherwise decay into subnormals and circulate
+                    // through the feedback forever (slow denormal arithmetic).
+                    if (std::fabs(lp) < 1e-20f) lp = 0.0f;
                     delayed = lp;
                 } else {
                     lp_[ch] = delayed;  // keep the state current so enabling tone does not click
@@ -130,6 +127,17 @@ public:
     static constexpr float kToneOffBelow = 0.001f;
 
 private:
+    // Audio-thread only (and prepare(), while the stream is stopped). Corner is
+    // 18 kHz * 10^-t clamped below Nyquist; a = 1 - exp(-2*pi*fc/sr). Runs only
+    // when tone changes, never per sample.
+    void updateToneCoef(float tone) {
+        float fc = 18000.0f * std::pow(10.0f, -tone);
+        const float maxFc = 0.45f * static_cast<float>(sampleRate_);
+        if (fc > maxFc) fc = maxFc;
+        toneCoef_ = 1.0f - std::exp(-6.2831853f * fc / static_cast<float>(sampleRate_));
+        coefTone_ = tone;
+    }
+
     std::vector<float> buffer_;
     std::vector<float> lp_;  // per-channel low-pass state, sized in prepare()
     int sampleRate_ = 48000;
@@ -137,11 +145,11 @@ private:
     int maxFrames_ = 0;
     int writeIndex_ = 0;
 
-    std::atomic<int> delayFrames_{1};
     std::atomic<float> delayMs_{150.0f};
     std::atomic<float> feedback_{0.3f};
     std::atomic<float> tone_{0.0f};
-    std::atomic<float> toneCoef_{1.0f};
+    float toneCoef_ = 1.0f;   // audio-thread state
+    float coefTone_ = -1.0f;  // tone value toneCoef_ was computed for
 };
 
 #endif  // ECHOMIC_ECHO_EFFECT_H

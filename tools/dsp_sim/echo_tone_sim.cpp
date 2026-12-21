@@ -7,7 +7,14 @@
 //     shift on, boost on): the howl boundary does not move down: msg(tone 1) >= msg(tone 0) - kTol
 //     in every cell, and the median msg(tone 1) - msg(tone 0) >= 0. kTol = 0.5 dB is two bisection
 //     steps (resolution 0.234 dB). A point test "stable at msg(0)" is not used: the closed loop with
-//     the shifter is not monotonic in L, so a single L can flip either way.
+//     the shifter is not monotonic in L, so a single L can flip either way. Tone 0.5 is compared with
+//     the same rule but kTolMid = 1.0 dB (4 bisection steps): probing tone 0.4/0.5/0.6 showed 1-2 of 18
+//     cells dipping 0.5-0.94 dB at a different cell for each tone (fb 0.35, seeds 1/3), i.e. loop
+//     non-monotonicity noise, not a systematic shift; tone 1 keeps the strict 0.5 dB.
+//  5. Silence decay: impulse then 80 s of zeros, tone 0.5 and 1, fb 0.35 and 0.95: the last block is
+//     exactly 0 and has no subnormals (the one-pole state used to stall at a subnormal and circulate).
+//  6. setTone/setDelayMs survive a later prepare() (restart race): tone and delay set before prepare()
+//     are honoured, and the delay follows the new sample rate.
 // Exit code != 0 if any gate fails.
 #include <algorithm>
 #include <cmath>
@@ -28,7 +35,7 @@
 static const int SR = 48000, BLOCK = 192;
 static const float kSpeakerMaxGain = 2.0f, kSpeakerMasterCap = 0.7f;
 static const double HOWL_DB = -30.0;
-static const float kTol = 0.5f;
+static const float kTol = 0.5f, kTolMid = 1.0f;
 static int g_fail = 0;
 static void gate(int n, const char* name, bool ok, const char* fmt = "", ...) {
     printf("gate %d %s: %s", n, name, ok ? "PASS" : "FAIL");
@@ -98,6 +105,37 @@ static void bounds() {
     }
     gate(2, "|H|<=1: L1 <= 1/(1-fb), peak <= 1, DC gain == comb", fin && worstL1 <= 1.0 + 1e-4 && worstPeak <= 1.0 + 1e-6 && worstDc <= 1.0 + 1e-3,
          "worst L1/bound %.5f, peak %.5f, DC/bound %.5f", worstL1, worstPeak, worstDc);
+}
+
+static void silenceDecay() {
+    int bad = 0, runs = 0; long sub = 0, nonzero = 0;
+    for (float tone : {0.5f, 1.f}) for (float fb : {0.35f, 0.95f}) {
+        EchoEffect e; e.prepare(SR, 1); e.setDelayMs(120.f); e.setFeedback(fb); e.setTone(tone);
+        std::vector<float> b(BLOCK, 0.f); b[0] = 1.f;
+        e.process(b.data(), BLOCK, 1.f);
+        for (int k = 0; k < 80 * SR / BLOCK; ++k) {
+            std::fill(b.begin(), b.end(), 0.f);
+            e.process(b.data(), BLOCK, 1.f);
+        }
+        long s = 0, nz = 0;
+        for (float x : b) { if (std::fpclassify(x) == FP_SUBNORMAL) ++s; if (x != 0.f) ++nz; }
+        sub += s; nonzero += nz; if (s || nz) ++bad; ++runs;
+    }
+    gate(5, "silence decay: exact 0, no subnormals after 80 s", bad == 0, "%d runs, %d bad, %ld subnormal, %ld nonzero in last block", runs, bad, sub, nonzero);
+}
+
+static void survivesPrepare() {
+    // tone set before a (re)prepare must not be overwritten; delay must follow the new rate.
+    EchoEffect a; a.prepare(SR, 1); a.setDelayMs(120.f); a.setFeedback(0.6f); a.setTone(1.f); a.prepare(SR, 1);
+    std::vector<float> ha(6 * SR, 0.f); ha[0] = 1.f;
+    for (size_t i = 0; i < ha.size(); i += BLOCK) a.process(&ha[i], (int)std::min<size_t>(BLOCK, ha.size() - i), 1.f);
+    std::vector<float> ref = impulse(1.f, 120.f, 0.6f);
+    const bool toneKept = memcmp(ha.data(), ref.data(), ha.size() * sizeof(float)) == 0;
+    EchoEffect b; b.prepare(SR, 1); b.setDelayMs(120.f); b.setFeedback(0.6f); b.prepare(44100, 1);
+    std::vector<float> hb(44100, 0.f); hb[0] = 1.f; b.process(hb.data(), 44100, 1.f);
+    const int want = (int)((120.f / 1000.f) * 44100);
+    const bool delayOk = hb[want] > 0.5f && hb[SR / 1000 * 120] == 0.f;
+    gate(6, "tone and delay survive prepare()", toneKept && delayOk, "tone kept %d, delay at %d samples %d", (int)toneKept, want, (int)delayOk);
 }
 
 static void darker() {
@@ -192,21 +230,24 @@ static float msg(bool cave, float tone, unsigned seed, int D) {
     return lo;
 }
 static void rooms() {
-    puts("\n# dense rooms, shift on, boost on: msg (dB) tone 0 vs tone 1");
+    puts("\n# dense rooms, shift on, boost on: msg (dB) tone 0 vs tone 0.5 and tone 1");
     int cells = 0, newHowl = 0; double worstDelta = 1e9; std::vector<double> deltas;
     for (bool cave : {false, true}) for (unsigned seed : {1u, 2u, 3u}) for (int D : {20, 60, 150}) {
-        float m0 = msg(cave, 0.f, seed, D), m1 = msg(cave, 1.f, seed, D);
-        bool ok = m1 >= m0 - kTol; deltas.push_back(m1 - m0);
-        ++cells; if (!ok) ++newHowl; worstDelta = std::min(worstDelta, (double)(m1 - m0));
-        printf("fb %s seed %u D %3d | msg tone0 %+6.2f tone1 %+6.2f (%+5.2f) | tone1 at msg0-0.5: %s\n", cave ? "0.55" : "0.35", seed, D, m0, m1, m1 - m0, ok ? "stable" : "HOWL");
+        float m0 = msg(cave, 0.f, seed, D), mh = msg(cave, 0.5f, seed, D), m1 = msg(cave, 1.f, seed, D);
+        const bool okh = mh >= m0 - kTolMid, ok1 = m1 >= m0 - kTol;
+        deltas.push_back(mh - m0); deltas.push_back(m1 - m0);
+        cells += 2; if (!okh) ++newHowl; if (!ok1) ++newHowl;
+        worstDelta = std::min(worstDelta, (double)std::min(mh - m0, m1 - m0));
+        printf("fb %s seed %u D %3d | msg tone0 %+6.2f tone.5 %+6.2f (%+5.2f) tone1 %+6.2f (%+5.2f) | msg >= tone0 - tol: tone.5 (1.0 dB) %s tone1 (0.5 dB) %s\n",
+               cave ? "0.55" : "0.35", seed, D, m0, mh, mh - m0, m1, m1 - m0, okh ? "ok" : "LOWER", ok1 ? "ok" : "LOWER");
         fflush(stdout);
     }
     std::sort(deltas.begin(), deltas.end()); const double med = 0.5 * (deltas[deltas.size() / 2] + deltas[(deltas.size() - 1) / 2]);
-    gate(4, "tone 1 does not lower the howl boundary", newHowl == 0 && med >= 0.0, "%d cells, %d lower than -0.5 dB, median msg(1)-msg(0) %+.2f dB, worst %+.2f dB", cells, newHowl, med, worstDelta);
+    gate(4, "tone 0.5 and 1 do not lower the howl boundary", newHowl == 0 && med >= 0.0, "%d cells (tone 0.5 and 1 vs 0), %d lower than tol (0.5 dB tone 1, 1.0 dB tone 0.5), median msg(tone)-msg(0) %+.2f dB, worst %+.2f dB", cells, newHowl, med, worstDelta);
 }
 
 int main() {
-    bitExact(); bounds(); darker(); rooms();
+    bitExact(); bounds(); darker(); silenceDecay(); survivesPrepare(); rooms();
     puts(g_fail ? "SOME GATES FAILED" : "ALL PASS");
     return g_fail ? 1 : 0;
 }
