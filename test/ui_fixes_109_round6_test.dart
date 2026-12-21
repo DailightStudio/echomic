@@ -428,11 +428,14 @@ void main() {
     // What is above the buttons still goes down to 1.0 to stay pinned.
     testWidgets('the plans draw the cards and the sliders, not the buttons',
         (tester) async {
-      open(tester, 'iPhone mini 375x812', 3.1);
+      // Only the plan at 1.0 pins the chrome here. (Round 9: a saved take's
+      // card that fits no longer brings the plan down; it is drawn by the
+      // plan there was.)
+      window(tester, const Size(360, 725), 3.1);
       await pumpHome(tester);
       await start(tester);
-      await saveTake(tester);
       expect(pinned(tester), isTrue);
+      await saveTake(tester);
       for (final chrome in ['liveStage', 'savedCard', 'pinnedMix']) {
         expect(textScale(tester, find.byKey(Key(chrome))), 1.0, reason: chrome);
       }

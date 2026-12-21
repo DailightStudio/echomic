@@ -104,31 +104,52 @@ double scaledWidth(BuildContext context, double base) =>
 class AppLogo extends StatelessWidget {
   const AppLogo({super.key});
 
+  static const _name = '에코마이크';
+  static const double _mark = 26;
+  static const double _gap = 8;
+
   @override
-  Widget build(BuildContext context) => Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          ExcludeSemantics(
-            child: ShaderMask(
-              blendMode: BlendMode.srcIn,
-              shaderCallback: (r) =>
-                  const LinearGradient(colors: kNeonGradient).createShader(r),
-              child: const Icon(Icons.graphic_eq_rounded, size: 26),
+  Widget build(BuildContext context) {
+    final mark = ExcludeSemantics(
+      child: ShaderMask(
+        blendMode: BlendMode.srcIn,
+        shaderCallback: (r) =>
+            const LinearGradient(colors: kNeonGradient).createShader(r),
+        child: const Icon(Icons.graphic_eq_rounded, size: _mark),
+      ),
+    );
+    return LayoutBuilder(
+      builder: (context, box) {
+        // The app bar gives the title what its actions leave. At large text
+        // sizes in a narrow window that is less than the mark and the gap
+        // (fixed widths: no flexible name can make room for them). The name
+        // is then left out, still read out, and the mark shrinks to fit.
+        if (box.maxWidth < _mark + _gap) {
+          return Semantics(
+            label: _name,
+            child: FittedBox(fit: BoxFit.scaleDown, child: mark),
+          );
+        }
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            mark,
+            const SizedBox(width: _gap),
+            // Shrinks (then ellipsizes) beside the app bar actions at large text sizes.
+            Flexible(
+              child: Text(_name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context)
+                      .textTheme
+                      .titleLarge
+                      ?.copyWith(fontWeight: FontWeight.w700)),
             ),
-          ),
-          const SizedBox(width: 8),
-          // Shrinks (then ellipsizes) beside the app bar actions at large text sizes.
-          Flexible(
-            child: Text('에코마이크',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context)
-                    .textTheme
-                    .titleLarge
-                    ?.copyWith(fontWeight: FontWeight.w700)),
-          ),
-        ],
-      );
+          ],
+        );
+      },
+    );
+  }
 }
 
 /// 40 dp round close button for bottom sheets.

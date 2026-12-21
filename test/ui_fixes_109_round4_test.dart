@@ -276,16 +276,26 @@ void main() {
     }
 
     // 1: iOS accessibility sizes go past 2.0, where the height table ended.
-    testWidgets('scale 3.1 with a saved take: capped at 1.3 and pinned',
+    // Round 9: a card that can be shown whole no longer shrinks the chrome to
+    // keep it pinned. It is drawn as it was without the card and scrolls.
+    testWidgets('scale 3.1 with a saved take: drawn as without it, card whole',
         (tester) async {
       window(tester, const Size(430, 932), 3.1, top: 59, bottom: 34);
+      await pumpHome(tester, live: true);
+      expect(pinned(tester), isTrue);
+      expect(textScale(tester, find.byKey(const Key('pinnedMix'))), 3.1);
+      await tester.pumpWidget(const SizedBox());
       await pumpHome(tester, live: true, saved: true);
       expect(caught(tester), isEmpty);
-      expect(pinned(tester), isTrue);
+      expect(pinned(tester), isFalse);
       for (final chrome in ['liveStage', 'savedCard', 'pinnedMix']) {
-        expect(textScale(tester, find.byKey(Key(chrome))), kPinnedTextScaleMax,
-            reason: chrome);
+        expect(textScale(tester, find.byKey(Key(chrome))), 3.1, reason: chrome);
       }
+      final page = tester.getRect(find.byKey(_page));
+      final card = tester.getRect(find.byKey(const Key('savedCard')));
+      expect(card.top, greaterThanOrEqualTo(page.top));
+      expect(card.bottom, lessThanOrEqualTo(page.bottom));
+      expect(find.byTooltip('닫기').hitTestable(), findsOneWidget);
       // The scrolling settings keep the size the user asked for.
       expect(
           textScale(
@@ -305,9 +315,12 @@ void main() {
       expect(pinned(tester), isTrue);
       expect(textScale(tester, find.byKey(const Key('pinnedMix'))), 2.0);
       await tester.pumpWidget(const SizedBox());
-      await pumpHome(tester, live: true, saved: true);
+      // A window where only the plan at 1.0 leaves the settings their room
+      // (round 9: a saved take's card that fits no longer brings the cap down).
+      window(tester, const Size(375, 654), 2.0, top: 50, bottom: 34);
+      await pumpHome(tester, live: true);
       expect(pinned(tester), isTrue);
-      for (final chrome in ['liveStage', 'savedCard', 'pinnedMix']) {
+      for (final chrome in ['liveStage', 'pinnedMix']) {
         expect(textScale(tester, find.byKey(Key(chrome))), 1.0, reason: chrome);
       }
       await expectFits(tester, live: true);

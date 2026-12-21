@@ -431,13 +431,14 @@ void main() {
     }
 
     // (window, bars, the text scales past the cap at which the card unpins
-    // chrome that was pinned at the system scale).
+    // chrome that was pinned at the system scale). Round 9: also where a
+    // smaller plan would have pinned it with the card (411x914).
     const sizes = [
       (Size(360, 640), 24.0, 48.0, <double>[]),
       (Size(360, 720), 24.0, 48.0, <double>[]),
       (Size(360, 800), 24.0, 48.0, [1.4, 2.0]),
       (Size(375, 667), 20.0, 0.0, [1.4, 2.0]),
-      (Size(411, 914), 24.0, 48.0, <double>[]),
+      (Size(411, 914), 24.0, 48.0, [2.0, 3.1]),
     ];
     for (final (size, top, bottom, kept) in sizes) {
       testWidgets(

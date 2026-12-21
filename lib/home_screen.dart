@@ -1779,9 +1779,9 @@ class PinnedPlan {
   /// asks, capped at [kPinnedTextScaleMax], the sliders side by side, then at
   /// 1.0. Plans that would draw the same thing as an earlier one are left out.
   /// Which one is used is decided by laying each out for real ([_FirstFit]):
-  /// the first whose chrome leaves [kMinScrollArea]. When none does the chrome
-  /// scrolls, drawn as it is pinned without the saved take's card in the page
-  /// there is now, else by the last (most compact) plan.
+  /// the first whose chrome leaves [kMinScrollArea], or, with a saved take's
+  /// card, the first from there that shows the card whole. When none does the
+  /// chrome scrolls, drawn by the last (most compact) plan.
   static List<PinnedPlan> ladder(double scale) {
     final capped = min(scale, kPinnedTextScaleMax);
     final seen = <(double, bool)>{};
@@ -1807,13 +1807,17 @@ class PinnedPlan {
 
 /// Builds its child during layout: `builder(0)`, `builder(1)`, ... until the
 /// [_PinnedBody] it returns comes out pinned, so the choice is made from the
-/// sizes the widgets really take. When none does the chrome scrolls. It is then
-/// drawn by the first option that is pinned without the card in the page there
-/// is now: the one that drew it before the card came (the system text size
-/// included), so neither the text nor the sliders change under a thumb when a
-/// card appears and unpins them. An option that does not pin without the card
-/// is never picked for that: when there is none, the chrome that scrolls is
-/// drawn by the last option (the most compact one).
+/// sizes the widgets really take. When none does the chrome scrolls, drawn by
+/// the last option (the most compact one).
+///
+/// A card does not move that choice while it can be shown whole. With one,
+/// the options are gone through from the one chosen without it (never a
+/// larger one), and the first that shows the card whole is used: pinned with
+/// the card, or scrolling with the card whole above the deck in the page at
+/// rest ([_RenderPinnedBody.cardWhole]). So neither the text nor the sliders
+/// change under a thumb when a card that fits comes, and a card that does not
+/// fit at that text size is drawn smaller rather than cut off at the top, its
+/// buttons out of reach.
 ///
 /// Nothing is remembered from one layout to the next. The option is what the
 /// window, the text size and the state on screen give, however they came about:
@@ -1941,16 +1945,17 @@ class _RenderFirstFit extends RenderProxyBox
   @override
   void performLayout() {
     final last = count - 1;
-    int? bare; // the first option that is pinned without the card
-    var pinned = false;
-    for (var i = 0; i < count && !pinned; i++) {
-      // The last one, when no other is to draw the chrome that scrolls, is
-      // laid out either way.
-      pinned = _layoutOption(i, mayUnpin: i == last && bare == null);
-      if (bare == null && (child! as _RenderPinnedBody).pinnedBare) bare = i;
-    }
-    if (!pinned && bare != null && bare != last) {
-      _layoutOption(bare, mayUnpin: true);
+    // At or past the option that draws the chrome when there is no card.
+    var reached = false;
+    for (var i = 0; i < count; i++) {
+      // The last one is used whatever comes of it: it is laid out either way.
+      if (_layoutOption(i, mayUnpin: i == last) || i == last) break;
+      final body = child! as _RenderPinnedBody;
+      reached = reached || body.pinnedBare;
+      if (reached && body.cardWhole) {
+        _layoutOption(i, mayUnpin: true);
+        break;
+      }
     }
     size = constraints.constrain(child!.size);
   }
@@ -2023,6 +2028,11 @@ class _RenderPinnedBody extends RenderBox
   /// Whether it would have without the card.
   bool pinnedBare = true;
 
+  /// Whether the card and the deck together fit the viewport: unpinned, with
+  /// the page at rest (its bottom), the whole card is then on screen above
+  /// the deck.
+  bool cardWhole = true;
+
   /// False while [_RenderFirstFit] is trying options: chrome that does not fit
   /// is then only measured, and the body keeps its layout and scroll offset.
   bool _mayUnpin = true;
@@ -2064,6 +2074,7 @@ class _RenderPinnedBody extends RenderBox
     final chrome = bare + card.size.height;
     pinned = chrome + kMinScrollArea <= _viewport;
     pinnedBare = bare + kMinScrollArea <= _viewport;
+    cardWhole = card.size.height + deck.size.height <= _viewport;
     if (!pinned && !_mayUnpin) {
       size = constraints.constrain(Size(constraints.maxWidth, _viewport));
       return;
