@@ -14,8 +14,13 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <cstdarg>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
+#include "afc.h"
 #include "compressor.h"
 #include "echo_effect.h"
 #include "eq5band.h"
@@ -138,7 +143,7 @@ static Out loop(Cfg cfg, bool bypass, const std::vector<float>& frs, float loopD
         c.measure = frame >= 8 * SR;
         const auto t0 = std::chrono::steady_clock::now();
         c.run(b.data(), BLOCK);
-        if (!bypass) {
+        if (!bypass && !setup) {
             g_runNs += std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
             ++g_runBlocks;
         }
@@ -227,7 +232,9 @@ static float loopDbFor(float L, bool boost) {
 }
 
 // mode 0: sing 2 s then stop; mode 1: -65 dBFS mic noise floor only (as legacy loop()). With a probe: hold the note 3 s.
-static double denseLoop(Cfg cfg, const Setup& setup, DenseSpec sp, float L, int mode, Dist dist, Probe* probe = nullptr) {
+// burstBlock >= 0: that block's mic input is NaN (first half) / +Inf (second half); *allFinite = every output block from then on is finite.
+static double denseLoop(Cfg cfg, const Setup& setup, DenseSpec sp, float L, int mode, Dist dist, Probe* probe = nullptr,
+                        int burstBlock = -1, bool* allFinite = nullptr) {
     Chain c(cfg, false);
     DenseRoom room(sp.seed, sp.delayMs, loopDbFor(L, cfg.boost), dist);
     if (setup) setup(c, sp.delayMs * SR / 1000 + BLOCK);
@@ -248,7 +255,9 @@ static double denseLoop(Cfg cfg, const Setup& setup, DenseSpec sp, float L, int 
             else if (sing) v = voice.next();
             b[i] = v + room.push(prevOut[i]) + (mode == 1 ? 0.00055f * noise() : 0.f);
         }
+        if (k == burstBlock) for (int i = 0; i < BLOCK; ++i) b[i] = i < BLOCK / 2 ? NAN : INFINITY;
         c.run(b.data(), BLOCK);
+        if (allFinite && burstBlock >= 0 && k >= burstBlock) for (float x : b) if (!std::isfinite(x)) *allFinite = false;
         prevOut = b;
         if (probe && frame >= SR / 2) { probe->tuneHz.push_back(probe->tuner.lastDetectedHz()); probe->outHz.push_back(probe->out.lastDetectedHz()); }
         if (!probe && frame >= 8 * SR) for (float x : b) tail += (double)x * x;
@@ -283,6 +292,10 @@ static double centsMedian(const std::vector<float>& hz, double f0, double* voice
     return median(e);
 }
 
+static float g_mainMsg[2][2][2][3][3];  // [cave][shift][boost][seed-1][D index], filled by denseSections()
+static const unsigned kSeeds[] = {1, 2, 3};
+static const int kDs[] = {20, 60, 150};
+
 static void denseSections() {
     const unsigned seeds[] = {1, 2, 3};
     const int Ds[] = {20, 60, 150};
@@ -297,7 +310,8 @@ static void denseSections() {
         std::vector<double> cfgMsg;
         for (unsigned seed : seeds) {
             printf("dense fb %s shift %d boost %d seed %u |", cave ? "0.55" : "0.35", shift, boost, seed);
-            for (int D : Ds) { float m = msg(cfg, mainChain, {seed, D}); cfgMsg.push_back(m); allMsg.push_back(m); printf(" D%-3d %+6.2f", D, m); }
+            int di = 0;
+            for (int D : Ds) { float m = msg(cfg, mainChain, {seed, D}); g_mainMsg[cave][shift][boost][seed - 1][di++] = m; cfgMsg.push_back(m); allMsg.push_back(m); printf(" D%-3d %+6.2f", D, m); }
             puts(""); fflush(stdout);
         }
         printf("dense fb %s shift %d boost %d MEDIAN %+6.2f dB\n", cave ? "0.55" : "0.35", shift, boost, median(cfgMsg));
@@ -328,10 +342,293 @@ static void denseSections() {
       printf("pitch MEDIAN over rows: tuner %.1f cents, out %.1f cents\n", median(allT), median(allO)); }
 }
 
-int main() {
-    const std::vector<std::vector<float>> rooms = {{2500}, {2000, 3000}, {2200, 3100}, {1000}, {700}};
-    const char* roomName[] = {"2500", "2000+3000", "2200+3100", "1000", "700"};
-    const float Ls[] = {-2, 0, 2, 4, 6, 8, 10};
+// ---------------------------------------------------------------------------------------------
+// Step 12: afc.h gates. The canceller runs first in the chain (pre hook), and is fed what is sent to
+// the speaker (post hook, after comp.limit). Loop delay for the canceller = room delay + one block.
+// ---------------------------------------------------------------------------------------------
+static const std::vector<std::vector<float>> kRooms = {{2500}, {2000, 3000}, {2200, 3100}, {1000}, {700}};
+static const char* const kRoomName[] = {"2500", "2000+3000", "2200+3100", "1000", "700"};
+static const float kLs[] = {-2, 0, 2, 4, 6, 8, 10};
+
+static void afcConfigure(FeedbackCanceller& a, int delay) {
+    a.prepare(SR, 1); a.setDelaySamples(delay);
+    if (const char* e = getenv("AFC_MU")) a.setMu((float)atof(e));       // tuning overrides, not part of the gates
+    if (const char* e = getenv("AFC_LEAK")) a.setLeak((float)atof(e));
+}
+static Setup afcSetup() {
+    return [](Chain& c, int D) {
+        auto a = std::make_shared<FeedbackCanceller>();
+        afcConfigure(*a, D);
+        c.pre = [a](float* b, int n) { a->process(b, n); };
+        c.post = [a](float* b, int n) { a->pushReference(b, n); };
+    };
+}
+
+static int g_fail = 0;
+// Dev aid: AFC_GATES=1,5 runs only those sections (default all). Section keys: 1 1b 2 3 4 5 6 7 8.
+static bool want(const char* k) {
+    const char* e = getenv("AFC_GATES"); if (!e) return true;
+    std::string l = std::string(",") + e + ",", key = std::string(",") + k + ",";
+    return l.find(key) != std::string::npos;
+}
+static void gate(int n, const char* what, bool ok, const char* fmt, ...) __attribute__((format(printf, 4, 5)));
+static void gate(int n, const char* what, bool ok, const char* fmt, ...) {
+    char buf[512]; va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
+    printf("GATE %d %s: %s | %s\n", n, what, ok ? "PASS" : "FAIL", buf); fflush(stdout);
+    if (!ok) ++g_fail;
+}
+
+// Same sources as noPath(), canceller in front. Change = sum(e-mic)^2 / sum(mic)^2; share = max fbShareDb after 1 s.
+struct NoPathRes { double changeDb, maxShareDb; };
+static NoPathRes noPathAfc(Cfg cfg, std::function<float(double)> src, double seconds) {
+    Chain c(cfg, false);
+    auto a = std::make_shared<FeedbackCanceller>(); afcConfigure(*a, 40 * SR / 1000 + BLOCK);
+    std::vector<float> b(BLOCK), mic(BLOCK);
+    double dd = 0, mm = 0, maxShare = -200;
+    c.pre = [&](float* x, int n) {
+        std::copy(x, x + n, mic.begin()); a->process(x, n);
+        for (int i = 0; i < n; ++i) { double d = x[i] - mic[i]; dd += d * d; mm += (double)mic[i] * mic[i]; }
+    };
+    c.post = [&](float* x, int n) { a->pushReference(x, n); };
+    for (int k = 0; k < (int)(SR * seconds / BLOCK); ++k) {
+        for (int i = 0; i < BLOCK; ++i) b[i] = src((double)(k * BLOCK + i) / SR);
+        c.run(b.data(), BLOCK);
+        if (k * BLOCK >= SR) maxShare = std::max(maxShare, (double)a->fbShareDb());
+    }
+    return {10 * log10(dd / (mm + 1e-20) + 1e-20), maxShare};
+}
+
+// Voice distortion: sum(x-v)^2 / sum(v)^2 over 1-6 s of continuous singing, x = what enters the chain (mic, or e with the canceller).
+static double distRatio(Cfg cfg, bool useAfc, DenseSpec sp, float L) {
+    Chain c(cfg, false);
+    DenseRoom room(sp.seed, sp.delayMs, loopDbFor(L, cfg.boost), Dist());
+    auto a = std::make_shared<FeedbackCanceller>(); afcConfigure(*a, sp.delayMs * SR / 1000 + BLOCK);
+    Voice voice(0.1f, 0.02);
+    std::vector<float> b(BLOCK), v(BLOCK), prevOut(BLOCK, 0);
+    double num = 0, den = 0; long frame = 0;
+    c.pre = [&](float* x, int n) {
+        if (useAfc) a->process(x, n);
+        if (frame >= SR) for (int i = 0; i < n; ++i) { double d = x[i] - v[i]; num += d * d; den += (double)v[i] * v[i]; }
+    };
+    if (useAfc) c.post = [&](float* x, int n) { a->pushReference(x, n); };
+    rng = 777;
+    for (int k = 0; k < 6 * SR / BLOCK; ++k) {
+        frame = (long)k * BLOCK;
+        for (int i = 0; i < BLOCK; ++i) { v[i] = voice.next(); b[i] = v[i] + room.push(prevOut[i]); }
+        c.run(b.data(), BLOCK);
+        prevOut = b;
+    }
+    return num / (den + 1e-20);
+}
+
+static double timeUs(bool withAfc) {
+    auto a = std::make_shared<FeedbackCanceller>(); a->prepare(SR, 1); a->setDelaySamples(2000);
+    std::vector<float> blk(BLOCK), mic(BLOCK);
+    const int N = 20000; rng = 5;
+    for (int i = 0; i < BLOCK; ++i) mic[i] = 0.1f * noise();
+    const auto t0 = std::chrono::steady_clock::now();
+    float sink = 0;
+    for (int k = 0; k < N; ++k) {
+        blk = mic;
+        if (withAfc) { a->process(blk.data(), BLOCK); a->pushReference(blk.data(), BLOCK); }
+        else for (auto& x : blk) x *= 0.99f;
+        sink += blk[0];
+    }
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / N;
+    if (sink == 12345.f) puts("");
+    return us;
+}
+
+static void afcSections() {
+    puts("\n# ===== step 12: afc.h gates =====");
+    const Setup afc = afcSetup();
+    const Setup mainChain = nullptr;
+
+    // ---- gate 1: added stable gain, dense rooms, shift on
+    puts("\n# gate 1: dense rooms, shift on: added stable gain = msg(afc) - msg(main), per cell");
+    std::vector<double> added;
+    float afcMsg[2][2][3][3];
+    for (int c = 0; c < 2; ++c) for (int b = 0; b < 2; ++b) for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) afcMsg[c][b][i][j] = g_mainMsg[c][1][b][i][j] + 6.f;  // fallback if gate 1 is skipped
+    if (want("1")) {
+        for (int cave = 0; cave < 2; ++cave) for (int boost = 0; boost < 2; ++boost) {
+            Cfg cfg{true, (bool)boost, (bool)cave};
+            for (int si = 0; si < 3; ++si) {
+                printf("afc fb %s boost %d seed %u |", cave ? "0.55" : "0.35", boost, kSeeds[si]);
+                for (int di = 0; di < 3; ++di) {
+                    float m = msg(cfg, afc, {kSeeds[si], kDs[di]}); afcMsg[cave][boost][si][di] = m;
+                    double ad = m - g_mainMsg[cave][1][boost][si][di]; added.push_back(ad);
+                    printf(" D%-3d %+6.2f (%+6.2f)", kDs[di], m, ad);
+                }
+                puts(""); fflush(stdout);
+            }
+        }
+        double med1 = median(added), min1 = *std::min_element(added.begin(), added.end());
+        printf("added stable gain over %zu cells: median %+.2f dB, min %+.2f dB\n", added.size(), med1, min1);
+        gate(1, "added stable gain (clean)", med1 >= 6.0 && min1 >= 3.0, "median %+.2f (>= +6), min %+.2f (>= +3) dB", med1, min1);
+    }
+
+    if (want("1b")) {
+        // ---- gate 1b: soft clip + path change
+        std::vector<double> addedD;
+        Dist dd; dd.clip = true; dd.path = true;
+        puts("\n# gate 1b: same cells with soft clip + path change at 5 s");
+        for (int cave = 0; cave < 2; ++cave) for (int boost = 0; boost < 2; ++boost) {
+            Cfg cfg{true, (bool)boost, (bool)cave};
+            for (int si = 0; si < 3; ++si) {
+                printf("afc+dist fb %s boost %d seed %u |", cave ? "0.55" : "0.35", boost, kSeeds[si]);
+                for (int di = 0; di < 3; ++di) {
+                    DenseSpec sp{kSeeds[si], kDs[di]};
+                    float mm = msg(cfg, mainChain, sp, dd), ma = msg(cfg, afc, sp, dd);
+                    addedD.push_back(ma - mm); printf(" D%-3d main %+6.2f afc %+6.2f (%+6.2f)", kDs[di], mm, ma, ma - mm);
+                }
+                puts(""); fflush(stdout);
+            }
+    }
+    double med1b = median(addedD), min1b = *std::min_element(addedD.begin(), addedD.end());
+    printf("added stable gain with disturbances: median %+.2f dB, min %+.2f dB\n", med1b, min1b);
+    gate(1, "added stable gain (clip + path change)", med1b >= 3.0, "median %+.2f (>= +3) dB, min %+.2f", med1b, min1b);
+    }
+
+    int howl[2] = {0, 0}, worse = 0, cellsN[2] = {0, 0};
+    if (want("2")) {
+        // ---- gate 2: legacy matrix; gate 3 legacy part (shift off): never howl where main does not
+        puts("\n# gate 2/3: legacy 280-cell matrices with the canceller (tail > -30 dBFS = howl)");
+        for (int mode : {0, 1}) for (int cave = 0; cave < 2; ++cave) for (int shift = 0; shift < 2; ++shift)
+        for (int boost = 0; boost < 2; ++boost) for (size_t ri = 0; ri < kRooms.size(); ++ri) for (float L : kLs) {
+            Cfg cfg{(bool)shift, (bool)boost, (bool)cave};
+            const float loopDb = L - (boost ? 12.f + 20.f * log10f(kSpeakerMaxGain) : 0.f) - 20.f * log10f(kSpeakerMasterCap);
+            ++cellsN[cave];
+            Out a = loop(cfg, false, kRooms[ri], loopDb, mode, afc);
+            if (!a.howl()) continue;
+            ++howl[cave];
+            if (!shift) {
+                Out m = loop(cfg, false, kRooms[ri], loopDb, mode);
+                if (!m.howl()) { ++worse; printf("worse-than-main: m%d fb %s shift 0 boost %d room %s L %+.0f afc tail %.1f\n", mode, cave ? "0.55" : "0.35", boost, kRoomName[ri], L, a.tailDb); }
+            }
+    }
+    printf("legacy afc howl cells: fb 0.35 %d/%d, fb 0.55 %d/%d\n", howl[0], cellsN[0], howl[1], cellsN[1]);
+    gate(2, "legacy matrix", howl[0] <= 35 && howl[1] <= 45, "fb0.35 %d/280 (<= 35, main 105), fb0.55 %d/280 (<= 45, main 129)", howl[0], howl[1]);
+    }
+
+    if (want("3")) {
+        // ---- gate 3: shift off, dense rooms: stable at msg(main)
+        puts("\n# gate 3 (dense, shift off): afc must be stable at L = msg(main)");
+        int denseWorse = 0, denseN = 0;
+        for (int cave = 0; cave < 2; ++cave) for (int boost = 0; boost < 2; ++boost) {
+            Cfg cfg{false, (bool)boost, (bool)cave};
+            for (int si = 0; si < 3; ++si) for (int di = 0; di < 3; ++di) {
+                float mm = g_mainMsg[cave][0][boost][si][di];
+                if (mm <= -10.f) continue;                       // main has no stable level in range: nothing to compare
+                ++denseN;
+                bool ok = denseStable(cfg, afc, {kSeeds[si], kDs[di]}, mm, Dist());
+                if (!ok) { ++denseWorse; printf("worse-than-main: fb %s boost %d seed %u D %d main msg %+.2f\n", cave ? "0.55" : "0.35", boost, kSeeds[si], kDs[di], mm); }
+            }
+    }
+    printf("dense shift-off cells compared %d, worse than main %d\n", denseN, denseWorse);
+    gate(3, "shift off never worse than main", worse == 0 && denseWorse == 0, "legacy worse %d, dense worse %d (of %d)", worse, denseWorse, denseN);
+    }
+
+    if (want("4")) {
+        // ---- gate 4: no path
+        puts("\n# gate 4: no acoustic path, canceller change = sum(e-mic)^2/sum(mic)^2, share = max fbShareDb after 1 s");
+        double worstChange = -200, worstShare = -200, worstChangeOn = -200, worstShareOn = -200;
+        for (int shift = 0; shift < 2; ++shift) for (int cave = 0; cave < 2; ++cave) for (int boost = 0; boost < 2; ++boost) {
+            Cfg cfg{(bool)shift, (bool)boost, (bool)cave};
+            struct { const char* n; std::function<float(double)> f; } src[5];
+            Voice v1(0.25f, 0.03), v2(0.8f, 0.03); double p1 = 0, p2 = 0, p3 = 0, p4 = 0;
+            src[0] = {"voice peak .25", [&](double) { return v1.next(); }};
+            src[1] = {"voice peak .8 (loud)", [&](double) { return v2.next(); }};
+            src[2] = {"held 440 Hz -20 dBFS", [&](double) { p1 += 2 * M_PI * 440 / SR; return (float)(0.1 * sin(p1)); }};
+            src[3] = {"whistle 1.5k -23 dBFS", [&](double) { p2 += 2 * M_PI * 1500 / SR; return (float)(0.07 * sin(p2)); }};
+            src[4] = {"held 440 Hz -6 dBFS", [&](double) { p3 += 2 * M_PI * 440 / SR; return (float)(0.5 * sin(p3)); }};
+            (void)p4;
+            for (auto& s : src) {
+                NoPathRes r = noPathAfc(cfg, s.f, 6);
+                printf("nopath-afc %-24s %-6s boost %d shift %d | change %7.1f dB | max share %7.1f dB\n", s.n, cave ? "cave" : "karaok", boost, shift, r.changeDb, r.maxShareDb);
+                fflush(stdout);
+                if (!shift) { worstChange = std::max(worstChange, r.changeDb); worstShare = std::max(worstShare, r.maxShareDb); }
+                else { worstChangeOn = std::max(worstChangeOn, r.changeDb); worstShareOn = std::max(worstShareOn, r.maxShareDb); }
+            }
+    }
+    gate(4, "no path (shift off, as the existing noPath set)", worstChange <= -30.0 && worstShare <= -20.0,
+         "worst change %+.1f dB (<= -30), worst share %+.1f dB (<= -20); with shift on: change %+.1f, share %+.1f", worstChange, worstShare, worstChangeOn, worstShareOn);
+    }
+
+    if (want("5")) {
+        // ---- gate 5: voice distortion
+        puts("\n# gate 5: voice distortion (fb 0.35 shift 1 boost 1), L = msg(main) - 3 dB: sum(x-v)^2/sum(v)^2, main vs afc");
+        {
+            Cfg cfg{true, true, false}; std::vector<double> imp;
+            for (int si = 0; si < 3; ++si) for (int di = 0; di < 3; ++di) {
+                float L = g_mainMsg[0][1][1][si][di] - 3.f; DenseSpec sp{kSeeds[si], kDs[di]};
+                double dm = distRatio(cfg, false, sp, L), da = distRatio(cfg, true, sp, L);
+                imp.push_back(10 * log10(dm / da));
+                printf("seed %u D %3d L %+6.2f | main %7.1f dB afc %7.1f dB | improvement %+6.1f dB\n", sp.seed, sp.delayMs, L, 10 * log10(dm), 10 * log10(da), imp.back());
+                fflush(stdout);
+            }
+            double mn = *std::min_element(imp.begin(), imp.end());
+            gate(5, "voice distortion", mn >= 6.0, "min improvement %+.1f dB (>= +6), median %+.1f", mn, median(imp));
+    }
+    }
+
+    if (want("6")) {
+        // ---- gate 6: pitch
+        puts("\n# gate 6: panel pitch probe (tuner tap), fb 0.35 shift 1 boost 1, D 60, L = msg(main) - 3 dB");
+        {
+            Cfg cfg{true, true, false}; bool ok = true; double worstAbs = 0, worstDelta = -100;
+            for (int si = 0; si < 3; ++si) {
+                DenseSpec sp{kSeeds[si], 60}; float L = g_mainMsg[0][1][1][si][1] - 3.f;
+                for (double f0 : {196.0, 262.0, 392.0, 523.0}) {
+                    double cm, ca, vv;
+                    { auto pr = std::make_unique<Probe>(); pr->f0 = f0; denseLoop(cfg, mainChain, sp, L, 0, Dist(), pr.get()); cm = centsMedian(pr->tuneHz, f0, &vv); }
+                    { auto pr = std::make_unique<Probe>(); pr->f0 = f0; denseLoop(cfg, afc, sp, L, 0, Dist(), pr.get()); ca = centsMedian(pr->tuneHz, f0, &vv); }
+                    bool rowOk = !std::isnan(ca) && ca <= cm + 2.0 && ca <= 10.0; ok = ok && rowOk;
+                    worstAbs = std::max(worstAbs, ca); worstDelta = std::max(worstDelta, ca - cm);
+                    printf("seed %u f0 %4.0f | main %5.1f cents | afc %5.1f cents | %s\n", sp.seed, f0, cm, ca, rowOk ? "ok" : "BAD"); fflush(stdout);
+                }
+            }
+            gate(6, "pitch", ok, "worst afc %.1f cents (<= 10), worst delta vs main %+.1f (<= +2)", worstAbs, worstDelta);
+    }
+    }
+
+    if (want("7")) {
+        // ---- gate 7: recovery after a NaN/Inf burst
+        puts("\n# gate 7: NaN/Inf burst on the mic at 3 s, then L = msg(afc) - 0.5 dB must be stable again (tail 8-10 s)");
+        {
+            Cfg cfg{true, true, false}; DenseSpec sp{1, 60}; float L = afcMsg[0][1][0][1] - 0.5f;
+            bool fin = true;
+            double tail = denseLoop(cfg, afc, sp, L, 1, Dist(), nullptr, 3 * SR / BLOCK, &fin);
+            printf("burst run: L %+.2f tail %.1f dBFS, all output finite %d\n", L, tail, (int)fin);
+            gate(7, "recovery", fin && tail <= HOWL_DB, "finite %d, tail %.1f dBFS (<= -30)", (int)fin, tail);
+    }
+    }
+
+    // ---- gate 8: CPU (reported)
+    { double u1 = timeUs(true), u0 = timeUs(false);
+      double mainUs = g_runBlocks ? g_runNs / g_runBlocks / 1000.0 : 0.0;
+      printf("\nGATE 8 cpu (reported, x86_64 emulator): canceller %.2f us per %d-frame block (process + pushReference), memcpy-baseline %.2f us, main chain %.2f us/block, ratio %.2f\n",
+             u1, BLOCK, u0, mainUs, mainUs > 0 ? u1 / mainUs : 0.0); }
+
+    printf("\n%s\n", g_fail ? "SOME GATES FAILED" : "ALL PASS");
+}
+
+// Dev aid: `sim quick <baseline.txt>` skips the legacy matrix and the main-chain dense search, reading msg(main) from a baseline file.
+static void loadMainMsg(const char* path) {
+    FILE* f = fopen(path, "r"); if (!f) { puts("cannot open baseline"); exit(2); }
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        char fb[8]; int shift, boost; unsigned seed; float a, b, c;
+        if (sscanf(line, "dense fb %7s shift %d boost %d seed %u | D20 %f D60 %f D150 %f", fb, &shift, &boost, &seed, &a, &b, &c) == 7) {
+            const int cave = fb[2] == '5' ? 1 : 0; float v[3] = {a, b, c};
+            for (int i = 0; i < 3; ++i) g_mainMsg[cave][shift][boost][seed - 1][i] = v[i];
+        }
+    }
+    fclose(f);
+}
+
+int main(int argc, char** argv) {
+    if (argc > 2 && !strcmp(argv[1], "quick")) { loadMainMsg(argv[2]); afcSections(); return g_fail ? 1 : 0; }
+    const auto& rooms = kRooms; const auto& roomName = kRoomName; const auto& Ls = kLs;
     // tally[fb][shift][boost] over cells whose suppressor-bypassed run howls
     int cells[2][2][2] = {}, byp[2][2][2] = {}, mainHowl[2][2][2] = {};
     double mainPinSum[2] = {0, 0}; int mainPinN[2] = {0, 0};
@@ -384,5 +681,6 @@ int main() {
     fflush(stdout);
 
     denseSections();
-    return 0;
+    afcSections();
+    return g_fail ? 1 : 0;
 }
