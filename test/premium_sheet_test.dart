@@ -371,7 +371,8 @@ void main() {
     await tester.tap(watchButton());
     await tester.pumpAndSettle();
     expect(find.byType(PremiumSheet), findsNothing);
-    expect(find.text('15분 동안 프리미엄을 쓸 수 있어요.'), findsOneWidget);
+    expect(find.text('15분 동안 에코 스타일 3가지와 에코 음색 조절을 쓸 수 있어요.'),
+        findsOneWidget);
     expect(Premium.active.value, isTrue);
     Premium.reset();
   });
@@ -415,10 +416,15 @@ void main() {
     await openSheet(tester);
     expect(find.byKey(const Key('trialNote')), findsOneWidget);
     expect(find.textContaining('배너 광고는 그대로'), findsOneWidget);
-    // Only the shipped perk is listed as live; the rest say they are coming.
-    expect(find.text('광고가 모두 사라져요'), findsOneWidget);
-    expect(find.textContaining('곧 추가돼요'), findsNWidgets(3));
-    expect(find.byIcon(Icons.check_circle_rounded), findsOneWidget);
+    // The note names exactly what the trial unlocks: the live styles and tone.
+    final note = tester.widget<Text>(find.byKey(const Key('trialNote'))).data!;
+    expect(note, contains('에코 스타일 3가지와 에코 음색 조절'));
+    // Shipped perks are live; only the long-file perk is still marked coming.
+    for (final live in ['광고가 모두 사라져요', '에코 스타일 3가지 추가', '에코 음색 조절']) {
+      expect(find.text(live), findsOneWidget);
+    }
+    expect(find.textContaining('곧 추가돼요'), findsOneWidget);
+    expect(find.byIcon(Icons.check_circle_rounded), findsNWidgets(3));
   });
 
   testWidgets('the rewarded button appears when a trial ends under the sheet',

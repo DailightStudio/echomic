@@ -75,7 +75,10 @@ class _PremiumSheetState extends State<PremiumSheet> {
   bool _watching = false;
 
   bool get _canWatch =>
-      Ads.enabled && !Premium.active.value && RewardedUnlock.available.value;
+      Ads.enabled &&
+      _trialPerks.isNotEmpty && // nothing to unlock, nothing to offer
+      !Premium.active.value &&
+      RewardedUnlock.available.value;
 
   @override
   void initState() {
@@ -112,7 +115,7 @@ class _PremiumSheetState extends State<PremiumSheet> {
     final earned = await (widget.watchAd ?? RewardedUnlock.show)();
     if (!mounted) return;
     setState(() => _watching = false);
-    if (earned) _finish('15분 동안 프리미엄을 쓸 수 있어요.');
+    if (earned) _finish('15분 동안 $_trialUnlocks 쓸 수 있어요.');
   }
 
   void _finish(String message) {
@@ -178,6 +181,7 @@ class _PremiumSheetState extends State<PremiumSheet> {
                   ),
                   const SizedBox(height: 18),
                   for (final line in _perks) _Perk(line),
+                  for (final line in _trialPerks) _Perk(line),
                   for (final line in _upcomingPerks) _Perk(line, upcoming: true),
                   const SizedBox(height: 22),
                   ValueListenableBuilder<StoreState>(
@@ -275,7 +279,7 @@ class _PremiumSheetState extends State<PremiumSheet> {
                       Padding(
                         padding: const EdgeInsets.only(top: 6),
                         child: Text(
-                          '광고를 보면 15분 동안 프리미엄 기능을 써 볼 수 있어요. '
+                          '광고를 보면 15분 동안 $_trialUnlocks 써 볼 수 있어요. '
                           '배너 광고는 그대로 보이고, 광고 제거는 구매하면 적용돼요.',
                           key: const Key('trialNote'),
                           textAlign: TextAlign.center,
@@ -292,16 +296,23 @@ class _PremiumSheetState extends State<PremiumSheet> {
   }
 }
 
-/// Perks that ship today. Move the upcoming ones here only when their gate
-/// (echo styles, tone, long files) is released.
+/// Perks that ship today and only a purchase gives (a trial never hides ads).
 const _perks = <String>[
   '광고가 모두 사라져요',
 ];
 
-/// Not released yet: shown as such so a purchase never promises them as live.
-const _upcomingPerks = <String>[
+/// Perks that ship today and that the 15-minute trial unlocks too. Keep
+/// [_trialUnlocks] (the sentence the button and the toast use) in step.
+const _trialPerks = <String>[
   '에코 스타일 3가지 추가',
   '에코 음색 조절',
+];
+const _trialUnlocks = '에코 스타일 3가지와 에코 음색 조절을';
+
+/// Perks that ship today. Move the upcoming ones here only when their gate
+/// (long files) is released.
+/// Not released yet: shown as such so a purchase never promises them as live.
+const _upcomingPerks = <String>[
   '긴 파일에도 에코 넣기 (최대 10분)',
 ];
 

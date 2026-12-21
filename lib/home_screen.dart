@@ -28,11 +28,14 @@ import 'ui_colors.dart';
 // Echo/reverb presets. The first one (karaoke) is also the fresh-install
 // default, so the first Start already sounds like one.
 class _Preset {
-  const _Preset(this.name, this.delayMs, this.feedback, this.reverb);
+  const _Preset(this.name, this.delayMs, this.feedback, this.reverb,
+      {this.tone = 0.0, this.premium = false});
   final String name;
   final double delayMs;
   final double feedback;
   final double reverb;
+  final double tone; // 0 = bright repeats, 1 = dark (low-passed) repeats
+  final bool premium;
 }
 
 const List<_Preset> _kPresets = [
@@ -40,6 +43,10 @@ const List<_Preset> _kPresets = [
   _Preset('콘서트홀', 220.0, 0.25, 0.6),
   _Preset('동굴', 380.0, 0.55, 0.45),
   _Preset('원음', 0.0, 0.0, 0.0),
+  // Premium styles. On the speaker kSpeakerMaxFeedback still caps their repeats.
+  _Preset('빈티지', 300.0, 0.45, 0.25, tone: 0.7, premium: true),
+  _Preset('터널', 420.0, 0.5, 0.7, tone: 0.9, premium: true),
+  _Preset('우주', 500.0, 0.3, 0.85, tone: 0.35, premium: true),
 ];
 final _Preset _kDefaultPreset = _kPresets.first;
 
@@ -130,6 +137,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   double _echoDelayMs = _kDefaultPreset.delayMs;
   double _echoFeedback = _kDefaultPreset.feedback;
   double _reverbMix = _kDefaultPreset.reverb;
+  double _echoTone = _kDefaultPreset.tone;
   double _masterVolume = 1.0;
   double _gateThresholdDb = _kDefaultGateDb;
   final List<double> _eqGains = [0.0, 0.0, 0.0, 0.0, 0.0]; // dB per band
@@ -163,6 +171,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     StopInterstitial.preload();
     RewardedUnlock.preload();
+    Premium.active.addListener(_onPremiumChanged);
     _loadPrefs();
     try {
       _eventSub = _engine.audioEvents.listen(
@@ -301,9 +310,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
+  // Lock icons follow the entitlement. A premium style that is already playing
+  // when a trial ends keeps playing until the next preset change.
+  void _onPremiumChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    Premium.active.removeListener(_onPremiumChanged);
     _cancelLatencySample();
     _eventSub?.cancel();
     _rmsLevel.dispose();
@@ -447,6 +463,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final p = await SharedPreferences.getInstance();
     final reminderEnabled = await Reminder.isEnabled();
     if (!mounted) return;
+    var fellBack = false;
     setState(() {
       _reminderEnabled = reminderEnabled;
       _startCount = p.getInt('startCount') ?? 0;
@@ -455,6 +472,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _echoDelayMs = p.getDouble('echoDelayMs') ?? _kDefaultPreset.delayMs;
       _echoFeedback = p.getDouble('echoFeedback') ?? _kDefaultPreset.feedback;
       _reverbMix = p.getDouble('reverbMix') ?? _kDefaultPreset.reverb;
+      _echoTone = (p.getDouble('echoTone') ?? 0.0).clamp(0.0, 1.0);
+      // A premium style or tone saved while entitled does not outlive the
+      // entitlement: back to the default preset and no tone.
+      if (!Premium.entitled && (_echoTone > 0 || _isPremiumStyleActive())) {
+        _echoDelayMs = _kDefaultPreset.delayMs;
+        _echoFeedback = _kDefaultPreset.feedback;
+        _reverbMix = _kDefaultPreset.reverb;
+        _echoTone = _kDefaultPreset.tone;
+        fellBack = true;
+      }
       _masterVolume = p.getDouble('masterVolume') ?? 1.0;
       _gateThresholdDb = p.getDouble('gateThresholdDb') ?? _kDefaultGateDb;
       for (int i = 0; i < 5; i++) {
@@ -464,6 +491,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _speakerAecAuto = p.getBool(_kSpeakerAecKey) ?? _kDefaultSpeakerAec;
       _pitchView = p.getBool(_kPitchViewKey) ?? true;
     });
+    if (fellBack) _savePrefs();
     if (_running) _setPitchMonitor(_pitchView);
     _showFirstRunGuide(p);
   }
@@ -476,6 +504,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     await p.setDouble('echoDelayMs', _echoDelayMs);
     await p.setDouble('echoFeedback', _echoFeedback);
     await p.setDouble('reverbMix', _reverbMix);
+    await p.setDouble('echoTone', _echoTone);
     await p.setDouble('masterVolume', _masterVolume);
     await p.setDouble('gateThresholdDb', _gateThresholdDb);
     for (int i = 0; i < 5; i++) {
@@ -493,15 +522,50 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _echoDelayMs = preset.delayMs;
       _echoFeedback = preset.feedback;
       _reverbMix = preset.reverb;
+      _echoTone = preset.tone;
     });
     _engine.setEchoDelay(_echoDelayMs);
     _sendFeedback();
     _engine.setReverbMix(_reverbMix);
+    _engine.setEchoTone(_echoTone);
     _savePrefs();
   }
 
+  // A premium chip applies only once the gate says yes.
+  Future<void> _onPresetTap(_Preset preset) async {
+    if (preset.premium && !await _premiumOk('style')) return;
+    if (mounted) _applyPreset(preset);
+  }
+
+  // requirePremium refuses while the mic runs (a sheet or ad must not cover a
+  // live session), so say why nothing opened instead of failing silently.
+  Future<bool> _premiumOk(String feature) async {
+    final wasRunning = _running;
+    final ok = await requirePremium(context, feature);
+    if (!ok && wasRunning && mounted) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(const SnackBar(
+            content: Text('프리미엄 기능은 마이크를 끈 뒤에 열 수 있어요.')));
+    }
+    return ok && mounted;
+  }
+
+  Future<void> _onToneLockedTap() async {
+    if (await _premiumOk('tone') && mounted) {
+      // Entitled now: the slider is live; nothing else to change.
+      setState(() {});
+    }
+  }
+
   bool _isPresetActive(_Preset p) =>
-      _echoDelayMs == p.delayMs && _echoFeedback == p.feedback && _reverbMix == p.reverb;
+      _echoDelayMs == p.delayMs &&
+      _echoFeedback == p.feedback &&
+      _reverbMix == p.reverb &&
+      _echoTone == p.tone;
+
+  bool _isPremiumStyleActive() =>
+      _kPresets.any((p) => p.premium && _isPresetActive(p));
 
   // Puts every advanced control back where a fresh install has it.
   void _resetAdvanced() {
@@ -739,6 +803,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         await _engine.setEchoDelay(_echoDelayMs);
         await _sendFeedback();
         await _engine.setReverbMix(_reverbMix);
+        await _engine.setEchoTone(_echoTone);
         await _engine.setMasterVolume(_masterVolume);
         await _engine.setGateThreshold(_gateThresholdDb);
         for (int i = 0; i < 5; i++) {
@@ -888,9 +953,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                         const EdgeInsets.symmetric(horizontal: 6),
                                     labelPadding:
                                         const EdgeInsets.only(left: 2, right: 4),
+                                    avatar: preset.premium && !Premium.entitled
+                                        ? const Icon(Icons.lock_outline,
+                                            size: 14)
+                                        : null,
                                     label: Text(preset.name),
                                     selected: _isPresetActive(preset),
-                                    onSelected: (_) => _applyPreset(preset),
+                                    onSelected: (_) => _onPresetTap(preset),
                                   ),
                               ],
                             ),
@@ -935,6 +1004,25 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 _sendParam(
                                     'reverb', () => _engine.setReverbMix(v));
                               },
+                              onChangeEnd: (_) => _savePrefs(),
+                            ),
+                            _SliderTile(
+                              label: '에코 음색',
+                              value: _echoTone,
+                              min: 0.0,
+                              max: 1.0,
+                              valueLabel: _echoTone == 0
+                                  ? '밝게'
+                                  : '${(_echoTone * 100).round()}%',
+                              locked: !Premium.entitled,
+                              onLockedTap: _onToneLockedTap,
+                              onChanged: Premium.entitled
+                                  ? (v) {
+                                      setState(() => _echoTone = v);
+                                      _sendParam('echoTone',
+                                          () => _engine.setEchoTone(v));
+                                    }
+                                  : null,
                               onChangeEnd: (_) => _savePrefs(),
                             ),
                             _SliderTile(
@@ -1131,6 +1219,8 @@ class _SliderTile extends StatelessWidget {
     required this.valueLabel,
     required this.onChanged,
     this.onChangeEnd,
+    this.locked = false,
+    this.onLockedTap,
   });
 
   final String label;
@@ -1140,13 +1230,15 @@ class _SliderTile extends StatelessWidget {
   final String valueLabel;
   final ValueChanged<double>? onChanged; // null = disabled
   final ValueChanged<double>? onChangeEnd; // nullable
+  final bool locked; // premium feature without entitlement
+  final VoidCallback? onLockedTap;
 
   @override
   Widget build(BuildContext context) {
     final tt = Theme.of(context).textTheme;
     final enabled = onChanged != null;
     // ~64dp: label/value row, then the slider with trimmed vertical padding.
-    return Padding(
+    final tile = Padding(
       padding: const EdgeInsets.only(top: 6),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1154,6 +1246,11 @@ class _SliderTile extends StatelessWidget {
           Row(
             children: [
               Expanded(child: Text(label, style: tt.bodyMedium)),
+              if (locked) ...[
+                Icon(Icons.lock_outline,
+                    size: 14, color: Theme.of(context).disabledColor),
+                const SizedBox(width: 4),
+              ],
               Text(
                 valueLabel,
                 style: tt.labelLarge?.copyWith(
@@ -1182,6 +1279,11 @@ class _SliderTile extends StatelessWidget {
         ],
       ),
     );
+    // A disabled Slider passes taps through, so the lock can catch them.
+    return locked
+        ? GestureDetector(
+            behavior: HitTestBehavior.opaque, onTap: onLockedTap, child: tile)
+        : tile;
   }
 }
 
