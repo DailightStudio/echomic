@@ -30,6 +30,19 @@ class Analytics {
   @visibleForTesting
   static void Function(String name, Map<String, Object> params)? logTap;
 
+  /// Tests read user properties here, like [logTap].
+  @visibleForTesting
+  static void Function(String name, String value)? propTap;
+
+  static void _setUserProp(String name, String value) {
+    propTap?.call(name, value);
+    final fa = _fa;
+    if (fa == null) return;
+    fa.setUserProperty(name: name, value: value).catchError((Object e) {
+      debugPrint('analytics user prop $name failed: $e');
+    });
+  }
+
   static void _log(String name, Map<String, Object> params) {
     logTap?.call(name, params);
     final fa = _fa;
@@ -46,6 +59,7 @@ class Analytics {
 
   static void echoStart(AudioOutput output, bool speakerAec) {
     _log('echo_start', _echoRoute(output, speakerAec));
+    _setUserProp('last_output', output.name);
     _bumpEchoSessions();
   }
 
