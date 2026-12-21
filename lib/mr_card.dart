@@ -190,7 +190,7 @@ class _MrCardState extends State<_MrCard> {
         Text('먼저 시작을 눌러 주세요',
             key: const Key('mrStartHint'),
             style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
-      // Said before the singer finds out at second 60 (an owner or a trial has no cap).
+      // Said before the singer finds out at second 60 (an owner or a take that starts in a trial has no cap).
       if (!Premium.entitled)
         Text(kMrFreeCapNote,
             key: const Key('mrFreeCapNote'),

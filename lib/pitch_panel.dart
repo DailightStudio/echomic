@@ -43,7 +43,7 @@ List<List<Offset>> pitchGraphSegments(
 }
 
 /// Current sung note (도레미 + letter) and a graph of the last few seconds.
-class PitchPanel extends StatelessWidget {
+class PitchPanel extends StatefulWidget {
   const PitchPanel({
     super.key,
     required this.current,
@@ -57,6 +57,48 @@ class PitchPanel extends StatelessWidget {
 
   /// Notifies when [history] changed.
   final Listenable tick;
+
+  @override
+  State<PitchPanel> createState() => _PitchPanelState();
+}
+
+class _PitchPanelState extends State<PitchPanel> {
+  // The idle hint teaches what the panel does; it goes with the first note of the session and does not
+  // come back on every silent frame between phrases.
+  bool _heard = false;
+
+  ValueListenable<double?> get current => widget.current;
+  PitchHistory get history => widget.history;
+  Listenable get tick => widget.tick;
+
+  @override
+  void initState() {
+    super.initState();
+    _heard = current.value != null;
+    if (!_heard) current.addListener(_onPitch);
+  }
+
+  @override
+  void didUpdateWidget(PitchPanel old) {
+    super.didUpdateWidget(old);
+    if (old.current != current) {
+      old.current.removeListener(_onPitch);
+      _heard = current.value != null;
+      if (!_heard) current.addListener(_onPitch);
+    }
+  }
+
+  void _onPitch() {
+    if (current.value == null) return;
+    current.removeListener(_onPitch);
+    setState(() => _heard = true);
+  }
+
+  @override
+  void dispose() {
+    current.removeListener(_onPitch);
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -75,17 +117,13 @@ class PitchPanel extends StatelessWidget {
                     header: true, child: Text('음정', style: tt.titleMedium)),
                 const SizedBox(width: 12),
                 Expanded(
-                  child: ValueListenableBuilder<double?>(
-                    valueListenable: current,
-                    builder: (_, midi, __) => Text(
-                      midi == null ? '노래하면 음이 표시돼요' : ' ',
-                      key: const Key('pitchIdleHint'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: tt.bodySmall?.copyWith(
-                          color:
-                              Theme.of(context).colorScheme.onSurfaceVariant),
-                    ),
+                  child: Text(
+                    _heard ? ' ' : '노래하면 음이 표시돼요',
+                    key: const Key('pitchIdleHint'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: tt.bodySmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant),
                   ),
                 ),
               ],

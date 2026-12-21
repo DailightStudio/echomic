@@ -77,6 +77,30 @@ void main() {
       expect(find.text('노래하면 음이 표시돼요'), findsNothing);
     });
 
+    testWidgets('the idle hint does not come back on silent frames',
+        (tester) async {
+      await pump(tester);
+      expect(find.text('노래하면 음이 표시돼요'), findsOneWidget);
+      current.value = 69;
+      await tester.pump();
+      current.value = null; // a pause between phrases
+      await tester.pump();
+      expect(find.text('노래하면 음이 표시돼요'), findsNothing);
+      current.value = 60;
+      await tester.pump();
+      current.value = null;
+      await tester.pump();
+      expect(find.text('노래하면 음이 표시돼요'), findsNothing);
+      expect(text(tester, 'pitchKorean'), '–', reason: 'the note itself does');
+    });
+
+    testWidgets('a panel built while a note is sung shows no hint',
+        (tester) async {
+      current.value = 69;
+      await pump(tester);
+      expect(find.text('노래하면 음이 표시돼요'), findsNothing);
+    });
+
     testWidgets('shows 도레미 name and letter and follows the notifier',
         (tester) async {
       await pump(tester);

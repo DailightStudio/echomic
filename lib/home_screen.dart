@@ -134,6 +134,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _mrCapStop = false;
   // The user's own stop is on its way: it keeps its reason, the cap must not claim it.
   bool _userStopPending = false;
+  // The take started entitled (an owner, or a trial running): it is never cut by the free cap, even if the
+  // trial ends during it. A purchase during the take lifts the cap too (Premium.entitled is checked live).
+  bool _takeEntitled = false;
   // Momentary auto-tune: on while the pad is pressed or the latch is set.
   bool _tunePressed = false;
   bool _tuneLatched = false;
@@ -263,6 +266,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             _userStopPending = false;
             if (rec && !_recording) {
               _recStart = recordClock();
+              _takeEntitled = Premium.entitled;
             }
             _mr.setRecording(rec);
             if (!rec) _recStart = null;
@@ -369,6 +373,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         state == AppLifecycleState.hidden) {
       // The engine keeps running in the background; nobody sees the panel.
       _setPitchMonitor(false);
+      if (state == AppLifecycleState.paused) {
+        // The app may be killed from here: a deleted MR's undo window is over.
+        _mr.commitDelete(notify: true);
+      }
     }
   }
 
@@ -412,6 +420,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   // The Premium sheet was closed mid-song without a trial: the session is over, offer the ad once more.
   void _sessionEnded({bool lapsed = false}) {
+    if (_running)
+      return; // another session started: the offer waits for its end
     final again = takeTrialReoffer();
     if (!again || lapsed || !mounted) return;
     ScaffoldMessenger.of(context)
@@ -549,11 +559,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // Shown once, on the first launch: how to actually sing with the app.
   Future<void> _showFirstRunGuide(SharedPreferences p) async {
     if (p.getBool(_kGuideShownKey) ?? false) return;
-    await p.setBool(_kGuideShownKey, true);
     // Whether this phone has the MR card is known once its init is through.
     await _mrInit.timeout(const Duration(seconds: 3), onTimeout: () {});
-    if (!mounted) return;
-    await showDialog<void>(
+    // Singing already: the guide would cover the session, and it is still unseen for the next launch.
+    if (!mounted || _running || _busy) return;
+    final shown = showDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('이렇게 쓰세요'),
@@ -571,6 +581,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         ],
       ),
     );
+    // Marked seen only once it is on screen: a skipped or failed guide comes again.
+    await p.setBool(_kGuideShownKey, true);
+    await shown;
   }
 
   Future<void> _loadPrefs() async {
@@ -675,6 +688,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _reverbMix == p.reverb &&
       _echoTone == p.tone;
 
+  // The undo bar of the last reset. Any advanced control touched after the reset makes it stale: the undo
+  // would overwrite the new value with the one from before the reset.
+  ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _resetUndoBar;
+
+  void _dropResetUndo() {
+    _resetUndoBar?.close();
+    _resetUndoBar = null;
+  }
+
   // Puts every advanced control back where a fresh install has it; the snackbar takes it back.
   void _resetAdvanced() {
     final before = (
@@ -693,22 +715,25 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       freqShift: _kDefaultFreqShift,
       speakerAec: _kDefaultSpeakerAec,
     );
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(
-        content: const Text('고급 설정을 기본값으로 되돌렸어요'),
-        action: SnackBarAction(
-          label: '되돌리기',
-          onPressed: () => _setAdvanced(
-            boost: before.boost,
-            gain: before.gain,
-            gate: before.gate,
-            eq: before.eq,
-            freqShift: before.freqShift,
-            speakerAec: before.speakerAec,
-          ),
+    final messenger = ScaffoldMessenger.of(context)..hideCurrentSnackBar();
+    final bar = messenger.showSnackBar(SnackBar(
+      content: const Text('고급 설정을 기본값으로 되돌렸어요'),
+      action: SnackBarAction(
+        label: '되돌리기',
+        onPressed: () => _setAdvanced(
+          boost: before.boost,
+          gain: before.gain,
+          gate: before.gate,
+          eq: before.eq,
+          freqShift: before.freqShift,
+          speakerAec: before.speakerAec,
         ),
-      ));
+      ),
+    ));
+    _resetUndoBar = bar;
+    bar.closed.whenComplete(() {
+      if (_resetUndoBar == bar) _resetUndoBar = null;
+    });
   }
 
   void _setAdvanced({
@@ -720,6 +745,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     required bool speakerAec,
   }) {
     if (!mounted) return;
+    final aecChanged = speakerAec != _speakerAecAuto;
     setState(() {
       _boostEnabled = boost;
       _gain = gain;
@@ -739,6 +765,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _engine.setFrequencyShift(_freqShiftEnabled);
     _engine.setSpeakerAec(_speakerAecAuto);
     _savePrefs();
+    if (aecChanged) _refreshRouteAfterSwitch();
   }
 
   // Throttled, but the LAST value always goes out (trailing send), so the native
@@ -807,10 +834,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         !mrFreeCapReached(
             mrPlayed: _mr.playedInTake,
             elapsed: elapsed,
-            entitled: Premium.entitled)) {
+            entitled: _takeEntitled || Premium.entitled)) {
       return;
     }
-    Premium.refresh(); // a trial that just ended: lock icons follow
     _mrCapStop = true;
     _engine.stopRecording().catchError((Object e) {
       debugPrint('mr free cap stop failed: $e');
@@ -1104,6 +1130,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
     } catch (e) {
       debugPrint('toggle failed: $e');
+      // A stop that threw ends no session here: the sheet's re-offer must not wait for an unrelated one.
+      if (_running) takeTrialReoffer();
       if (!_running && !engineStarted) {
         Analytics.startFailed(e is PlatformException && e.code == 'background'
             ? 'background'
@@ -1342,6 +1370,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 : '목소리를 원래 크기 그대로 내보냅니다'),
                             value: _boostEnabled,
                             onChanged: (v) {
+                              _dropResetUndo();
                               setState(() => _boostEnabled = v);
                               _engine.setBoost(v);
                               _savePrefs();
@@ -1361,6 +1390,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             // Native pins gain to 1.0 while boost is off.
                             onChanged: _boostEnabled
                                 ? (v) {
+                                    _dropResetUndo();
                                     setState(() => _gain = v);
                                     _sendParam(
                                         'gain', () => _engine.setGain(v));
@@ -1375,6 +1405,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             max: -10.0,
                             valueLabel: '${_gateThresholdDb.round()} dB',
                             onChanged: (v) {
+                              _dropResetUndo();
                               setState(() => _gateThresholdDb = v);
                               _sendParam(
                                   'gate', () => _engine.setGateThreshold(v));
@@ -1391,6 +1422,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               max: 12,
                               valueLabel: _signedDb(_eqGains[band]),
                               onChanged: (v) {
+                                _dropResetUndo();
                                 setState(() => _eqGains[band] = v);
                                 _sendParam('eq$band',
                                     () => _engine.setEQBand(band, v));
@@ -1402,6 +1434,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             subtitle: const Text('스피커에서 삐 소리가 나면 켜세요'),
                             value: _freqShiftEnabled,
                             onChanged: (v) {
+                              _dropResetUndo();
                               setState(() => _freqShiftEnabled = v);
                               _engine.setFrequencyShift(v);
                               _savePrefs();
@@ -1416,6 +1449,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 : '항상 끕니다 (하울링 주의)'),
                             value: _speakerAecAuto,
                             onChanged: (v) {
+                              _dropResetUndo();
                               setState(() => _speakerAecAuto = v);
                               _engine.setSpeakerAec(v);
                               _savePrefs();
@@ -1488,7 +1522,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               busy: _busy,
               recording: _recording,
               recSeconds: _recSeconds,
-              freeCapped: () => _mr.playedInTake && !Premium.entitled,
+              // The limit is shown as soon as an MR is loaded, before it is played: an MR started after 60 s
+              // cuts the take at once.
+              freeCapped: () =>
+                  _mr.loaded != null && !_takeEntitled && !Premium.entitled,
               tuneOn: _tuneOn,
               tuneLatched: _tuneLatched,
               onToggle: _toggle,

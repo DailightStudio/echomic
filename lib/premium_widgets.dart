@@ -60,8 +60,20 @@ class PremiumChip extends StatelessWidget {
           )
         : null;
     return ChoiceChip(
-      // The selected chip says so by a check, not by colour alone.
-      showCheckmark: true,
+      // The selected chip says so by a check, not by colour alone. The check sits in a slot every chip
+      // keeps (the built-in checkmark would widen only the selected one and reflow the Wrap).
+      showCheckmark: false,
+      avatar: SizedBox(
+        key: const Key('chipCheckSlot'),
+        width: 16,
+        height: 16,
+        child: selected
+            ? Icon(Icons.check_rounded,
+                size: 16, color: Theme.of(context).colorScheme.onSurface)
+            : null,
+      ),
+      avatarBoxConstraints:
+          const BoxConstraints.tightFor(width: 16, height: 16),
       visualDensity: VisualDensity.compact,
       padding: const EdgeInsets.symmetric(horizontal: 6),
       side: locked ? const BorderSide(color: kPremium, width: 1.2) : null,

@@ -11,13 +11,19 @@ import 'mr_player.dart';
 
 const String kMrIndexKey = 'mrIndex';
 const String kMrVolumeKey = 'mrVolume';
+
+/// File names deleted from the list whose file is still on disk (the undo window). Written before the list
+/// changes: if the app dies in the window, the next [MrController.init] deletes these files instead of
+/// adopting them back as new MRs.
+const String kMrPendingDeleteKey = 'mrPendingDelete';
 const double kMrDefaultVolume = 0.8;
 
 /// Above this many bytes in app storage the picker sheet suggests deleting.
 const int kMrSizeHintBytes = 1024 * 1024 * 1024;
 
 /// A take in which the MR played is saved only this long without Premium. Singing along (playback, seek,
-/// volume, monitoring) stays free and unlimited: only the saved recording is cut. Not shared with
+/// volume, monitoring) stays free and unlimited: only the saved recording is cut. A take that started
+/// entitled (an owner, a trial running) is never cut, even if the trial ends during it. Not shared with
 /// `kFileEchoFreeSeconds` (file echo's free input length): two products that may be priced apart.
 const int kMrFreeRecordSeconds = 60;
 
@@ -31,8 +37,9 @@ const String kMrFreeCapMessage =
 /// The one line on the MR card that tells a free user about [kMrFreeRecordSeconds] before it is reached.
 const String kMrFreeCapNote = '무료 녹음은 $kMrFreeRecordSeconds초까지';
 
-/// True when the take in progress has to be cut now: the MR played in it, it is [elapsed] long and the user
-/// is not entitled to Premium (an owner, or a trial still running by the clock).
+/// True when the take in progress has to be cut now: the MR played in it, it is [elapsed] long and the take
+/// is not [entitled]. The caller passes the entitlement the take started with (or one gained since), not
+/// the live clock: a trial that ends mid-take must not cut the take without warning.
 bool mrFreeCapReached(
         {required bool mrPlayed,
         required Duration elapsed,
@@ -300,7 +307,9 @@ class MrController extends ChangeNotifier {
       volume = (p.getDouble(kMrVolumeKey) ?? kMrDefaultVolume).clamp(0.0, 1.0);
       await library.load();
       // A failed listing (null) says nothing about the files: keep the index.
-      final files = await _import.list();
+      var files = await _import.list();
+      // Files deleted just before the app died are removed now, not adopted back.
+      if (files != null) files = await _finishPendingDeletes(files, p);
       if (files != null) await library.reconcile(files);
     } catch (e) {
       debugPrint('mr init: $e');
@@ -517,37 +526,82 @@ class MrController extends ChangeNotifier {
   // ---- library -----------------------------------------------------------
 
   MrItem? _pendingDelete;
+  // Names of every file still on disk after its row was deleted (the pending one, and one whose delete is
+  // being finished): mirrored in prefs under [kMrPendingDeleteKey].
+  final Set<String> _pendingNames = {};
 
   /// The item taken off the list that [undoDelete] can still bring back; its file waits for [commitDelete].
   MrItem? get pendingDelete => _pendingDelete;
 
-  /// Takes [item] off the list at once. Its file is kept until [commitDelete] (the picker sheet closing, or
-  /// the next delete), so [undoDelete] has something to bring back.
+  Future<void> _savePending() async {
+    final p = await SharedPreferences.getInstance();
+    if (_pendingNames.isEmpty) {
+      await p.remove(kMrPendingDeleteKey);
+    } else {
+      await p.setStringList(kMrPendingDeleteKey, _pendingNames.toList());
+    }
+  }
+
+  /// Deletes (and forgets) what an earlier run left in the undo window. Returns [files] without them, so
+  /// [MrLibrary.reconcile] does not adopt them. A file that could not be deleted stays listed in prefs and
+  /// out of the library.
+  Future<List<MrFile>> _finishPendingDeletes(
+      List<MrFile> files, SharedPreferences p) async {
+    final names = p.getStringList(kMrPendingDeleteKey) ?? const <String>[];
+    if (names.isEmpty) return files;
+    _pendingNames.clear();
+    final out = <MrFile>[];
+    for (final f in files) {
+      if (!names.contains(_baseName(f.file))) {
+        out.add(f);
+      } else if (!await _import.delete(f.file)) {
+        _pendingNames.add(_baseName(f.file));
+      }
+    }
+    await _savePending();
+    return out;
+  }
+
+  /// Takes [item] off the list at once. Its file is kept until [commitDelete] (the picker sheet closing, the
+  /// app going to the background, or the next delete), so [undoDelete] has something to bring back.
   Future<void> deleteItem(MrItem item) async {
     if (loaded?.file == item.file) return;
     final earlier = _pendingDelete;
     _pendingDelete = item;
+    _pendingNames.add(_baseName(item.file));
     // The removal from the list is synchronous: a swiped row has to be gone in the same frame.
+    final saving = _savePending(); // issued before the list is saved without it
     final removing = library.remove(item.file);
     notifyListeners();
-    if (earlier != null) await _import.delete(earlier.file);
+    await saving;
+    if (earlier != null) await _deleteFile(earlier);
     await removing;
+  }
+
+  Future<void> _deleteFile(MrItem item) async {
+    await _import.delete(item.file);
+    _pendingNames.remove(_baseName(item.file));
+    await _savePending();
   }
 
   Future<void> undoDelete() async {
     final item = _pendingDelete;
     if (item == null) return;
     _pendingDelete = null;
+    _pendingNames.remove(_baseName(item.file));
+    await _savePending();
     await library.restore(item);
     notifyListeners();
   }
 
-  /// Deletes the file of the pending delete for good. Does not notify: it runs while the sheet closes.
-  Future<void> commitDelete() async {
+  /// Deletes the file of the pending delete for good. Quiet by default: it runs while the sheet closes. The
+  /// app going to the background commits too ([notify]: the undo bar goes).
+  Future<void> commitDelete({bool notify = false}) async {
     final item = _pendingDelete;
     if (item == null) return;
     _pendingDelete = null;
-    await _import.delete(item.file);
+    if (notify) notifyListeners();
+    await _deleteFile(item);
   }
 
   // ---- import ------------------------------------------------------------
@@ -668,6 +722,12 @@ class MrController extends ChangeNotifier {
     }
     Analytics.mrImport(src.name, 'ok', _extOf(file.file));
     final item = await library.add(file);
+    // The same name imported again is a new file: the old delete must not take it.
+    if (_pendingDelete != null &&
+        _baseName(_pendingDelete!.file) == _baseName(file.file)) {
+      _pendingDelete = null;
+    }
+    if (_pendingNames.remove(_baseName(file.file))) await _savePending();
     notifyListeners();
     if (recording) {
       _say('MR을 목록에 담았어요. 녹음이 끝나면 불러올 수 있어요');

@@ -1,7 +1,11 @@
+import 'dart:async';
+
 import 'package:echomic/ads.dart';
 import 'package:echomic/home_screen.dart';
 import 'package:echomic/premium.dart';
 import 'package:echomic/premium_sheet.dart';
+import 'package:echomic/premium_widgets.dart';
+import 'package:echomic/ui_colors.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -17,9 +21,14 @@ const _wakelock =
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final calls = <String, List<Object?>>{};
+  var stopThrows = false;
+  Completer<bool>?
+      mrGate; // holds the MR support answer, so the MR init stays pending
 
   setUp(() {
     calls.clear();
+    stopThrows = false;
+    mrGate = null;
     SharedPreferences.setMockInitialValues({'guideShown': true});
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -27,6 +36,10 @@ void main() {
       (calls[call.method] ??= []).add(call.arguments);
       if (call.method == 'routeInfo') return <String, Object?>{};
       if (call.method == 'start') return true;
+      if (call.method == 'stop' && stopThrows) {
+        throw PlatformException(code: 'boom');
+      }
+      if (call.method == 'mrSupported' && mrGate != null) return mrGate!.future;
       return null;
     });
     messenger.setMockMethodCallHandler(_permissions, (call) async {
@@ -43,6 +56,7 @@ void main() {
 
   tearDown(() {
     takeTrialReoffer(); // the flag is global; do not leak it into the next test
+    RewardedUnlock.available.value = false;
     Premium.reset();
     Ads.removed.value = false;
     final messenger =
@@ -119,7 +133,48 @@ void main() {
     final chip =
         tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '노래방'));
     expect(chip.selected, isTrue);
-    expect(chip.showCheckmark, isTrue);
+    expect(
+        find.descendant(
+            of: find.widgetWithText(ChoiceChip, '노래방'),
+            matching: find.byIcon(Icons.check_rounded)),
+        findsOneWidget);
+  });
+
+  testWidgets('selecting a chip does not change its width (no Wrap reflow)',
+      (tester) async {
+    Future<Size> sizeOf(bool selected) async {
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: PremiumChip(
+                label: '노래방', selected: selected, onSelected: () {}),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      return tester.getSize(find.byType(ChoiceChip));
+    }
+
+    final off = await sizeOf(false);
+    final on = await sizeOf(true);
+    expect(on, off);
+    expect(find.byIcon(Icons.check_rounded), findsOneWidget);
+    // the unselected chip still keeps the slot, with nothing in it
+    await sizeOf(false);
+    expect(find.byIcon(Icons.check_rounded), findsNothing);
+    expect(find.byKey(const Key('chipCheckSlot')), findsOneWidget);
+  });
+
+  test('the selected chip border has 3:1 contrast on the card colour', () {
+    double lum(Color c) => c.computeLuminance();
+    double contrast(Color a, Color b) {
+      final hi = lum(a) > lum(b) ? a : b;
+      final lo = identical(hi, a) ? b : a;
+      return (lum(hi) + 0.05) / (lum(lo) + 0.05);
+    }
+
+    expect(contrast(kNeonA, const Color(0xFF17121F)), greaterThanOrEqualTo(3));
+    expect(contrast(kNeonA, kStageBg), greaterThanOrEqualTo(3));
   });
 
   group('reset to defaults', () {
@@ -162,6 +217,67 @@ void main() {
       expect((calls['setGain']!.last as Map).values.single, 3.5);
       expect((calls['setEQBand']!.first as Map)['gainDb'] ?? 0.0, isNotNull);
     });
+
+    testWidgets('the undo goes when a control is changed after the reset',
+        (tester) async {
+      SharedPreferences.setMockInitialValues(
+          {'guideShown': true, 'boost': true, 'gain': 3.5, 'eq0': 6.0});
+      await pumpHome(tester);
+      await openAdvanced(tester);
+      await tester.ensureVisible(find.text('기본값으로 되돌리기'));
+      await tester.tap(find.text('기본값으로 되돌리기'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.widgetWithText(SnackBarAction, '되돌리기'), findsOneWidget);
+
+      await tester.tap(find.widgetWithText(SwitchListTile, '증폭'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.widgetWithText(SnackBarAction, '되돌리기'), findsNothing,
+          reason: 'it would overwrite the value just chosen');
+      expect(boostOn(tester), isTrue); // the user's own choice stays
+    });
+
+    Future<void> startedWithAec(WidgetTester tester, bool stored) async {
+      SharedPreferences.setMockInitialValues(
+          {'guideShown': true, 'speakerAec': stored});
+      await pumpHome(tester);
+      await start(tester);
+      await tester.tap(find.text('고급 설정')); // the pulse keeps it from settling
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+
+    int routeCalls() => calls['routeInfo']?.length ?? 0;
+
+    testWidgets('reset and undo re-read the route when speaker mode changes',
+        (tester) async {
+      await startedWithAec(tester, false); // default is on: the reset flips it
+      await tester.pump(const Duration(seconds: 3));
+      var n = routeCalls();
+      await tester.ensureVisible(find.text('기본값으로 되돌리기'));
+      await tester.tap(find.text('기본값으로 되돌리기'));
+      await tester.pump(const Duration(milliseconds: 800));
+      await settle(tester);
+      expect(routeCalls(), greaterThan(n), reason: 'reset');
+
+      n = routeCalls();
+      await tester.tap(find.widgetWithText(SnackBarAction, '되돌리기'));
+      await tester.pump(const Duration(milliseconds: 800));
+      await settle(tester);
+      expect(routeCalls(), greaterThan(n), reason: 'undo');
+    });
+
+    testWidgets('a reset that leaves speaker mode alone does not re-read it',
+        (tester) async {
+      await startedWithAec(tester, true); // already the default
+      await tester.pump(const Duration(seconds: 3));
+      final n = routeCalls();
+      await tester.ensureVisible(find.text('기본값으로 되돌리기'));
+      await tester.tap(find.text('기본값으로 되돌리기'));
+      await tester.pump(const Duration(milliseconds: 800));
+      await settle(tester);
+      expect(routeCalls(), n);
+    });
   });
 
   group('the Premium sheet closed while singing', () {
@@ -175,6 +291,7 @@ void main() {
     }
 
     testWidgets('offers the trial once when the song ends', (tester) async {
+      RewardedUnlock.available.value = true;
       await pumpHome(tester);
       await start(tester);
       await openAndCloseSheet(tester);
@@ -201,6 +318,28 @@ void main() {
       expect(find.byType(SnackBar), findsNothing);
     });
 
+    testWidgets('no loaded ad, no offer', (tester) async {
+      await pumpHome(tester);
+      await start(tester);
+      await openAndCloseSheet(tester);
+      await stop(tester);
+      expect(find.byType(SnackBar), findsNothing);
+    });
+
+    testWidgets('a stop that throws drops the re-offer instead of keeping it',
+        (tester) async {
+      RewardedUnlock.available.value = true;
+      await pumpHome(tester);
+      await start(tester);
+      await openAndCloseSheet(tester);
+      stopThrows = true;
+      await tester.tap(find.byIcon(Icons.stop_rounded));
+      await tester.pump();
+      await settle(tester);
+      expect(takeTrialReoffer(), isFalse,
+          reason: 'else it would surface at an unrelated later session end');
+    });
+
     testWidgets('an owner is not offered the trial', (tester) async {
       await pumpHome(tester);
       await start(tester);
@@ -208,6 +347,32 @@ void main() {
       Ads.removed.value = true;
       await stop(tester);
       expect(find.byType(SnackBar), findsNothing);
+    });
+  });
+
+  group('first-run guide', () {
+    testWidgets('is marked seen once it is on screen', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      await pumpHome(tester);
+      await settle(tester);
+      expect(find.text('이렇게 쓰세요'), findsOneWidget);
+      final p = await SharedPreferences.getInstance();
+      expect(p.getBool('guideShown'), isTrue);
+    });
+
+    testWidgets('is skipped, and kept for the next launch, once singing',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      mrGate = Completer<bool>(); // the guide waits for the MR init
+      await pumpHome(tester);
+      await start(tester);
+      expect(find.byIcon(Icons.stop_rounded), findsOneWidget);
+      mrGate!.complete(false);
+      await settle(tester);
+      expect(find.text('이렇게 쓰세요'), findsNothing);
+      final p = await SharedPreferences.getInstance();
+      expect(p.getBool('guideShown'), isNull,
+          reason: 'not shown, so not marked');
     });
   });
 }

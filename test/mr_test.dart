@@ -283,6 +283,88 @@ void main() {
   });
 
   group('MrController', () {
+    List<Object?> deleted() => importCalls
+        .where((c) => c.method == 'delete')
+        .map((c) => (c.arguments as Map)['file'])
+        .toList();
+
+    group('a deleted MR waiting for its undo', () {
+      Future<MrController> started() async {
+        final c = MrController()..onMessage = (_) {};
+        await c.init();
+        return c;
+      }
+
+      MrItem item(MrController c, String title) =>
+          c.library.items.firstWhere((i) => i.title == title);
+
+      test('is deleted at the next start, not adopted back as a new MR',
+          () async {
+        nativeFiles = [_file('a.mp3'), _file('b.mp3', title: 'Other')];
+        final c = await started();
+        await c.deleteItem(item(c, 'Other'));
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getStringList(kMrPendingDeleteKey), ['b.mp3']);
+        expect(deleted(), isEmpty, reason: 'the undo window keeps the file');
+
+        // the app is killed here: the file is still on disk
+        importCalls.clear();
+        final next = await started();
+        expect(next.library.items.map((i) => i.title), ['Song']);
+        expect(deleted(), ['/mr/b.mp3']);
+        expect(prefs.getStringList(kMrPendingDeleteKey), isNull);
+        expect(prefs.getString(kMrIndexKey), isNot(contains('b.mp3')));
+        next.dispose();
+        c.dispose();
+      });
+
+      test('a file that cannot be deleted stays out of the library', () async {
+        nativeFiles = [_file('a.mp3'), _file('b.mp3', title: 'Other')];
+        SharedPreferences.setMockInitialValues({
+          kMrPendingDeleteKey: ['b.mp3'],
+        });
+        importReply =
+            (call) async => call.method == 'delete' ? false : _noReply;
+        final c = await started();
+        expect(c.library.items.map((i) => i.title), ['Song']);
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getStringList(kMrPendingDeleteKey), ['b.mp3'],
+            reason: 'tried again at the next start');
+        c.dispose();
+      });
+
+      test('undo and commit both clear the pending record', () async {
+        nativeFiles = [_file('a.mp3'), _file('b.mp3', title: 'Other')];
+        final c = await started();
+        final prefs = await SharedPreferences.getInstance();
+        await c.deleteItem(item(c, 'Other'));
+        await c.undoDelete();
+        expect(prefs.getStringList(kMrPendingDeleteKey), isNull);
+        expect(c.library.items.length, 2);
+
+        await c.deleteItem(item(c, 'Other'));
+        await c.commitDelete();
+        expect(deleted(), ['/mr/b.mp3']);
+        expect(prefs.getStringList(kMrPendingDeleteKey), isNull);
+        c.dispose();
+      });
+
+      test('a second delete keeps both on record until each file is gone',
+          () async {
+        nativeFiles = [
+          _file('a.mp3', title: 'One'),
+          _file('b.mp3', title: 'Two'),
+        ];
+        final c = await started();
+        final prefs = await SharedPreferences.getInstance();
+        await c.deleteItem(item(c, 'One'));
+        await c.deleteItem(item(c, 'Two'));
+        expect(deleted(), ['/mr/a.mp3']);
+        expect(prefs.getStringList(kMrPendingDeleteKey), ['b.mp3']);
+        c.dispose();
+      });
+    });
+
     test('an import event is added to the library, loaded, and logged',
         () async {
       final messages = <String>[];
@@ -760,6 +842,37 @@ void main() {
       expect(find.text('Two 지웠어요'), findsOneWidget);
     });
 
+    testWidgets('going to the background makes a pending delete final',
+        (tester) async {
+      nativeFiles = [_file('a.mp3'), _file('b.mp3', title: 'Other')];
+      await pumpHome(tester);
+      await tester.tap(find.byKey(const Key('mrAdd')));
+      await tester.pumpAndSettle();
+      await tester.drag(find.text('Other'), const Offset(-600, 0));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('mrUndoBar')), findsOneWidget);
+      expect(deletedFiles(), isEmpty);
+
+      // Back to resumed only after the tree is gone: resuming the live home screen starts a store lookup.
+      addTearDown(() => tester.binding
+          .handleAppLifecycleStateChanged(AppLifecycleState.resumed));
+      for (final st in [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(st);
+      }
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      expect(deletedFiles(), ['/mr/b.mp3']);
+      // frames are off while hidden or paused: step back to inactive to draw one
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      expect(find.byKey(const Key('mrUndoBar')), findsNothing,
+          reason: 'nothing left to undo');
+    });
+
     testWidgets('play is disabled until the session runs', (tester) async {
       nativeFiles = [_file('a.mp3')];
       await pumpHome(tester);
@@ -890,10 +1003,10 @@ void main() {
       }
 
       Future<void> startTake(WidgetTester tester,
-          {bool mrPlaying = true}) async {
+          {bool mrPlaying = true, bool loadMr = true}) async {
         nativeFiles = [_file('a.mp3')];
         await pumpHome(tester);
-        await loadFromRecent(tester);
+        if (loadMr) await loadFromRecent(tester);
         await startEngine(tester);
         if (mrPlaying) await playMr(tester);
         moveTo(0);
@@ -1057,19 +1170,30 @@ void main() {
         semantics.dispose();
       });
 
-      testWidgets('voice only shows the plain time, and says the time aloud',
+      testWidgets('voice only (no MR loaded) shows the plain time, aloud too',
           (tester) async {
         final semantics = tester.ensureSemantics();
-        await startTake(tester, mrPlaying: false);
-        await level(tester, 45, mrState: 1);
+        await startTake(tester, mrPlaying: false, loadMr: false);
+        await level(tester, 45, mrState: 0);
         expect(find.text('0:45'), findsOneWidget);
         expect(find.text('/ 1:00'), findsNothing);
         expect(tester.getSemantics(find.bySemanticsLabel('녹음 정지')).value,
             '0분 45초 녹음됨');
-        // the MR starts at 50 s: the countdown appears from the next tick
-        await playMr(tester);
-        await level(tester, 51);
-        expect(find.text('/ 1:00'), findsOneWidget);
+        semantics.dispose();
+      });
+
+      testWidgets(
+          'an MR that is loaded but not played yet already shows the limit',
+          (tester) async {
+        final semantics = tester.ensureSemantics();
+        await startTake(tester, mrPlaying: false);
+        await level(tester, 10, mrState: 1);
+        expect(find.text('/ 1:00'), findsOneWidget,
+            reason:
+                'visible before the MR is pressed: a late start cuts at once');
+        expect(tester.getSemantics(find.bySemanticsLabel('녹음 정지')).value,
+            '0분 10초 녹음됨, 무료 녹음 50초 남음');
+        expect(stopCalls(), 0, reason: 'nothing is cut until the MR plays');
         semantics.dispose();
       });
 
@@ -1093,7 +1217,7 @@ void main() {
         expect(find.text('무료 녹음은 60초까지'), findsOneWidget);
       });
 
-      testWidgets('a trial that ended mid-take no longer protects it',
+      testWidgets('a take that started in a trial is not cut when it ends',
           (tester) async {
         final base = DateTime(2026, 12, 21, 12);
         var wall = base;
@@ -1109,7 +1233,32 @@ void main() {
         wall = base.add(const Duration(minutes: 16));
         mono = const Duration(minutes: 16);
         await level(tester, 62);
+        expect(stopCalls(), 0, reason: 'the take keeps what it started with');
+        expect(find.text('/ 1:00'), findsNothing);
+        await level(tester, 300);
+        expect(stopCalls(), 0);
+        await nativeStop(tester, 300000);
+        expect(logged['record_stop']!['reason'], 'user');
+        expect(find.text(kMrFreeCapMessage), findsNothing);
+        Premium.reset(); // the expiry timer is not ours to leave behind
+      });
+
+      testWidgets('a take that starts after the trial ended is cut',
+          (tester) async {
+        final base = DateTime(2026, 12, 21, 12);
+        var wall = base;
+        Premium.now = () => wall;
+        var mono = Duration.zero;
+        Premium.uptime = () => mono;
+        addTearDown(Premium.reset);
+        await Premium.load();
+        await Premium.grantTrial(const Duration(minutes: 15));
+        wall = base.add(const Duration(minutes: 16));
+        mono = const Duration(minutes: 16);
+        await startTake(tester);
+        await level(tester, 61);
         expect(stopCalls(), 1);
+        Premium.reset();
       });
     });
 

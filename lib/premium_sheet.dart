@@ -71,7 +71,11 @@ bool _trialReoffer = false;
 /// True once after the Premium sheet was closed during a live session without a trial or a purchase, while
 /// the user can still earn one: the session is over now, so the rewarded ad can be offered again.
 bool takeTrialReoffer() {
-  final again = _trialReoffer && Ads.enabled && !Premium.entitled;
+  // No loaded ad, no offer: the snackbar's action would open a sheet without the button.
+  final again = _trialReoffer &&
+      Ads.enabled &&
+      !Premium.entitled &&
+      RewardedUnlock.available.value;
   _trialReoffer = false;
   return again;
 }
