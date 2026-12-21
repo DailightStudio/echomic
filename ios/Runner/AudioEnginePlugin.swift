@@ -1698,7 +1698,8 @@ struct PeaksOutcome {
     var code: String?
     var peaks: [UInt8]?
     var durationMs: Int64 = 0
-    /// False when fewer frames were read than the file says it has: the peaks are shown but never cached.
+    /// False when a read error stopped the decode short of the file's length: the peaks are shown but never cached
+    /// (here or in Dart, which gets this as `complete`). A clean end of the data is always complete.
     var complete = true
 }
 
@@ -1812,6 +1813,9 @@ enum PeaksCache {
 /// MR files whose analysis ran out of its time budget, by size + mtime: asking again would burn the budget again on
 /// the same bytes, a replaced file has another stamp and gets a fresh try. Process memory only, at most `cap`, each
 /// forgotten after `ttl` seconds so a timeout caused by a busy or throttled device does not last for the process life.
+///
+/// The age of a mark is real time, device sleep included: on `systemUptime` (the budget's clock, which stops in
+/// sleep) a phone locked for two hours still held its marks.
 final class PeaksNegatives {
     private let lock = NSLock()
     private let cap: Int
@@ -1821,18 +1825,24 @@ final class PeaksNegatives {
 
     init(cap: Int = 32, ttl: TimeInterval = 300) { self.cap = cap; self.ttl = ttl }
 
+    /// Seconds on CLOCK_MONOTONIC_RAW: monotonic and, unlike CLOCK_UPTIME_RAW / mach_absolute_time / systemUptime,
+    /// still counting while the device sleeps (the same clock as mach_continuous_time).
+    private static func elapsed() -> TimeInterval {
+        return TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000
+    }
+
     func mark(_ key: String, _ stamp: PeaksCache.Stamp) {
         lock.lock(); defer { lock.unlock() }
         order.removeAll { $0 == key }
         order.append(key)
-        marks[key] = (stamp, ProcessInfo.processInfo.systemUptime)
+        marks[key] = (stamp, Self.elapsed())
         while order.count > cap { marks[order.removeFirst()] = nil }
     }
 
     func has(_ key: String, _ stamp: PeaksCache.Stamp) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard let m = marks[key] else { return false }
-        if ProcessInfo.processInfo.systemUptime - m.at >= ttl {
+        if Self.elapsed() - m.at >= ttl {
             marks[key] = nil
             order.removeAll { $0 == key }
             return false
@@ -1848,7 +1858,8 @@ final class PeaksNegatives {
 ///  - `peaks {path, count}`: an MR file, a direct child of `Application Support/mr`; cached on disk.
 ///  - `peaks {uri, count}`: the file echo pick (a `file://` temp copy); never cached, never deleted here
 ///    (`discardPicked` / render own it).
-///    Reply `{peaks: Uint8List(count), durationMs, cached}` or `{error: bad_args | unreadable | cancelled | timeout}`.
+///    Reply `{peaks: Uint8List(count), durationMs, cached, complete}` (`complete` false: a read error cut the decode
+///    short, the peaks cover only the first part) or `{error: bad_args | unreadable | cancelled | timeout}`.
 ///  - `cancel {key}` (the `path` or `uri` of a request) -> nil. A running job stops at its next chunk, a queued one
 ///    answers `cancelled` without decoding.
 final class PeaksPlugin: NSObject {
@@ -1954,7 +1965,7 @@ final class PeaksPlugin: NSObject {
             if let hit = PeaksCache.read(src: src, count: count) {
                 NSLog("peaks %d ms cached=%d", ms(), 1)
                 return ["peaks": FlutterStandardTypedData(bytes: Data(hit.peaks)),
-                        "durationMs": NSNumber(value: hit.durationMs), "cached": true]
+                        "durationMs": NSNumber(value: hit.durationMs), "cached": true, "complete": true]
             }
             if negatives.has(src.path, st) { return ["error": "timeout"] }
         }
@@ -1962,12 +1973,12 @@ final class PeaksPlugin: NSObject {
         NSLog("peaks %d ms cached=%d code=%@", ms(), 0, o.code ?? "ok")
         if o.code == "timeout", let st = stamp { negatives.mark(src.path, st) }
         guard o.code == nil, let peaks = o.peaks else { return ["error": o.code ?? "unreadable"] }
-        // a read that stopped short of the file's length is shown, never cached: it would stay short for good
+        // a read that failed short of the file's length is shown, never cached: it would stay short for good
         if let st = stamp, o.complete {
             PeaksCache.write(src: src, stamp: st, peaks: peaks, durationMs: o.durationMs, job: job)
         }
         return ["peaks": FlutterStandardTypedData(bytes: Data(peaks)),
-                "durationMs": NSNumber(value: o.durationMs), "cached": false]
+                "durationMs": NSNumber(value: o.durationMs), "cached": false, "complete": o.complete]
     }
 
     private static func compute(url: URL, count: Int, job: PeaksJob) -> PeaksOutcome {
@@ -1993,6 +2004,9 @@ final class PeaksPlugin: NSObject {
         let fileFrames = file.length
         var acc = PeakAccumulator()
         var frames: Int64 = 0
+        // `file.length` is not the measure of a whole read: for a VBR file it can be an estimate above what the
+        // decoder gives, and such a file would never be cached. The decoder ending cleanly is.
+        var complete = true
         while true {
             if job.isCancelled { return PeaksOutcome(code: "cancelled") }
             let t = clock()
@@ -2003,20 +2017,19 @@ final class PeaksPlugin: NSObject {
             do {
                 try file.read(into: buffer, frameCount: AVAudioFrameCount(chunkFrames))
             } catch {
-                // Some streams report no length and throw at their end, and a file can be cut short of its
-                // header's length: keep what was read (`complete` below says whether it may be cached).
-                if frames > 0 { break }
-                return PeaksOutcome(code: "unreadable")
+                if frames <= 0 { return PeaksOutcome(code: "unreadable") }
+                // Keep what was read. Some streams report no length and throw at their end: that is the whole
+                // file. A throw short of a known length (50 ms of slack) is a failed read: shown, never cached.
+                complete = fileFrames <= 0 || Double(frames) + sr * 0.05 >= Double(fileFrames)
+                break
             }
             let got = Int(buffer.frameLength)
-            if got <= 0 { break }
+            if got <= 0 { break }  // clean end of the data, wherever `file.length` said it would be
             guard let data = buffer.floatChannelData?[0] else { return PeaksOutcome(code: "unreadable") }
             acc.add(data, frames: got, channels: ch)
             frames += Int64(got)
         }
         guard let peaks = acc.finish(count: count) else { return PeaksOutcome(code: "unreadable") }
-        // Whole file read: length unknown, or within 50 ms of what the file says.
-        let complete = fileFrames <= 0 || Double(frames) + sr * 0.05 >= Double(fileFrames)
         return PeaksOutcome(code: nil, peaks: peaks, durationMs: Int64(Double(frames) * 1000 / sr), complete: complete)
     }
 }

@@ -573,6 +573,7 @@ void main() {
       expect(p.length, 160);
       expect((r['durationMs'] as int) - 240000, inInclusiveRange(-50, 50));
       expect(r['cached'], isFalse);
+      expect(r['complete'], isTrue);
       final quiet = p.sublist(0, 71).reduce(math.max);
       final loud = p.sublist(90).reduce(math.min);
       expect(quiet, lessThan(loud), reason: 'silence $quiet, tone $loud');
@@ -583,6 +584,7 @@ void main() {
       final w = await ask({'path': f.path, 'count': 160});
       print('RESULT peaks warm ${sw.elapsedMilliseconds}');
       expect(w['cached'], isTrue);
+      expect(w['complete'], isTrue);
       expect(w['peaks'], p);
       expect(pk(), isNotEmpty);
 
@@ -603,9 +605,49 @@ void main() {
       print('RESULT peaks cut: ${r['error'] ?? r['durationMs']}');
       expect(r['error'], isNull, reason: '$r');
       expect((r['peaks'] as Uint8List).reduce(math.max), 255);
-      // Decoded short of the header's length: shown, but not cached as if it were the whole file.
+      // The decoder ended cleanly at the data's real end: that is the whole file, whatever the header said.
+      expect(r['complete'], isTrue);
       final again = await ask({'path': f.path, 'count': 160});
       print('RESULT peaks cut again: cached=${again['cached']} dur=${again['durationMs']}');
+      expect(again['cached'], isTrue);
+      expect(again['durationMs'], r['durationMs']);
+    }, timeout: _long);
+
+    // An MP3 whose Xing header claims twice the frames it holds (a VBR length estimate above what the
+    // decoder gives). The decoder ending cleanly is a whole read: it was judged against the container's
+    // length, called incomplete and never cached, so every open decoded the file again.
+    test('an MP3 whose header overstates its length is whole, and cached', () async {
+      _mrDir.createSync(recursive: true);
+      const frames = 1000; // 26.1 s
+      // MPEG1 Layer III, 128 kbps, 44.1 kHz, mono, no padding: 417 bytes, all zero = a silent frame
+      final frame = Uint8List(417)..setAll(0, [0xFF, 0xFB, 0x90, 0xC4]);
+      final head = Uint8List.fromList(frame);
+      final tag = ByteData.sublistView(head, 21); // after the 17 bytes of mono side info
+      for (var i = 0; i < 4; i++) {
+        tag.setUint8(i, 'Xing'.codeUnitAt(i));
+      }
+      tag.setUint32(4, 3); // frames + bytes follow
+      tag.setUint32(8, frames * 2);
+      tag.setUint32(12, (frames + 1) * frame.length);
+      final f = File('${_mrDir.path}/peaks_xing.mp3');
+      files.add(f);
+      f.writeAsBytesSync([
+        ...head,
+        for (var i = 0; i < frames; i++) ...frame,
+      ]);
+
+      final r = await ask({'path': f.path, 'count': 160});
+      final again = await ask({'path': f.path, 'count': 160});
+      // what the container says (the MR track length), next to what was decoded
+      final loaded = await MrPlayer.instance.load(f.path);
+      await MrPlayer.instance.unload();
+      print('RESULT peaks xing: ${r['error'] ?? r['durationMs']} complete=${r['complete']} '
+          'again cached=${again['cached']} container=${loaded.error ?? loaded.durationMs}');
+      expect(r['error'], isNull, reason: '$r');
+      expect(r['durationMs'] as int, greaterThan(0));
+      expect(r['complete'], isTrue);
+      expect(again['cached'], isTrue);
+      expect(again['durationMs'], r['durationMs']);
     }, timeout: _long);
 
     test('a float WAV with inf and NaN samples gives finite peaks, no crash', () async {

@@ -83,6 +83,7 @@ void main() {
       expect(a, isNotNull);
       expect(identical(a, b), isTrue);
       expect(a!.durationMs, 5000);
+      expect(a.complete, isTrue, reason: 'a reply without the key is whole');
       expect(a.values, hasLength(kPeakCount));
       expect(peaksCalls(), hasLength(1));
       expect(peaksCalls().single.arguments,
@@ -111,9 +112,32 @@ void main() {
       // audio longer than the track: above 1, the painter draws only the first 1 / span of the peaks
       expect(peaksSpan(90000, 108000), closeTo(1.2, 1e-9));
       expect(peaksSpan(200000, 240000), closeTo(1.2, 1e-9));
-      expect(peaksSpan(1000, 90000000), kMaxSpan);
       expect(peaksSpan(0, 72000), 1);
       expect(peaksSpan(90000, 0), 1);
+    });
+
+    test('peaksSpan: no span outside the bounds (never clamped into them)',
+        () {
+      expect(peaksSpan(100000, 2000000), kMaxSpan);
+      expect(peaksSpan(100000, 2000001), isNull);
+      expect(peaksSpan(1000, 90000000), isNull);
+      expect(peaksSpan(100000, 5000), kMinSpan);
+      expect(peaksSpan(100000, 4999), isNull);
+    });
+
+    test('a partial decode is handed out but not kept in memory', () async {
+      reply = (_) async => {...ok(), 'complete': false};
+      final c = PeaksClient(channel: _ch);
+      final a = await c.forFile('/mr/cut.mp3');
+      expect(a!.complete, isFalse);
+      // the next ask gets the whole file
+      reply = (_) async => {...ok(7), 'complete': true, 'durationMs': 9000};
+      final b = await c.forFile('/mr/cut.mp3');
+      expect(peaksCalls(), hasLength(2));
+      expect(b!.durationMs, 9000);
+      expect(b.complete, isTrue);
+      await c.forFile('/mr/cut.mp3');
+      expect(peaksCalls(), hasLength(2), reason: 'a whole decode is kept');
     });
 
     test('concurrent calls share one native call', () async {
@@ -225,6 +249,21 @@ void main() {
       expect(cut.length, whole.length);
     });
 
+    test('a span outside the bounds paints nothing, not a wrong mapping', () {
+      for (final span in [kMaxSpan + 1, 400.0, kMinSpan / 2, 0.0, double.nan]) {
+        final rec = _BarRecorder();
+        WaveformPainter(
+          peaks: _u(List.filled(kPeakCount, 200)),
+          progress: 0.5,
+          span: span,
+          unplayed: Colors.grey,
+          playhead: Colors.white,
+        ).paint(rec, const Size(300, 56));
+        expect(rec.heights, isEmpty, reason: 'span $span');
+        expect(rec.lines, 0, reason: 'span $span');
+      }
+    });
+
     final peaks = _u(List.generate(kPeakCount, (i) => i % 256));
     WaveformPainter make({
       Uint8List? p,
@@ -261,9 +300,13 @@ void main() {
 /// Records the height of every bar a painter draws (everything else is ignored).
 class _BarRecorder implements Canvas {
   final heights = <double>[];
+  var lines = 0;
 
   @override
   void drawRRect(RRect rrect, Paint paint) => heights.add(rrect.height);
+
+  @override
+  void drawLine(Offset p1, Offset p2, Paint paint) => lines++;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => null;

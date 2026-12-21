@@ -237,7 +237,7 @@ class PeaksTest {
     }
 
     @Test fun negativeMarkHoldsForTheSameStampOnly() {
-        val n = PeaksNegatives(cap = 2)
+        val n = PeaksNegatives(cap = 2, elapsedMs = { 0L })
         val a = PeaksCache.Stamp(100, 5)
         assertFalse(n.has("/mr/a.mp3", a))
         n.mark("/mr/a.mp3", a)
@@ -252,7 +252,7 @@ class PeaksTest {
 
     @Test fun negativeMarkExpiresAfterItsTtl() {
         var t = 0L
-        val n = PeaksNegatives(cap = 4, ttlMs = 300_000, now = { t })
+        val n = PeaksNegatives(cap = 4, ttlMs = 300_000, elapsedMs = { t })
         val a = PeaksCache.Stamp(100, 5)
         n.mark("/mr/a.mp3", a)
         t = 299_999
@@ -260,6 +260,43 @@ class PeaksTest {
         t = 300_000
         assertFalse(n.has("/mr/a.mp3", a))  // asked again after a few minutes: a fresh try
         assertFalse(n.has("/mr/a.mp3", a))
+    }
+
+    /**
+     * A device has two monotonic clocks: one stops while it sleeps (System.nanoTime, the work budget's), one keeps
+     * counting (elapsedRealtime). The TTL ran on the first, so a phone locked for two hours still held its marks.
+     */
+    @Test fun negativeMarkExpiresWhileTheDeviceSleepsButTheBudgetDoesNotRun() {
+        var awake = 0L
+        var elapsed = 0L
+        fun work(ms: Long) { awake += ms; elapsed += ms }
+        fun sleep(ms: Long) { elapsed += ms }
+        val n = PeaksNegatives(ttlMs = 300_000, elapsedMs = { elapsed })
+        val a = PeaksCache.Stamp(100, 5)
+        n.mark("/mr/a.mp3", a)
+        work(1_000)
+        assertTrue(n.has("/mr/a.mp3", a))
+        sleep(2 * 3_600_000L)
+        assertEquals(1_000, awake)  // the budget clock saw one second
+        assertFalse("a mark must not outlive its TTL of real time", n.has("/mr/a.mp3", a))
+
+        // the same sleep between two reads does not eat the work budget
+        var reads = 0
+        val o = run(FakeSource(CHUNK * 4, onRead = { if (++reads == 2) sleep(2 * 3_600_000L) else work(10) }),
+            budget = 1_000, now = { awake })
+        assertNull(o.code)
+    }
+
+    @Test fun successReplySaysThePeaksAreComplete() {
+        val r = peaksReply(ByteArray(160), 5_000, cached = false)
+        assertEquals(true, r["complete"])
+        assertEquals(5_000L, r["durationMs"])
+        assertEquals(false, r["cached"])
+        assertEquals(160, (r["peaks"] as ByteArray).size)
+        // never a partial result to mark: a read error mid-file is `unreadable`
+        val o = run(FakeSource(CHUNK * 4, failAfterFrames = CHUNK * 2))
+        assertEquals("unreadable", o.code)
+        assertNull(o.peaks)
     }
 
     @Test fun accumulatorGivesTheSameBucketsForAnyChunking() {

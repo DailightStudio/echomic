@@ -1557,6 +1557,26 @@ void main() {
         expect(p.span, closeTo(1.2, 1e-9));
       });
 
+      // Peaks whose length is nowhere near the track's cannot be mapped to it (they were clamped to a
+      // span of 20 and drawn against the wrong time): no waveform, the plain slider.
+      for (final ms in [90000 * 21, 4000]) {
+        testWidgets('peaks $ms ms long for the 90 s song keep the plain slider',
+            (tester) async {
+          peaksReply = (_) async => {
+                'peaks': Uint8List.fromList(List.filled(kPeakCount, 100)),
+                'durationMs': ms,
+                'cached': false,
+              };
+          nativeFiles = [_file('a.mp3')];
+          await pumpHome(tester);
+          await loadFromRecent(tester);
+          expect(painter(), findsNothing);
+          expect(seekSlider(), findsOneWidget);
+          expect(
+              tester.getSize(find.bySemanticsLabel('재생 위치')).height, 48);
+        });
+      }
+
       testWidgets('while the peaks are pending the plain slider shows',
           (tester) async {
         peaksReply = (_) => Completer<Object?>().future;

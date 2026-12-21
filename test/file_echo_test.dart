@@ -18,6 +18,7 @@ const _echoChannel = MethodChannel('com.dailightstudio.echomic/file_echo');
 const _echoEvents = EventChannel('com.dailightstudio.echomic/file_echo_events');
 const _importChannel = MethodChannel('com.dailightstudio.echomic/mr_import');
 const _audioChannel = MethodChannel('com.dailightstudio.echomic/audio');
+const _peaksChannel = MethodChannel('com.dailightstudio.echomic/peaks');
 
 const _players = [
   MethodChannel('xyz.luan/audioplayers'),
@@ -46,6 +47,61 @@ void main() {
       expect(fileEchoTooLong(60000, 60), isFalse);
       expect(fileEchoTooLong(null, 60), isFalse);
       expect(fileEchoTooLong(700000, 600), isTrue);
+    });
+
+    group('FileEchoLength, the one length of the flow', () {
+      Peaks peaks(int ms, {bool complete = true}) =>
+          Peaks(Uint8List(160), ms, complete: complete);
+
+      test('without peaks it is the metadata, or unknown', () {
+        expect(FileEchoLength(58000, null).ms, 58000);
+        expect(FileEchoLength(58000, null).span, isNull);
+        expect(FileEchoLength(null, null).ms, isNull);
+        expect(FileEchoLength(null, null).tooLong(60), isFalse);
+        expect(FileEchoLength(null, null).covered(60), 1);
+        expect(FileEchoLength(null, null).bucket, 'unknown');
+        // peaks without a length say nothing
+        expect(FileEchoLength(58000, peaks(0)).ms, 58000);
+        expect(FileEchoLength(58000, peaks(0)).span, isNull);
+      });
+
+      test('a whole decode is the length, whatever the metadata says', () {
+        for (final meta in [58000, 66000, 700000, 0, null]) {
+          final l = FileEchoLength(meta, peaks(66000));
+          expect(l.ms, 66000, reason: '$meta');
+          expect(l.span, 1, reason: '$meta: the bar is the whole decoded file');
+          expect(l.tooLong(60), isTrue, reason: '$meta');
+          expect(l.covered(60), closeTo(60 / 66, 1e-12), reason: '$meta');
+          expect(l.bucket, '1-3m', reason: '$meta');
+        }
+        final short = FileEchoLength(62000, peaks(58000));
+        expect(short.tooLong(60), isFalse);
+        expect(short.covered(60), 1);
+        expect(short.bucket, '<1m');
+      });
+
+      // every rule agrees with the render: it cuts at maxSeconds of decoded audio
+      test('the cap decision is the render cut, to the millisecond', () {
+        expect(FileEchoLength(null, peaks(60000)).tooLong(60), isFalse);
+        expect(FileEchoLength(null, peaks(60001)).tooLong(60), isTrue);
+        expect(FileEchoLength(null, peaks(600001)).tooLong(600), isTrue);
+      });
+
+      test('a partial decode only raises the metadata, and fills its share', () {
+        final l = FileEchoLength(200000, peaks(50000, complete: false));
+        expect(l.ms, 200000);
+        expect(l.span, closeTo(0.25, 1e-12));
+        // decoded further than the metadata claims: at least that long, bars to the end
+        final over = FileEchoLength(40000, peaks(50000, complete: false));
+        expect(over.ms, 50000);
+        expect(over.span, 1);
+        // too little of the file to draw, or no length to set it against: no waveform
+        expect(FileEchoLength(600000, peaks(1000, complete: false)).span, isNull);
+        expect(FileEchoLength(600000, peaks(1000, complete: false)).ms, 600000);
+        final unknown = FileEchoLength(null, peaks(50000, complete: false));
+        expect(unknown.ms, isNull);
+        expect(unknown.span, isNull);
+      });
     });
 
     test('len bucket boundaries', () {
@@ -78,6 +134,45 @@ void main() {
     });
 
     test('clock', () => expect(fileEchoClock(185000), '3:05'));
+  });
+
+  group('FileEchoSheet partial decode', () {
+    const ch = MethodChannel('test/file_echo_partial');
+    tearDown(() => messenger.setMockMethodCallHandler(ch, null));
+
+    testWidgets('the bars fill only the decoded share of the metadata length',
+        (t) async {
+      Premium.reset();
+      messenger.setMockMethodCallHandler(ch, (c) async {
+        if (c.method != 'peaks') return null;
+        return {
+          'peaks': Uint8List.fromList(List.filled(160, 200)),
+          'durationMs': 51000,
+          'cached': false,
+          'complete': false,
+        };
+      });
+      await t.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: FileEchoSheet(
+            name: 'cut.mp3',
+            durationMs: 204000,
+            presets: _presets,
+            selected: 0,
+            uri: 'file:///cut.mp3',
+            peaks: PeaksClient(channel: ch),
+          ),
+        ),
+      ));
+      await t.pump();
+      final p = t
+          .widget<CustomPaint>(find.byWidgetPredicate(
+              (w) => w is CustomPaint && w.painter is WaveformPainter))
+          .painter! as WaveformPainter;
+      expect(p.span, closeTo(0.25, 1e-9));
+      expect(p.progress, closeTo(60000 / 204000, 1e-9));
+      expect(find.text('3:24'), findsOneWidget);
+    });
   });
 
   group('FileEcho client', () {
@@ -314,6 +409,39 @@ void main() {
       expect(find.text('공유'), findsOneWidget);
     });
 
+    // One length end to end: the sheet's rule and the GA bucket follow the decoded 66 s (the length the
+    // native cut at maxSeconds works on), not the 58 s of the picker's metadata.
+    testWidgets('the decoded length, not the metadata, decides the cap and bucket',
+        (t) async {
+      final logged = <String, Map<String, Object>>{};
+      Analytics.logTap = (n, p) => logged[n] = p;
+      messenger.setMockMethodCallHandler(_peaksChannel, (c) async {
+        if (c.method != 'peaks') return null;
+        return {
+          'peaks': Uint8List.fromList(List.filled(160, 200)),
+          'durationMs': 66000,
+          'cached': false,
+          'complete': true,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(_peaksChannel, null));
+      await mount(t, durationMs: 58000);
+      await t.tap(find.text('파일에 에코 넣기'));
+      await settle(t);
+      expect(find.text('1:06'), findsOneWidget);
+      expect(find.text('만들기'), findsNothing);
+      await t.tap(find.text('처음 1분만 만들기'));
+      for (var i = 0;
+          i < 20 && find.text('Song (에코)').evaluate().isEmpty;
+          i++) {
+        await settle(t);
+      }
+      final render = calls.firstWhere((c) => c.method == 'render');
+      expect(render.arguments['maxSeconds'], 60);
+      expect(logged['file_echo'],
+          {'file_echo_result': 'done', 'len_bucket': '1-3m', 'premium': 0});
+    });
+
     testWidgets('premium renders the whole 3-minute file up to 10 minutes',
         (t) async {
       Ads.removed.value = true;
@@ -443,11 +571,11 @@ void main() {
       Premium.reset();
     });
 
-    Widget sheet({String? uri}) => MaterialApp(
+    Widget sheet({String? uri, int? metaMs = 204000}) => MaterialApp(
           home: Scaffold(
             body: FileEchoSheet(
               name: 'song.m4a',
-              durationMs: 204000,
+              durationMs: metaMs,
               presets: _presets,
               selected: 0,
               uri: uri,
@@ -498,20 +626,87 @@ void main() {
       }
     });
 
-    testWidgets('VBR: bars follow the decoded length, shorter or longer',
+    WaveformPainter painter(WidgetTester t) => t
+        .widget<CustomPaint>(find.byWidgetPredicate(
+            (w) => w is CustomPaint && w.painter is WaveformPainter))
+        .painter! as WaveformPainter;
+
+    testWidgets(
+        'VBR: the bar is the whole decoded file, the lit share is of that length',
         (t) async {
-      WaveformPainter painter() => t
-          .widget<CustomPaint>(find.byWidgetPredicate(
-              (w) => w is CustomPaint && w.painter is WaveformPainter))
-          .painter! as WaveformPainter;
       // the metadata says 204 s; the file decodes to 163.2 s, then to 255 s
-      for (final (ms, span) in [(163200, 0.8), (255000, 1.25), (204000, 1.0)]) {
+      for (final ms in [163200, 255000, 204000]) {
         peaksMs = ms;
         await t.pumpWidget(sheet(uri: 'content://x$ms'));
         await t.pump();
-        expect(painter().span, closeTo(span, 1e-9), reason: '$ms');
+        expect(painter(t).span, 1, reason: '$ms: never cropped or squeezed');
+        expect(progress(t), closeTo(60000 / ms, 1e-9), reason: '$ms');
+        expect(find.text(fileEchoClock(ms)), findsOneWidget, reason: '$ms');
         await t.pumpWidget(const SizedBox());
       }
+    });
+
+    // The native render cuts at 60 s of DECODED audio. Metadata 58 s but 66 s decoded: the file is cut,
+    // so the sheet must say so (cut-off label, upsell, lit share), whatever the metadata claims.
+    testWidgets(
+        'free, metadata 58 s but 66 s decoded: capped at the first minute',
+        (t) async {
+      peaksMs = 66000;
+      final gate = Completer<void>();
+      messenger.setMockMethodCallHandler(peaksChannel, (c) async {
+        if (c.method != 'peaks') return null;
+        await gate.future;
+        return {
+          'peaks': Uint8List.fromList(List.filled(160, 200)),
+          'durationMs': peaksMs,
+          'cached': false,
+        };
+      });
+      await t.pumpWidget(sheet(uri: 'content://x', metaMs: 58000));
+      await t.pump();
+      // until the file is decoded the metadata is all there is
+      expect(find.text('0:58'), findsOneWidget);
+      expect(find.text('만들기'), findsOneWidget);
+
+      gate.complete();
+      await t.pump();
+      await t.pump();
+      expect(find.text('처음 1분만 만들기'), findsOneWidget);
+      expect(find.text('프리미엄으로 전체 만들기'), findsOneWidget);
+      expect(find.text('만들기'), findsNothing);
+      expect(find.text('1:00'), findsOneWidget);
+      expect(find.text('1:06'), findsOneWidget);
+      expect(find.text('0:58'), findsNothing);
+      expect(progress(t), closeTo(60 / 66, 1e-9));
+      expect(painter(t).span, 1);
+    });
+
+    testWidgets(
+        'free, metadata 62 s but 58 s decoded: the whole file, no upsell',
+        (t) async {
+      peaksMs = 58000;
+      await t.pumpWidget(sheet(uri: 'content://x', metaMs: 62000));
+      await t.pump();
+      expect(find.text('만들기'), findsOneWidget);
+      expect(find.text('처음 1분만 만들기'), findsNothing);
+      expect(find.text('프리미엄으로 전체 만들기'), findsNothing);
+      expect(find.textContaining('무료로 처음'), findsNothing);
+      expect(find.text('1:00'), findsNothing);
+      expect(find.text('1:02'), findsNothing);
+      expect(find.text('0:58'), findsOneWidget);
+      expect(progress(t), 1.0);
+      expect(painter(t).span, 1);
+    });
+
+    testWidgets(
+        'no metadata length: the decoded one gives the bar and the rule',
+        (t) async {
+      peaksMs = 66000;
+      await t.pumpWidget(sheet(uri: 'content://x', metaMs: null));
+      await t.pump();
+      expect(find.text('1:06'), findsOneWidget);
+      expect(find.text('처음 1분만 만들기'), findsOneWidget);
+      expect(progress(t), closeTo(60 / 66, 1e-9));
     });
 
     test('the tint is never negative, however narrow the bar', () {

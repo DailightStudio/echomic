@@ -28,7 +28,56 @@ int fileEchoMaxSeconds(bool premium) =>
 bool fileEchoTooLong(int? durationMs, int maxSeconds) =>
     durationMs != null && durationMs > maxSeconds * 1000;
 
-/// GA bucket of the source length. 'unknown' when the picker had no duration.
+/// The length of a picked file: the ONE value every length rule of the flow reads (the cap decision, the lit
+/// share of the range bar, its end label, the upsell and the GA bucket), so they cannot disagree with each
+/// other or with the render.
+///
+/// The native render cuts at `maxSeconds * sampleRate` frames of what its decoder gives. The peaks are counted
+/// from the same decoder, so a whole decode IS the length the render sees; the picker's metadata ([metaMs], a
+/// container estimate that is seconds off for VBR files) only stands in until the peaks arrive, or when there
+/// are none. Nothing else in the flow may read the metadata length.
+class FileEchoLength {
+  const FileEchoLength._(this.ms, this.span);
+
+  factory FileEchoLength(int? metaMs, Peaks? peaks) {
+    final decoded = peaks?.durationMs ?? 0;
+    if (peaks == null || decoded <= 0) return FileEchoLength._(metaMs, null);
+    if (peaks.complete) return FileEchoLength._(decoded, 1);
+    // A decode that stopped early is a lower bound of the length, not the length.
+    if (metaMs == null) return const FileEchoLength._(null, null);
+    final ms = math.max(metaMs, decoded);
+    return FileEchoLength._(ms, peaksSpan(ms, decoded));
+  }
+
+  /// Null = not known.
+  final int? ms;
+
+  /// Share of the range bar the peaks fill: the bar is always the whole file ([ms]), never a crop of the peaks,
+  /// so this is 1 unless the decode was partial. Null = no waveform to draw.
+  final double? span;
+
+  bool tooLong(int maxSeconds) => fileEchoTooLong(ms, maxSeconds);
+
+  /// Share of the file the result covers, 0..1.
+  double covered(int maxSeconds) {
+    final d = ms;
+    return d == null || d <= 0
+        ? 1
+        : (maxSeconds * 1000 / d).clamp(0.0, 1.0).toDouble();
+  }
+
+  String get bucket => fileEchoLenBucket(ms);
+}
+
+/// What [FileEchoSheet] pops: the style, and the file's length as the sheet last showed it.
+class FileEchoChoice {
+  const FileEchoChoice(this.preset, this.length);
+
+  final FileEchoPreset preset;
+  final FileEchoLength length;
+}
+
+/// GA bucket of the source length. 'unknown' when the length is not known.
 String fileEchoLenBucket(int? durationMs) {
   if (durationMs == null || durationMs < 0) return 'unknown';
   final s = durationMs ~/ 1000;
@@ -206,9 +255,7 @@ Future<String?> addEchoToFile(
     unawaited(client.discardPicked(picked.uri));
     return null;
   }
-  final bucket = fileEchoLenBucket(picked.durationMs);
-
-  final preset = await showModalBottomSheet<FileEchoPreset>(
+  final choice = await showModalBottomSheet<FileEchoChoice>(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
@@ -220,10 +267,13 @@ Future<String?> addEchoToFile(
       uri: picked.uri,
     ),
   );
-  if (preset == null || !context.mounted) {
+  if (choice == null || !context.mounted) {
     unawaited(client.discardPicked(picked.uri));
     return null;
   }
+  final preset = choice.preset;
+  // The length the sheet showed and decided on, not the picker's metadata.
+  final bucket = choice.length.bucket;
 
   // Checked now, not when the sheet opened: a trial may have ended meanwhile.
   Premium.refresh();
@@ -254,6 +304,7 @@ Future<String?> addEchoToFile(
       progress.value = e.p;
     }
   });
+  // Native cuts at this many seconds of decoded audio, the time base of [FileEchoLength].
   final refused = await client.render(
     uri: picked.uri,
     maxSeconds: fileEchoMaxSeconds(premium),
@@ -342,7 +393,7 @@ class _ProgressDialog extends StatelessWidget {
   }
 }
 
-/// Style chips plus the length rule. Pops the chosen [FileEchoPreset].
+/// Style chips plus the length rule. Pops a [FileEchoChoice].
 class FileEchoSheet extends StatefulWidget {
   const FileEchoSheet({
     super.key,
@@ -355,6 +406,8 @@ class FileEchoSheet extends StatefulWidget {
   });
 
   final String? name;
+
+  /// The picker's metadata length. Read only through [FileEchoLength].
   final int? durationMs;
   final List<FileEchoPreset> presets;
   final int selected;
@@ -369,10 +422,12 @@ class FileEchoSheet extends StatefulWidget {
 
 class _FileEchoSheetState extends State<FileEchoSheet> {
   late int _selected = widget.selected.clamp(0, widget.presets.length - 1);
-  Uint8List? _peaks;
-  int _peaksMs = 0;
+  Peaks? _peaks;
 
   PeaksClient get _client => widget.peaks ?? PeaksClient.instance;
+
+  /// The file's length for every rule below; the decoded one as soon as the peaks are in.
+  FileEchoLength get _length => FileEchoLength(widget.durationMs, _peaks);
 
   @override
   void initState() {
@@ -380,12 +435,7 @@ class _FileEchoSheetState extends State<FileEchoSheet> {
     final uri = widget.uri;
     if (uri != null) {
       _client.forUri(uri).then((p) {
-        if (mounted && p != null) {
-          setState(() {
-            _peaks = p.values;
-            _peaksMs = p.durationMs;
-          });
-        }
+        if (mounted && p != null) setState(() => _peaks = p);
       });
     }
   }
@@ -407,27 +457,25 @@ class _FileEchoSheetState extends State<FileEchoSheet> {
     if (mounted) setState(() => _selected = i);
   }
 
-  Future<void> _fullLength() async {
-    if (await requirePremium(context, 'file_echo') && mounted) {
-      Navigator.pop(context, _preset);
-    }
-  }
+  void _done() => Navigator.pop(context, FileEchoChoice(_preset, _length));
 
-  /// Share of the file the result covers, 0..1.
-  double _covered(int durMs, int maxSeconds) =>
-      durMs <= 0 ? 1 : (maxSeconds * 1000 / durMs).clamp(0.0, 1.0);
+  Future<void> _fullLength() async {
+    if (await requirePremium(context, 'file_echo') && mounted) _done();
+  }
 
   @override
   Widget build(BuildContext context) {
     final tt = Theme.of(context).textTheme;
     final muted = Theme.of(context).colorScheme.onSurfaceVariant;
-    final dur = widget.durationMs;
+    final length = _length;
+    final dur = length.ms;
+    final span = length.span;
     return ValueListenableBuilder<bool>(
       valueListenable: Premium.active,
       builder: (context, _, __) {
         final entitled = Premium.entitled;
         final max = fileEchoMaxSeconds(entitled);
-        final capped = fileEchoTooLong(dur, max);
+        final capped = length.tooLong(max);
         final offerFull = !entitled && capped;
         return SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
@@ -473,9 +521,9 @@ class _FileEchoSheetState extends State<FileEchoSheet> {
                     if (dur != null) ...[
                       const SizedBox(height: 14),
                       _RangeBar(
-                        fraction: _covered(dur, max),
-                        peaks: _peaks,
-                        span: peaksSpan(dur, _peaksMs),
+                        fraction: length.covered(max),
+                        peaks: span == null ? null : _peaks?.values,
+                        span: span ?? 1,
                       ),
                       const SizedBox(height: 8),
                       Row(
@@ -531,7 +579,7 @@ class _FileEchoSheetState extends State<FileEchoSheet> {
               if (offerFull) ...[
                 GradientButton(
                   label: '처음 1분만 만들기',
-                  onPressed: () => Navigator.pop(context, _preset),
+                  onPressed: _done,
                 ),
                 const SizedBox(height: 8),
                 OutlinedButton.icon(
@@ -547,7 +595,7 @@ class _FileEchoSheetState extends State<FileEchoSheet> {
               ] else
                 GradientButton(
                   label: '만들기',
-                  onPressed: () => Navigator.pop(context, _preset),
+                  onPressed: _done,
                 ),
             ],
           ),
@@ -578,7 +626,7 @@ class _RangeBar extends StatelessWidget {
   final double fraction;
   final Uint8List? peaks;
 
-  /// [peaksSpan] of the file: the bars are drawn in decoded time, like the lit range.
+  /// [FileEchoLength.span]: the share of the bar the peaks fill (1 unless the decode was partial).
   final double span;
 
   @override

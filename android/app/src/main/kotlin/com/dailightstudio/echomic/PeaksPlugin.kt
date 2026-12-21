@@ -25,7 +25,8 @@ internal fun peaksCacheDir(context: Context): File = File(context.cacheDir, "pea
  *
  *  - `peaks {path, count}`: an MR file, a direct child of `filesDir/mr`; cached on disk (`cached: true` on a hit).
  *  - `peaks {uri, count}`: a picked `content://` document (file echo); never cached.
- *    Reply `{peaks: Uint8List(count), durationMs, cached}` or `{error: bad_args | unreadable | cancelled | timeout}`.
+ *    Reply `{peaks: Uint8List(count), durationMs, cached, complete}` ([peaksReply]) or
+ *    `{error: bad_args | unreadable | cancelled | timeout}`.
  *  - `cancel {key}` (the `path` or `uri` of a request) -> null. A running job stops at its next chunk, a queued one
  *    answers `cancelled` without decoding.
  */
@@ -39,7 +40,8 @@ class PeaksPlugin :
     // MR files and file echo picks get a thread each: a slow pick (20 s budget) must not hold up the MR card.
     private val mrExec: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "peaks-mr") }
     private val uriExec: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "peaks-uri") }
-    private val negatives = PeaksNegatives()
+    // elapsedRealtime counts through device sleep, so a mark is gone after its TTL of real time.
+    private val negatives = PeaksNegatives(elapsedMs = { SystemClock.elapsedRealtime() })
     private val jobs = ConcurrentHashMap<String, PeaksJob>()
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -123,7 +125,7 @@ class PeaksPlugin :
             if (stamp == null) return mapOf("error" to "unreadable")
             PeaksCache.read(cacheDir, src, count)?.let { (peaks, durationMs) ->
                 Log.d(TAG, "peaks ${SystemClock.elapsedRealtime() - t0} ms cached=true")
-                return mapOf("peaks" to peaks, "durationMs" to durationMs, "cached" to true)
+                return peaksReply(peaks, durationMs, cached = true)
             }
             if (negatives.has(src.path, stamp)) return mapOf("error" to "timeout")
         }
@@ -137,7 +139,7 @@ class PeaksPlugin :
         if (o.code == "timeout" && src != null && stamp != null) negatives.mark(src.path, stamp)
         if (o.code != null || peaks == null) return mapOf("error" to (o.code ?: "unreadable"))
         if (src != null && stamp != null) PeaksCache.write(cacheDir, src, stamp, peaks, o.durationMs, job)
-        return mapOf("peaks" to peaks, "durationMs" to o.durationMs, "cached" to false)
+        return peaksReply(peaks, o.durationMs, cached = false)
     }
 
     private fun bad(result: MethodChannel.Result) = result.success(mapOf("error" to "bad_args"))

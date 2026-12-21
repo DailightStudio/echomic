@@ -15,14 +15,20 @@ const int _kPeaksMemory = 8;
 
 /// The loudness outline of one audio file: [values] are [kPeakCount] bytes, the loudest bucket is 255.
 class Peaks {
-  const Peaks(this.values, this.durationMs);
+  const Peaks(this.values, this.durationMs, {this.complete = true});
   final Uint8List values;
+
+  /// Length of the audio that was decoded for [values].
   final int durationMs;
+
+  /// False when the decode stopped on a read error before the end of the file: [values] and [durationMs]
+  /// describe only its first part, so the result is shown but never kept, and is not the file's length.
+  final bool complete;
 }
 
 /// Asks native for [Peaks] (`com.dailightstudio.echomic/peaks`). Never throws: a missing plugin, a platform
 /// error or an error reply all give null, and the UI keeps its plain slider / bar. Answers are kept in an
-/// LRU and a request already running for the same key is shared.
+/// LRU (whole decodes only) and a request already running for the same key is shared.
 class PeaksClient {
   PeaksClient({MethodChannel? channel})
       : _channel =
@@ -70,7 +76,8 @@ class PeaksClient {
       // forget / cancel while this ran: the answer is stale
       if (identical(_inFlight[key], f)) {
         _inFlight.remove(key);
-        if (p != null && remember) {
+        // a partial decode is not kept: the next ask gets another try at the whole file
+        if (p != null && p.complete && remember) {
           _memory[key] = p;
           while (_memory.length > _kPeaksMemory) {
             _memory.remove(_memory.keys.first);
@@ -91,7 +98,8 @@ class PeaksClient {
       final values = r['peaks'];
       final ms = r['durationMs'];
       if (values is! Uint8List || values.isEmpty || ms is! int) return null;
-      return Peaks(values, ms);
+      // native says `complete: false` for a partial decode; a reply without the key is a whole one
+      return Peaks(values, ms, complete: r['complete'] != false);
     } on Object {
       return null;
     }
@@ -102,15 +110,23 @@ class PeaksClient {
 /// either is unknown). The player's position is real decoded time, so a VBR file whose container estimate
 /// ([trackMs]) differs from the decoded length ([peaksMs]) needs its bars scaled, or the playhead drifts:
 /// below 1 the bars fill that share of the width, above 1 only the first `1 / span` of the peaks is drawn.
-double peaksSpan(int trackMs, int peaksMs) {
+///
+/// Null when the ratio is outside [kMinSpan]..[kMaxSpan]: the lengths disagree so much that the peaks do not
+/// describe this track, and any bars would be mapped to the wrong time. The caller then shows no waveform (its
+/// plain slider or bar); the ratio is never clamped into range.
+double? peaksSpan(int trackMs, int peaksMs) {
   if (trackMs <= 0 || peaksMs <= 0) return 1;
   final s = peaksMs / trackMs;
-  return (s - 1).abs() < 0.01 ? 1 : s.clamp(kMinSpan, kMaxSpan);
+  if ((s - 1).abs() < 0.01) return 1;
+  return spanDrawable(s) ? s : null;
 }
 
 /// Bounds of [peaksSpan] and of [WaveformPainter.span].
 const double kMinSpan = 0.05;
 const double kMaxSpan = 20;
+
+/// True for a span the painter can map to the right time (false for NaN too).
+bool spanDrawable(double span) => span >= kMinSpan && span <= kMaxSpan;
 
 /// Smallest bar height (of 1.0): a silent stretch still shows a dot.
 const double kBarFloor = 0.08;
@@ -141,6 +157,7 @@ List<double> barsFor(Uint8List peaks, int bars) {
 /// [played] gradient, the rest [unplayed]; a full-height [playhead] line sits at [progress]. The bars cover the
 /// first [span] of the width when [span] is below 1 (the share of the track the audio the peaks were taken from
 /// fills); above 1 the audio is longer than the track, so only the first `1 / span` of [peaks] is drawn.
+/// [span] comes from [peaksSpan]; one that is not [spanDrawable] paints nothing rather than a wrong mapping.
 class WaveformPainter extends CustomPainter {
   const WaveformPainter({
     required this.peaks,
@@ -174,7 +191,8 @@ class WaveformPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final w = size.width;
     final h = size.height;
-    final sp = span.isNaN ? 1.0 : span.clamp(kMinSpan, kMaxSpan);
+    final sp = span;
+    if (!spanDrawable(sp)) return;
     final bw = sp < 1 ? w * sp : w;
     // audio longer than the track: the track ends where the peaks have only got `1 / sp` of the way
     final shown = sp > 1 ? (peaks.length / sp).ceil().clamp(1, peaks.length) : peaks.length;

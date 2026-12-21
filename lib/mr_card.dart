@@ -160,7 +160,10 @@ class _MrCardState extends State<_MrCard> {
     final dur = _c.durationMs;
     final max = dur > 0 ? dur.toDouble() : 1.0;
     final pos = (_drag ?? _c.positionMs.toDouble()).clamp(0.0, max);
-    final peaks = _c.peaks;
+    // No span (the peaks' length is nowhere near the track's): no waveform, the plain slider.
+    final span =
+        _c.peaks == null ? null : peaksSpan(dur, _c.peaksDurationMs);
+    final peaks = span == null ? null : _c.peaks;
     final playing = _c.state == MrPlayState.playing;
     final broken = _c.state == MrPlayState.error;
     return [
@@ -230,7 +233,7 @@ class _MrCardState extends State<_MrCard> {
                         painter: WaveformPainter(
                           peaks: peaks,
                           progress: pos / max,
-                          span: peaksSpan(dur, _c.peaksDurationMs),
+                          span: span!,
                           unplayed: kTrackOff,
                           unplayedEdge: kTrackEdge,
                           playhead: Colors.white,

@@ -101,11 +101,22 @@ internal class PeaksJob {
 /** [code] null = success (then [peaks] is set); else `cancelled`, `timeout` or `unreadable`. */
 internal class PeaksOutcome(val code: String?, val peaks: ByteArray? = null, val durationMs: Long = 0)
 
+/**
+ * The success reply of `peaks`. `complete` says the peaks cover the whole file; Dart keeps only such results in
+ * memory. Always true here: [PeaksCompute.run] answers `unreadable` on a read error, never a partial result (iOS
+ * can answer false).
+ */
+internal fun peaksReply(peaks: ByteArray, durationMs: Long, cached: Boolean): Map<String, Any?> =
+    mapOf("peaks" to peaks, "durationMs" to durationMs, "cached" to cached, "complete" to true)
+
 internal object PeaksCompute {
     const val CHUNK_FRAMES = 4096
     const val MAX_GAP_MS = 5_000L
 
-    /** CLOCK_MONOTONIC (stops while the device sleeps, immune to wall clock changes). */
+    /**
+     * CLOCK_MONOTONIC (stops while the device sleeps, immune to wall clock changes). For the work budget only:
+     * anything that must age while the device sleeps ([PeaksNegatives]) needs a clock that keeps counting.
+     */
     val MONOTONIC_MS: () -> Long = { System.nanoTime() / 1_000_000 }
 
     fun run(
@@ -244,11 +255,15 @@ internal object PeaksCache {
  * MR files whose analysis ran out of its time budget, by size + mtime: asking again would burn the budget again on
  * the same bytes, a replaced file has another stamp and gets a fresh try. Process memory only; at most [cap] entries,
  * each forgotten after [ttlMs] so a timeout caused by a busy or throttled device does not last for the process life.
+ *
+ * [elapsedMs] must keep counting while the device sleeps (Android: `SystemClock.elapsedRealtime`), unlike the budget
+ * clock: on a clock that stops in sleep a phone locked for two hours still held its marks. It has no default, so the
+ * budget clock cannot be picked up by accident.
  */
 internal class PeaksNegatives(
     private val cap: Int = 32,
     private val ttlMs: Long = 5 * 60_000L,
-    private val now: () -> Long = PeaksCompute.MONOTONIC_MS,
+    private val elapsedMs: () -> Long,
 ) {
     private class Mark(val stamp: PeaksCache.Stamp, val at: Long)
 
@@ -256,11 +271,11 @@ internal class PeaksNegatives(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Mark>) = size > cap
     }
 
-    @Synchronized fun mark(key: String, stamp: PeaksCache.Stamp) { map[key] = Mark(stamp, now()) }
+    @Synchronized fun mark(key: String, stamp: PeaksCache.Stamp) { map[key] = Mark(stamp, elapsedMs()) }
 
     @Synchronized fun has(key: String, stamp: PeaksCache.Stamp): Boolean {
         val m = map[key] ?: return false
-        if (now() - m.at >= ttlMs) {
+        if (elapsedMs() - m.at >= ttlMs) {
             map.remove(key)
             return false
         }
