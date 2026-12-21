@@ -68,7 +68,7 @@ loss (app_remove ≈ 50%), revenue (banner only). Cost counts both platforms.
 | 4 | Premium tier | – | – | **high** relative to banner-only | low-medium (reuse product) | **1.0.9, lifetime only** |
 | 5 | Rewarded video unlocks premium for 15 min | – | small | medium (first rewarded inventory) | low | **1.0.9** |
 | 6 | Echo tone (darker repeats) + new styles | listing claim | small | gives premium something live | medium (C++ and Swift echo) | **1.0.9** |
-| 7 | Sing-along with phone songs, lyrics, A-B loop, speed, music bed, vocal remove, key change | high | high | high | **high**: music mixing in both engines and in the recorder, platform AEC interplay, iOS session, decoder, .lrc | cut for 1.0.9 |
+| 7 | Sing-along with phone songs, lyrics, A-B loop, speed, music bed, vocal remove, key change | high | high | high | **high**: music mixing in both engines and in the recorder, platform AEC interplay, iOS session, decoder, .lrc | MR playback + import in plan (Sing-along with MR, M1-M9; owner 2026-12-21); lyrics, A-B, speed, key, vocal remove later |
 | 8 | Subscription (monthly / yearly with trial) | – | – | unknown | medium-high (expiry, grace, Apple 3.1.2 terms, restore) | cut for 1.0.9 |
 | 9 | Wi-Fi listen (browser on another phone) | small | small | small | high (HTTP server, encoder, iOS local-network permission); 1-3 s browser latency makes live echo listening poor | cut |
 | 10 | Delayed auditory feedback practice | small (different audience) | unknown | – | low-medium | cut |
@@ -79,10 +79,9 @@ loss (app_remove ≈ 50%), revenue (banner only). Cost counts both platforms.
 | 15 | Howl-guard strength levels, tap tempo, voice preview/favourites, analytics opt-out toggle, latency chip | – | small | – | low each | cut (1.0.8 owns howl; rest is polish) |
 
 **Why the cuts:**
-- **Sing-along (7)** is the most valuable cut item but is a release of its own: music must be mixed
-  inside the engine (otherwise the recording has no music and iOS session handling conflicts with a
-  second player), and the platform AEC in speaker mode will treat the music as echo. Needs a spike
-  first. Only the **score** part is taken now, because it needs no music.
+- **Sing-along (7)**: superseded by the owner decision of 2026-12-21. The MR part (play a local MR,
+  mix it into speaker output and recording) is now planned in "Sing-along with MR" (M1-M9). Lyrics,
+  A-B loop, speed, key change and vocal removal stay later.
 - **Subscription (8):** no IAP data at all yet, ~220 installs a month, and a subscription adds expiry,
   grace-period and Apple subscription-disclosure work. Ship lifetime, read `iap_*` for a month, then
   decide.
@@ -93,7 +92,8 @@ loss (app_remove ≈ 50%), revenue (banner only). Cost counts both platforms.
 - **Voice changer (12)** is the next premium content candidate after 1.0.9 data.
 
 **1.0.9 set:** safe-gain check, pitch score, premium lifetime (reusing `remove_ads`), rewarded 15-min
-unlock, echo tone + three premium styles, add echo to a file.
+unlock, echo tone + three premium styles, add echo to a file, sing-along with MR (M1-M9; release
+placement is an owner decision).
 
 ### Premium design and how it coexists with `remove_ads`
 - **Reuse the existing non-consumable `remove_ads` as the lifetime Premium product.** Only its store
@@ -494,8 +494,429 @@ Light confetti/animation in the C2 sheet only when `best == 1`; respects reduced
 Recorder and file-echo writers: catch out-of-space, delete the partial file, show a clear message,
 analytics `save_fail {reason: no_space|other}`. Check free space before file echo starts.
 
-Still cut: sing-along (row 7) is the biggest gap but a release of its own; propose a spike for
-1.1.0 after 1.0.9 data. Wi-Fi listen, DAF, free limits stay cut for the reasons above.
+### Sing-along with MR (owner decision 2026-12-21, reverses the 12-17 "no in-app accompaniment" call)
+
+Why: "녹음해서 보내는데 mr 이 없으면 이상하잖아". Today the MR plays in YouTube/Melon, so our recording
+(post-limiter engine output: `recorder_.push` at `audio_engine.cpp:283`, iOS tap on `limiter` at
+`AudioEngine.swift:513`) contains voice only, and in speaker mode the platform AEC removes the music
+the mic picks up. Fix: the MR is played **by our engine**, mixed digitally into the speaker output and
+into the recording, never through the mic chain.
+
+First-cut scope: import a local audio file (mp3/m4a/wav required; aac/flac best effort; ogg Android
+only), play/pause/seek, MR volume slider, MR mixed into speaker output and recording, MR not through
+echo/reverb/EQ/gate/suppressor (voice keeps all effects), MR runs on the session clock and pauses when
+the session stops. Easy import (owner follow-up 2026-12-21): system picker (Drive/iCloud/Downloads),
+share sheet / "open with", "내 폰 노래", and an in-app recent-MR library. No bundled MRs.
+Later (not in this cut): lyrics `.lrc`, A-B loop, speed, key change, vocal removal, stereo output,
+manual sync slider (unless the D check below requires it), playback capture of other apps (spike M9).
+
+#### Design decisions
+
+- **Where the MR is mixed.** Android (`runDsp`, `audio_engine.cpp:243-291`): after the master block
+  (`:274-279`) and before `comp_.limit` (`:282`), so the existing limiter is the final ceiling on
+  voice + MR. The suppressor (`:269`) and the 1.0.8 guard (step 16 puts it between master and limit)
+  only ever see the voice. Master volume does not scale the MR (it has its own slider). iOS: a new
+  `AVAudioSourceNode` for the MR feeds a new `AVAudioMixerNode` inserted between `reverb` and
+  `limiter` (today `:438-441`). The MR bypasses Apple EQ/reverb, and the Apple peak limiter covers the
+  sum. The output stays mono on Android (`audio_engine.cpp:78` requests `ChannelCount::Mono`), so a
+  stereo MR is downmixed. On iOS the channel count follows the input (usually 1).
+- **Recording alignment.** The singer sings to the MR as heard. An MR sample written to the output in
+  callback N is heard `Lo` later; the voice sung against it reaches a callback `Li` later. So the
+  voice in block N belongs with the MR written D = Li + Lo earlier (the round trip). **The speaker
+  gets the live MR; the recording gets voice + MR delayed by D.** Both come from one history buffer
+  in `mr_player.h`. D comes from:
+  - Android: `getLatencyMs()` (`audio_engine.cpp:206-216`, Oboe input + output
+    `calculateLatencyMillis`), refreshed every 1 s and applied only when it moves by 10 ms or more
+    (avoids audible skips in the recording).
+  - iOS: `inputLatency + outputLatency + 2·ioBufferDuration` (same formula as `routeInfo`,
+    `AudioEngine.swift:591`), recomputed on start and on route change.
+  - Speaker mode after M8 (Android): the 1.0.8 step 13 acoustic delay once locked.
+  - Each platform has a constant `kMrSyncTrimMs` (start 0), set from the D loopback check.
+  - Clamp D to 0..500 ms. Whether Bluetooth latency is reported correctly is **unverified**; the D
+    loopback check is the gate.
+- **Decoder (shared with file echo).** Decoding streams in chunks and never holds the whole file.
+  Android: M4 adds `PcmDecoder.kt` (`MediaExtractor` + `MediaCodec`, seekable); F2 must use this
+  class instead of decoding inline. iOS: `AVAudioFile` chunked reads, the same as F3. F1
+  (`offline_fx.h`) is unaffected. Decoded PCM is downmixed to mono and pushed into a lock-free ring at
+  the **file** rate; the audio thread resamples to the stream rate, so a route change that changes the
+  stream rate needs no re-decode or seek.
+- **Sample-rate conversion.** Windowed-sinc polyphase resampler in `mr_player.h` on the audio thread:
+  16 zero-crossings per side, 256 phases with linear phase interpolation, Kaiser window, cutoff
+  0.46·min(fileRate, streamRate), fixed-point 32.32 phase step (no drift). File rates up to 2× the
+  stream rate; higher returns `unsupported_rate`. Equal rates copy exactly.
+- **Speaker mode: AEC and the howl guard never touch the MR.** The MR is added after the mic chain,
+  so the platform AEC (which processes mic input only), `feedback_suppressor.h` and the 1.0.8 guard
+  cannot duck, notch or cancel it. What remains is MR **bleed** into the mic:
+  - iOS: VPIO's reference is the engine output, which includes the MR node, so bleed is cancelled.
+    The MR is our own output, so the "other audio" ducking setting (`:331-340`) should not apply to
+    it. **Unverified**; see the D checks.
+  - Android: whether the VoiceCommunication AEC references our `Usage::Game` stream varies by device
+    and is **unverified**. Until M8, bleed the AEC leaves is echoed and may cause false suppressor
+    notches on the voice. That costs quality but adds no howl risk (loop gain is unchanged).
+  - M8 puts the MR into the 1.0.8 canceller reference (a clean, known reference) and stops MR bleed
+    from counting as loop evidence for the guard. Interaction with plan_grow_108 steps 12b-17 is
+    covered in M8. If 1.0.8 cut rule 1 removed the canceller, M8 is skipped and the app shows the
+    existing earphone hint when an MR plays on the speaker.
+- **iOS audio session.** No change to `configureSession` (`AudioEngine.swift:692-705`): keep
+  `.playAndRecord` + `.mixWithOthers` + `.allowBluetoothA2DP` + `.defaultToSpeaker`. The MR is a node
+  in our own engine, so there is no second player or session. Dropping `.mixWithOthers` would let
+  another app's playback interrupt (stop) the mic session through the observer at `:714-746`. Known
+  difference: on iOS another app's music is not stopped automatically. On Bluetooth the MR plays over
+  A2DP and the mic stays built-in, as today; HFP stays off (16 kHz mono would ruin the MR).
+- **Android audio focus.** Today the app requests no focus (no `AudioFocus` in the Kotlin sources).
+  On MR play request `AUDIOFOCUS_GAIN` (`USAGE_MEDIA`/`CONTENT_TYPE_MUSIC`) so Melon/YouTube pause. On
+  `LOSS`/`LOSS_TRANSIENT` (call, another player) pause the MR only; the mic session behaves as today.
+  Ignore `CAN_DUCK`. Abandon on pause, unload and session end. Android 12+ may fade the players of an
+  app that loses focus, which could also fade our voice monitor: **unverified**; constant
+  `MR_REQUEST_FOCUS` is the fallback switch (D check).
+- **Session coupling.** The MR renders only inside the audio callback, so it is sample-locked to the
+  session. On any session stop (user, unplug, interruption, engine error) the MR is paused at its
+  position; the user presses Play again after Start. A reconnect (`onErrorAfterClose` restart) keeps
+  the ring and position; `prepare` only re-plans the resampler. Load/unload is disabled while
+  recording; seek and pause are allowed.
+- **Import and library.** Every import path copies the file into app storage (Android `filesDir/mr/`,
+  iOS `Application Support/mr/` excluded from backup) as `<uuid>.<ext>`, written to a temporary name,
+  renamed on success, then probed with the platform decoder. Reasons: playback always reads a plain
+  path; items persist without SAF persistable grants; the iOS `asCopy` temp copy would be purged. Dart
+  keeps the index (title, duration, added/last used). Per-file cap 200 MB; free-space check before
+  copying (size + 50 MB); above 1 GB total show a delete hint, never auto-delete.
+- **Free vs. premium (OWNER DECISION).** Suggestion: MR playback, all import paths and the recent list
+  stay **free** — they fix a complaint about the core use (recordings to share), and every shared
+  recording with music is an install surface. Later premium candidates: lyrics `.lrc`, A-B loop,
+  speed, key change. Nothing in M1-M8 calls `requirePremium`.
+- **CPU budget.** Audio thread: at most 64 multiply-adds per output sample for the resampler
+  (≤ 3.1 M/s at 48 kHz, worst case 2:1 down), plus history write, mix and a second limiter for the
+  recording mix. Gate on the lowest-end Android phone: audio callback thread +≤ 2 percentage points
+  of one core, `mr-decode` thread ≤ 3 pp average (`adb shell top -H`, as 1.0.8 step 16). iOS mixes
+  the recording on the tap thread, not the render thread. M8 adds about 25% of the canceller's cost
+  while an MR is loaded.
+- **Order.** M1 any time (parallel with F1). Android M2 → M3 → M4; F2 after M4, reusing `pickUri`
+  (M2) and `PcmDecoder` (M4). iOS M5 → M6; F3 may reuse M5's picker. M7 after M4 (iOS hidden by
+  `mrSupported` until M6). M8 only after 1.0.8 steps 15+16 are on main and M3 is merged. M9 any time;
+  spike only, no merge. Whether MR ships in 1.0.9 or its own release is an owner decision;
+  recommendation: ship Android once M1-M4 + M7 pass the D checks, even if iOS slips.
+
+#### Step M1 — [NATIVE] `mr_player.h` + `mr_sim.cpp` (not wired)
+Files: new `android/app/src/main/cpp/mr_player.h`, new `tools/dsp_sim/mr_sim.cpp`.
+- `class MrPlayer`, all fixed arrays allocated in the constructor: mono file-rate ring 2^17 floats
+  (about 2.7 s at 48 kHz), stream-rate mono history 2^17 floats, resampler table, and a
+  `Compressor recLimiter_` (`compressor.h`: `prepare` `:10`, `limit` `:66`) for the recording mix.
+- Control thread: `prepare(int streamRate)` (re-plans the resampler, clears history, keeps ring and
+  position); `load(int fileRate, int64_t durationFrames)` (resets everything, sets `loaded_`);
+  `unload()`; atomics `setPlaying(bool)`, `setVolume(float 0..1)` (20 ms smoothing),
+  `setRecordDelayFrames(int)`.
+- Producer (decoder thread): `int freeFrames()`; `int pushInterleaved(const float*, int frames,
+  int ch)` (downmix Σ/ch, returns frames taken); `beginSeek(int64_t fileFrame)` (stores
+  `flushAt_ = head_` and `seekPos_`, then increments `gen_` with release; the producer then pushes data
+  for the new position); `markEnd()` (stores `endAt_ = head_`). No blocking, no handshake; the
+  producer waits for space.
+- Audio thread: `render(float* out, int frames, int ch, int64_t t)` **overwrites** `out` with
+  MR·volume·fade (mono copied to every channel) and appends the mono block to the history at absolute
+  stream time `t`. On a `gen_` change: tail = `flushAt_`, position = `seekPos_`, reset resampler, 5 ms
+  fade-in. Pause/resume use a 5 ms fade. Paused or not loaded → zeros, history still advances.
+  Underrun → zeros and `underruns_++`. Reaching `endAt_` → `playing_ = false`, `ended_ = true`.
+- `readAt(float* out, int frames, int ch, int64_t t0)` copies history [t0, t0+frames); anything
+  outside the written window (older than history − 4096 frames, or not yet written) is zeros.
+  `mixRecord(float* voice, int frames, int ch, int64_t t)` = voice += `readAt(t − D)`, then
+  `recLimiter_.limit`. Callable from the iOS tap thread (single reader, reads only old history).
+- `int64_t positionMs()` (consumer-published atomic), `int state()` (0 none, 1 paused, 2 playing,
+  3 ended), `uint32_t underruns()`. Non-finite input is written as 0. No allocation, locks or logging
+  in `render` / `readAt` / `pushInterleaved`.
+- Sim gates (PASS/FAIL, nonzero exit on fail):
+  1. Equal rates, volume 1: output byte-identical to the input.
+  2. 1 kHz sine at 44.1→48, 48→44.1 and 22.05→48 kHz: THD+N ≤ -70 dB. 18 kHz at 44.1→48: within
+     1 dB. 23 kHz tone at 48→44.1: ≤ -60 dB.
+  3. 600 s at 44.1→48 consumes exactly 600·44100 ± 1 file frames; `positionMs` error ≤ 1 ms.
+  4. Seek: no sample of the old position after the next consumer block (ramp test signal proves
+     continuity); max step at the seek point ≤ 0.01.
+  5. Pause/resume: no step > 0.01; position frozen while paused.
+  6. Producer stall: zeros, underrun counted, no position jump > one block on resume.
+  7. `readAt(t − D)` equals the `render` output from D frames earlier for D ∈ {0, 1, 480, 14400};
+     out-of-window reads are zeros.
+  8. Two-thread stress, 60 s sim time: producer random chunk sizes and random seeks, consumer blocks
+     96/192/1024; the ramp shows no reordering.
+  9. CPU: µs per 192-frame block at 44.1→48 (reported).
+- Acceptance: `SRC=mr_sim.cpp sh tools/dsp_sim/run.sh` ALL PASS. No app files change.
+
+#### Step M2 — [NATIVE] Android: import plugin, share/open-with, device songs
+Files: new `android/app/src/main/kotlin/com/dailightstudio/echomic/MrImportPlugin.kt`,
+`MainActivity.kt`, `android/app/src/main/AndroidManifest.xml`.
+- `MrImportPlugin` implements `FlutterPlugin`, `ActivityAware`, `ActivityResultListener`,
+  `NewIntentListener`, `RequestPermissionsResultListener`. MethodChannel
+  `com.dailightstudio.echomic/mr_import`, EventChannel `.../mr_import_events`. Register it in
+  `MainActivity.kt:9` after `flutterEngine.plugins.add(AudioEnginePlugin())` (`AudioEnginePlugin`,
+  `:28`, is not ActivityAware).
+- `importUri(uri)` on a worker thread: free-space check → `ContentResolver.openInputStream` →
+  `mr/.part` → rename to `<uuid>.<ext>` (ext from MIME or display name). Probe: `MediaExtractor` must
+  find an `audio/*` track, else delete and return `unreadable`. Title = `OpenableColumns.DISPLAY_NAME`
+  without extension; duration via `MediaMetadataRetriever`. Result `{id, file, title, durationMs,
+  bytes}` or `{error: unreadable|no_space|too_large}`.
+- `pick`: `ACTION_OPEN_DOCUMENT`, `CATEGORY_OPENABLE`, type `audio/*`, `EXTRA_MIME_TYPES` [mpeg, mp4,
+  x-m4a, aac, wav, x-wav, flac, ogg]. Covers Downloads, Drive and file managers through their
+  DocumentsProviders. Imports, or returns null on cancel.
+- `pickUri`: returns `{uri, name, durationMs}` without copying — for F2, so F2 does not build its own
+  Activity plumbing.
+- `deviceSongs`: request `READ_MEDIA_AUDIO` (API 33+) or `READ_EXTERNAL_STORAGE` (≤ 32); query
+  `MediaStore.Audio.Media.EXTERNAL_CONTENT_URI` (`_ID, TITLE, ARTIST, DURATION, MIME_TYPE, SIZE`),
+  `DURATION ≥ 30000`, `DATE_ADDED DESC`, limit 500. Returns `{granted, items}`.
+  `importDeviceSong(id)` → `importUri` of the content URI. `list` / `delete(file)` for `mr/`.
+- Share / open-with: add two intent filters to `MainActivity` after the MAIN filter
+  (`AndroidManifest.xml:35-38`): `SEND` + `DEFAULT` + `mimeType="audio/*"`; `VIEW` + `DEFAULT` +
+  `scheme="content"` + `mimeType="audio/*"`. Handle in `onAttachedToActivity` (cold) and `onNewIntent`
+  (`launchMode="singleTop"`, `:26`): read `EXTRA_STREAM` or `data` → `importUri` → emit
+  `{type: imported, ...}` or `{type: import_error, code}`, held until `onListen`. Then replace the
+  activity intent with a plain MAIN intent so a recreate does not re-import.
+- Manifest permissions next to `:3-7`: `READ_MEDIA_AUDIO`; `READ_EXTERNAL_STORAGE` with
+  `android:maxSdkVersion="32"`.
+- Acceptance: `flutter build apk --debug`. Manual: pick from Downloads and Google Drive; share an mp3
+  from Files and from a KakaoTalk file message, cold and warm (event arrives once); `deviceSongs` on
+  13+ and ≤ 12, denial gives `granted:false`; a renamed .txt gives `unreadable` and leaves no file.
+
+#### Step M3 — [NATIVE] Android engine: mix into output and recording (no decoder yet)
+Files: `audio_engine.h`, `audio_engine.cpp`, `jni_bridge.cpp`, `AudioEnginePlugin.kt` (externals and
+level map only).
+- `audio_engine.h`: `#include "mr_player.h"` after `#include "pitch_corrector.h"` (`:21`). After
+  `Recorder recorder_;` (`:135`) add `MrPlayer mr_;`, `std::vector<float> mrLive_, recMix_;`,
+  `int64_t renderFrames_ = 0;`. Public wrappers after `recordingStopReason()` (`:69`): `mrLoad`,
+  `mrUnload`, `mrSetPlaying`, `mrSetVolume`, `mrBeginSeek(ms)`, `mrFreeFrames`, `mrPush`, `mrMarkEnd`,
+  `mrPositionMs`, `mrState`, `updateMrRecordDelay()`. `updateMrRecordDelay()` takes `lifecycleLock_`,
+  computes D from the same stream latencies as `getLatencyMs` + `kMrSyncTrimMs`, clamps 0..500 ms,
+  applies only when changed ≥ 10 ms.
+- `openStreams`: after `tuner_.prepare(...)` (`:162`) `mr_.prepare(sampleRate_);`; size `mrLive_`
+  and `recMix_` like `scratch_` (`:169-170`); after `speakerAecActive_.store(aec)` (`:189`) set the
+  initial D through a no-lock helper (the lock is already held there).
+- `runDsp`, current `:281-283`:
+  ```
+      comp_.limit(buf, sampleCount);
+      recorder_.push(buf, sampleCount);
+  ```
+  becomes:
+  - If `!mr_.loaded()`: exactly these two lines (earphone and speaker paths stay bit-exact).
+  - Else: (1) compute the meter RMS on `buf` now (voice only); (2) `mr_.render(mrLive_.data(),
+    numFrames, channels, renderFrames_)`; (3) copy `buf` → `recMix_`, `mr_.mixRecord(recMix_.data(),
+    numFrames, channels, renderFrames_)`, `recorder_.push(recMix_.data(), sampleCount)` (returns at
+    once when not recording); (4) `buf[i] += mrLive_[i]`, `comp_.limit(buf, sampleCount)`; (5) skip
+    the post-limiter RMS block (`:285-290`).
+  - Both branches end with `renderFrames_ += numFrames`.
+  - When 1.0.8 step 16 is present its `guard_.process` stays before this block (voice only); its
+    `afc_.pushReference(out, ...)` after the output copy (`processBothStreamsReady :317-320`) then
+    includes the MR — M8 handles that.
+- `jni_bridge.cpp`, modelled on `nativeGetRmsLevel` (`:78`) / `nativeStartRecording` (`:164`):
+  `nativeMrLoad(fileRate:Int, durationMs:Long)`, `nativeMrUnload`, `nativeMrSetPlaying(Boolean)`,
+  `nativeMrSetVolume(Float)`, `nativeMrBeginSeek(Long)`, `nativeMrFreeFrames():Int`,
+  `nativeMrPush(buf: ByteBuffer /*direct, native order*/, frames:Int, ch:Int):Int`
+  (`GetDirectBufferAddress`, no copy), `nativeMrMarkEnd`, `nativeMrPositionMs():Long`,
+  `nativeMrState():Int`, `nativeMrUpdateDelay`. Declare in `AudioEnginePlugin.kt` next to `:401-425`.
+- Level map (`AudioEnginePlugin.kt:244-250`): add `"mrPos"`, `"mrState"` when the state is not 0.
+- Debug-only method `mrDebugTone` (`BuildConfig.DEBUG`): pushes 10 s of 440 Hz at 44.1 kHz.
+- Acceptance: `flutter build apk --debug`, `flutter analyze`; `mr_sim` and `speaker_sim` ALL PASS;
+  reviewer confirms by diff the no-MR branch is unchanged code. Device: debug tone audible at the
+  right pitch and present in a recording made during it; a recording without MR is unchanged.
+
+#### Step M4 — [NATIVE] Android: streaming decoder, transport, focus, sync delay
+Files: new `kotlin/.../PcmDecoder.kt`, new `kotlin/.../MrTransport.kt`, `AudioEnginePlugin.kt`.
+- `PcmDecoder(path)`: `MediaExtractor` on the first `audio/*` track; `MediaCodec` synchronous, 10 ms
+  dequeue timeouts; PCM16 (or float when the output format's `KEY_PCM_ENCODING` says so) → interleaved
+  float. Properties `sampleRate`, `channels`, `durationUs` (after `INFO_OUTPUT_FORMAT_CHANGED`; a
+  mid-stream rate change is an error). `read(dst: FloatArray): Int` frames (0 = EOF). `seekTo(us)`:
+  `SEEK_TO_PREVIOUS_SYNC`, `flush()`, drop decoded frames before the target by `presentationTimeUs`.
+  `close()`. Chunked; never the whole file.
+- `MrTransport`: one thread `mr-decode` (`THREAD_PRIORITY_AUDIO`) with a command queue (seek/unload).
+  Loop: if `nativeMrFreeFrames() ≥ 4096` decode and push through a reused direct `ByteBuffer`, else
+  sleep 20 ms. Seek → `decoder.seekTo` then `nativeMrBeginSeek`. EOF → `nativeMrMarkEnd`.
+  `load(path)` opens, `nativeMrLoad`, prefills 1 s, returns `{durationMs}`.
+- `AudioEnginePlugin.kt` methods: `mrSupported` (true), `mrLoad {path}`, `mrUnload`, `mrPlay` (false
+  if the engine is not running), `mrPause`, `mrSeek {ms}`, `mrVolume {v}`. The `"stop"` case (`:126`)
+  also calls `nativeMrSetPlaying(false)` and abandons focus. Polling loop (`:217-270`): every 20th
+  tick while running call `nativeMrUpdateDelay()`.
+- Audio focus as in the design decisions: `AudioFocusRequest(AUDIOFOCUS_GAIN)` on play behind
+  `MR_REQUEST_FOCUS = true`; on loss pause and emit `{type: mr, state: paused, reason: focus}` on the
+  existing event sink; abandon on pause, unload, session end. Decoder error emits
+  `{type: mr, error: unreadable}`.
+- Acceptance: build, `flutter analyze`. Manual on two phones (one low-end): mp3 44.1 kHz, m4a 48 kHz,
+  wav 22.05 kHz play at the right pitch; seek/pause/resume click-free; MR play pauses YouTube;
+  restarting YouTube pauses the MR and the voice monitor keeps sounding (if it fades, set
+  `MR_REQUEST_FOCUS = false` and re-test); an incoming call pauses the MR; screen off 2 min keeps
+  playing; session stop pauses the MR; CPU budget met.
+
+#### Step M5 — [NATIVE] iOS: import (picker, Open In, music library)
+Files: `ios/Runner/AudioEnginePlugin.swift` (new `MrImportPlugin` class at the bottom; no new Swift
+file, which would need a pbxproj change), `ios/Runner/SceneDelegate.swift`, `ios/Runner/Info.plist`.
+- Same channel and event contract as M2.
+- `pick`: `UIDocumentPickerViewController(forOpeningContentTypes: [.mp3, .mpeg4Audio, .wav, .aiff,
+  .audio], asCopy: true)` (Files, iCloud Drive, provider apps) → copy into `mr/`, probe with
+  `AVAudioFile(forReading:)` → `unreadable` on failure.
+- `deviceSongs`: after `MPMediaLibrary.requestAuthorization`, present
+  `MPMediaPickerController(mediaTypes: .music)` with `showsCloudItems = false`; returns
+  `{granted, imported}` instead of a list. `assetURL == nil` or `hasProtectedAsset` → `{error: drm}`
+  (Dart: "Apple Music·iCloud 곡은 쓸 수 없어요"). Otherwise `AVAssetExportSession(asset:, presetName:
+  AVAssetExportPresetAppleM4A)` → `mr/<uuid>.m4a`. Info.plist gains `NSAppleMusicUsageDescription`
+  (Korean text).
+- Open In: Info.plist `CFBundleDocumentTypes` with one entry `Audio`, `LSHandlerRank` = `Alternate`,
+  `LSItemContentTypes` [`public.mp3`, `public.mpeg-4-audio`, `com.microsoft.waveform-audio`,
+  `public.aiff-audio`]; `LSSupportsOpeningDocumentsInPlace` = false. Plugins are registered in
+  `SceneDelegate.swift:16-18` (not AppDelegate — F3's text saying AppDelegate is wrong). There handle
+  `connectionOptions.urlContexts` (cold) and add `scene(_:openURLContexts:)` (warm); both forward to a
+  static `MrImportPlugin.shared`, which copies from Inbox into `mr/`, deletes the Inbox file and emits
+  the M2 events (held until `onListen`). A share extension is out (new target).
+- Acceptance: CI `ios` job. Device checks in D.
+
+#### Step M6 — [NATIVE] iOS engine: MR node, decoder, record mix
+Files: `ios/Runner/DspBridge.h`, `DspBridge.mm`, `AudioEngine.swift`, `AudioEnginePlugin.swift`.
+- Bridge: mirror the `pc_*` block (`DspBridge.h:14-24`, relative include pattern in `DspBridge.mm`) as
+  `mr_create/destroy/prepare/load/unload/set_playing/set_volume/set_record_delay/begin_seek/
+  free_frames/push/mark_end/render/mix_record/position_ms/state`.
+- `AudioEngine.swift`:
+  - Next to `tuner` (`:174`): `private let mr: OpaquePointer = mr_create()`,
+    `private let preLimitMix = AVAudioMixerNode()`, `private var mrNode: AVAudioSourceNode?`.
+    `deinit { pc_destroy(tuner) }` (`:291`) adds `mr_destroy(mr)`.
+  - `attachPersistentNodesIfNeeded` (`:599-605`) attaches `preLimitMix`.
+  - `start()`: after the `pc_*` prepare (`:369-386`) `mr_prepare(mr, Float(sampleRate))`; allocate an
+    MR scratch next to the DSP scratch; create `mrNode` like `source`; its block calls
+    `mr_render(mr, mrScratch, count, channels, Int64(timestamp.pointee.mSampleTime))` then
+    de-interleaves, and sets `isSilence` when the state is 0. Connections (`:438-441`):
+    `source→eq→reverb→preLimitMix (bus 0)`, `mrNode→preLimitMix (bus 1)`,
+    `preLimitMix→limiter→mainMixer`. After the ring bound (`:449-451`) `mr_set_record_delay` with
+    `(inputLatency + outputLatency + 2·ioBufferDuration)·sr` + `kMrSyncTrimMs`; recompute in the
+    route-change handler.
+  - `internalStop` (`:613-649`): detach `mrNode` like the source node, `disconnectNodeOutput
+    (preLimitMix)` next to `:633-635`, `mr_set_playing(mr, false)`. `resetLocalState` (`:654-665`)
+    clears `mrNode`.
+  - `configureSession` (`:692-705`): no change.
+- Recording (`startRecording` `:472-521`): if the MR state is not 0 at record start, install the tap
+  on `reverb` (voice only) instead of `limiter` (`:512-515`); keep `recTapNode` so `stopRecording`
+  (`:552-562`) removes the right tap. In `writeTapBuffer` (`:525-548`), before `file.write`:
+  interleave into a buffer preallocated in `startRecording`, `mr_mix_record(mr, buf, n, ch,
+  Int64(when.sampleTime))`, de-interleave, write; `writeTapBuffer` gains the `when` parameter. Without
+  an MR the recording path is unchanged.
+- **Spike gate first (DEBUG log):** for 10 s log the tap `when.sampleTime` against the last `mrNode`
+  render `mSampleTime`. They must differ by a constant within one IO buffer. If not, fall back to
+  `hostTime`: `mr_render` also records (`mHostTime`, `mSampleTime`) pairs and the tap maps
+  `when.hostTime` to MR sample time by linear interpolation. Build the fallback only if the spike
+  fails.
+- Decoder: serial `DispatchQueue` `mr-decode` (`.userInitiated`); `AVAudioFile(forReading:)` in its
+  processing format, 4096-frame reads, Swift mono downmix into a preallocated array, `mr_push`; sleep
+  20 ms when free space < 4096 frames. Seek: set `framePosition`, then `mr_begin_seek`. EOF:
+  `mr_mark_end`.
+- `AudioEnginePlugin.swift`: same `mr*` methods as M4, `mrSupported` true; the level dict (`:218`)
+  adds `mrPos`/`mrState`. Interruption already stops the engine (`AudioEngine.swift:714-746`), which
+  pauses the MR.
+- Acceptance: CI `ios` job plus the spike log result in the PR. Device checks in D.
+
+#### Step M7 — Dart: MR card, library, import entry points, analytics
+Files: new `lib/mr.dart`, `lib/audio_engine.dart`, `lib/home_screen.dart`, `lib/analytics.dart`,
+new `test/mr_test.dart`.
+- `mr.dart`: `MrLibrary` (prefs key `mrIndex`, list of `{file, title, durationMs, addedAt,
+  lastUsedAt}`; `reconcile()` against native `list` drops missing files; sorted by `lastUsedAt`; total
+  > 1 GB shows a delete hint). `MrController` (`ChangeNotifier`): loaded item, state, `positionMs`
+  (from the `mrPos`/`mrState` fields of `audioEvents`, `audio_engine.dart:28`), duration, volume
+  (prefs `mrVolume`, default 0.8). It also listens to `mr_import_events`: an external import is added
+  to the library and loaded (unless recording), with a snackbar "MR을 불러왔어요".
+- `audio_engine.dart`: wrappers next to `setEchoTone` (`:79-80`): `mrSupported`, `mrLoad(path)`,
+  `mrUnload`, `mrPlay`, `mrPause`, `mrSeek(ms)`, `mrVolume(v)`.
+- `home_screen.dart`: an MR card after the pitch panel block (`:924-930`), before the settings `Card`,
+  shown only when `mrSupported`. Empty state: "MR 넣기" opens a sheet with "최근 MR" (tap to load,
+  swipe to delete), "파일에서 고르기" (`pick`), "내 폰 노래" (Android: searchable list from
+  `deviceSongs`; iOS: system picker), and the line "MR 파일은 이 폰 안에만 저장돼요". Loaded state:
+  title; play/pause enabled only while `_running` (else hint "먼저 시작을 눌러 주세요"); seek slider
+  with mm:ss; "MR 볼륨" `_SliderTile` (`:1214`); close (unload). Load and close disabled while
+  recording.
+- Pitch score: skip the C2 result sheet for a session in which the MR played while the output was
+  `speaker` (bleed can steer the detector).
+- Analytics: `mr_import {mr_src: pick|device|share|open, mr_result: ok|cancel|unreadable|drm|no_space|
+  denied, ext}`; `mr_play {output}` once per session; `record_stop` gains `mr: 0|1`. Register the new
+  dimensions in O3.
+- Tests: reconcile, sort, size hint, mm:ss; an import event adds to the library; widget tests with a
+  fake channel — play disabled when not running, load disabled while recording, card hidden when
+  `mrSupported` is false.
+- Acceptance: `flutter analyze`, `flutter test`.
+
+#### Step M8 — [NATIVE] MR in the 1.0.8 canceller reference without feeding the guard (after 1.0.8 steps 15+16 and M3)
+Files: `android/app/src/main/cpp/afc.h`, `audio_engine.cpp`, `tools/dsp_sim/speaker_sim.cpp`.
+- Why: after M3, step 16's `afc_.pushReference(out, numOutputFrames)` includes the MR. That is wanted
+  (the canceller removes MR bleed; broadband MR helps the step 13 delay lock). The problem:
+  `fbShareDb()` (Σŷ²/Σmic²) then counts predicted MR bleed as loop evidence, and step 15's guard
+  (hot ≥ 0.7 AND share ≥ -6 dB) could trim the voice while a loud MR plays.
+- `afc.h`: add `pushReference(const float* out, const float* voiceOnly, int frames)` writing a second
+  fixed ring; `fbShareDb` uses ŷ_v = Σ w_k·refVoice[n−D−k], evaluated on every 4th sample (statistics
+  only). The existing one-argument call writes the same data to both rings, so 1.0.8 sim output stays
+  byte-identical.
+- `audio_engine.cpp`: when `mr_.loaded()`, copy the pre-MR voice block (before step 4 of the M3 block)
+  into a preallocated `voiceOut_` and pass it as `voiceOnly` in the `processBothStreamsReady` call. In
+  speaker mode, while the step 13 estimator is locked, D for the recording mix = the canceller's delay
+  (getter added by S1).
+- Sim (new "MR" section in `speaker_sim.cpp`): seeded music-like MR (harmonic chords and noise hits,
+  -12 dBFS) mixed into the speaker path after the chain. Gates: (1) MR bleed in the mic reduced
+  ≥ 15 dB (median, dense rooms) after 3 s; (2) guard events == 0 with the MR playing, on `noPath` and
+  on a path at L = msg − 3 dB, voice singing the MR's notes; (3) 1.0.8 step 12 gate 5 (voice
+  distortion) still passes with the MR; (4) added stable gain with MR ≥ without MR − 1 dB; (5) legacy
+  and 1.0.8 sections byte-identical.
+- iOS: no change (step 17's `fc_push_reference` already gets the voice-only scratch; VPIO removes MR
+  bleed) — checked in D.
+- Acceptance: sim ALL PASS, build, plus 1.0.8 step 16 device checks 1, 2 and 5 repeated with an MR.
+
+#### Step M9 — Spike, no merge: capture other apps' playback (Android `AudioPlaybackCapture`)
+One time-boxed coder run on a branch; output is a short note with numbers.
+- Mechanism: `AudioPlaybackCaptureConfiguration` (API 29+) on a `MediaProjection`. Captures players
+  with usage `MEDIA`, `GAME` or `UNKNOWN`. An app opts out with `android:allowAudioPlaybackCapture=
+  "false"` or `setAllowedCapturePolicy`; apps targeting < 29 are not capturable by default.
+- Measure per app whether capture works: YouTube, YouTube Music, Melon, Genie, FLO, Spotify, Samsung
+  Music. **All unverified.** Streaming/DRM apps may opt out, in which case the feature has no source.
+- Consent UX: system MediaProjection dialog in **every** session; on Android 14+ the token is
+  single-use; whether audio capture works under the 14+ "share one app" choice is unverified; a
+  cast/privacy indicator shows while capturing.
+- Manifest and policy: FGS type `mediaProjection` + `FOREGROUND_SERVICE_MEDIA_PROJECTION` (API 34),
+  started after consent and before `getMediaProjection`; our service (`AndroidManifest.xml:47-50`,
+  today `microphone`) would declare `microphone|mediaProjection`. Play Console FGS declaration with a
+  demo video. Recording streamed songs raises content/IP questions; no listing wording may promote
+  it. **Owner decision.**
+- Alignment: the captured stream has its own unknown delay, and the other app also plays the song
+  acoustically; in speaker mode that bleed is not in our reference unless the capture feeds the
+  canceller.
+- Deliverable: debug screen (consent, capture 10 s per app to WAV, click-based offset vs. the mic),
+  the per-app table, a policy reading, go/no-go.
+- iOS: no in-app equivalent. The only route is a ReplayKit broadcast upload extension (new target →
+  pbxproj change, user starts it from Control Center, protected content muted). Not planned;
+  unverified whether it captures Melon/YouTube audio.
+
+#### MR device checks (add to section D before release)
+- **Loopback alignment (gate for D):** wired external speaker, then a Bluetooth speaker; raw mode,
+  echo feedback 0, reverb 0; MR = a locally generated 120 bpm click WAV (not committed). Record 20 s
+  with the phone mic near the speaker. Pass: in the WAV the mic-path click and the MR click are within
+  ±15 ms (wired) and ±30 ms (BT), both platforms. Otherwise set `kMrSyncTrimMs` per platform; if BT
+  error varies by device, the owner decides on a sync slider.
+- Earphones (wired and BT earbuds): sing 60 s with the MR; the recording sounds in time.
+- Speaker mode, MR at 80%, sing 60 s: the recording's MR is clean (no doubled/echoed MR), the voice is
+  not audibly notched, no howl sooner than without the MR; iPhone on iOS 16 and 17: MR not ducked.
+- Import: Android Downloads, Drive, KakaoTalk share (cold and warm), "내 폰 노래" on 13+ and ≤ 12;
+  iOS Files/iCloud, Open In from Files and KakaoTalk ("다른 앱으로 열기"), a synced local song, an
+  Apple Music song (must show the DRM message). The recent list survives an app restart.
+- Transport: seek/pause/resume click-free; screen off 2 min keeps playing; unplug or interruption
+  stops the session and pauses the MR; Play after Start resumes at the same position.
+- Focus (Android): YouTube pauses on MR play; YouTube resumed → MR pauses, voice monitor stays; an
+  incoming call pauses the MR.
+- CPU budget on the low-end Android phone; recording overruns = 0 in a 10-minute MR recording.
+- No MR loaded: earphone and speaker sessions and recordings sound unchanged on both platforms.
+
+#### Unverified (MR)
+- Android: whether the VoiceCommunication AEC references our `Usage::Game` output (cancels MR bleed
+  before M8).
+- Android: whether Oboe latency includes Bluetooth delay.
+- Android 12+: focus-loss fade of our own stream.
+- iOS: tap/render `sampleTime` equality (M6 spike).
+- iOS: VPIO behaviour with our own MR node (no ducking).
+- KakaoTalk share MIME types (Android may send a non-`audio/*` type; iOS needs an "Open In" path).
+- Per-app playback-capture policy (M9).
+- How many users own MR files at all: most Korean users stream MR (YouTube, karaoke apps). Watch
+  `mr_import` volume after release.
+
+#### Owner decisions needed (MR)
+- MR + import free, later lyrics/A-B/speed/key premium (suggested).
+- Ship MR inside 1.0.9 or as its own release; Android first if iOS slips (suggested).
+- Whether to pursue playback capture (M9) at all, given consent-every-session UX and content/IP risk.
+- Sync slider, only if the loopback check fails on Bluetooth.
+
+Still cut: Wi-Fi listen, DAF, free limits stay cut for the reasons above.
 
 ---
 
@@ -535,7 +956,7 @@ Still cut: sing-along (row 7) is the biggest gap but a release of its own; propo
   and a DRM track (must show unreadable, not crash).
 
 ## Negative review list
-[NATIVE]: S1, S2, S3, T1, T2, F1, F2, F3. [PAYMENT]: P1, P2, P3 (and T3/F4 gate calls, which must
+[NATIVE]: S1, S2, S3, T1, T2, F1, F2, F3, M1, M2, M3, M4, M5, M6, M8 (M9 is a spike, not merged). [PAYMENT]: P1, P2, P3 (and T3/F4 gate calls, which must
 deny by default when entitlement is unknown).
 
 ## Unverified items
