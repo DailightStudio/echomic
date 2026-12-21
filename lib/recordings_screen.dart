@@ -6,6 +6,7 @@ import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 
 import 'analytics.dart';
+import 'file_echo.dart';
 import 'recording_share.dart';
 import 'audio_engine.dart';
 import 'ui_colors.dart';
@@ -43,7 +44,20 @@ Duration? wavDuration(Uint8List head, int fileLength) {
 /// and delete. Reachable only while the engine is stopped, so playback never
 /// competes with the live mic session.
 class RecordingsScreen extends StatefulWidget {
-  const RecordingsScreen({super.key});
+  const RecordingsScreen({
+    super.key,
+    this.echoPresets = const [],
+    this.echoSelected = 0,
+    this.echoRunning = false,
+  });
+
+  /// Styles offered by "파일에 에코 넣기" (the home screen's presets) and the
+  /// one that is active there. Empty: the entry is hidden.
+  final List<FileEchoPreset> echoPresets;
+  final int echoSelected;
+
+  /// Live echo is running: rendering a file waits (same rule as the MR library).
+  final bool echoRunning;
 
   @override
   State<RecordingsScreen> createState() => _RecordingsScreenState();
@@ -57,6 +71,12 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
   final Map<String, Duration> _durations = {};
   bool _loading = true;
   String? _playing;
+  // The native plugin answers (Android; iOS once F3 lands).
+  bool _echoSupported = false;
+  bool _echoBusy = false;
+  // The file just rendered: scrolled into view once the list has it.
+  String? _newPath;
+  final GlobalKey _newKey = GlobalKey();
 
   @override
   void initState() {
@@ -65,6 +85,11 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
       if (mounted) setState(() => _playing = null);
     });
     _load();
+    FileEcho.instance.supported.then((v) {
+      if (mounted && v && widget.echoPresets.isNotEmpty) {
+        setState(() => _echoSupported = true);
+      }
+    });
   }
 
   @override
@@ -152,7 +177,7 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
   static String _title(File f) {
     final base = _base(f);
     final m = _stamp.firstMatch(base);
-    if (m == null) return base;
+    if (m == null) return fileEchoTitle(base) ?? base;
     return '${int.parse(m[2]!)}월 ${int.parse(m[3]!)}일 ${m[4]}:${m[5]} 녹음';
   }
 
@@ -198,6 +223,47 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
       setState(() => _playing = null);
       _snack('재생할 수 없습니다.');
     }
+  }
+
+  Future<void> _addEcho() async {
+    if (_echoBusy) return;
+    setState(() => _echoBusy = true);
+    String? path;
+    try {
+      if (_playing != null) {
+        await _player.stop();
+        _playing = null;
+      }
+      path = await addEchoToFile(context,
+          presets: widget.echoPresets, selected: widget.echoSelected);
+    } finally {
+      if (mounted) setState(() => _echoBusy = false);
+    }
+    if (path == null || !mounted) return;
+    _newPath = path;
+    await _load();
+    if (!mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final c = _newKey.currentContext;
+      if (c != null) Scrollable.ensureVisible(c, alignment: 0.2);
+    });
+    final done = path;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: const Text('에코를 넣은 파일을 만들었어요'),
+        duration: const Duration(seconds: 8),
+        action: SnackBarAction(
+          label: '공유',
+          onPressed: () async {
+            try {
+              await shareRecording(done, 'file_echo');
+            } catch (_) {
+              if (mounted) _snack('공유할 수 없습니다.');
+            }
+          },
+        ),
+      ));
   }
 
   Future<void> _stopIfPlaying(File f) async {
@@ -292,20 +358,33 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final echoEnabled = !widget.echoRunning && !_echoBusy;
     return Scaffold(
       appBar: AppBar(title: const Text('녹음 목록'), centerTitle: true),
+      // The empty state carries its own button.
+      floatingActionButton: _echoSupported && !_loading && _files.isNotEmpty
+          ? FloatingActionButton.extended(
+              onPressed: echoEnabled ? _addEcho : null,
+              tooltip: widget.echoRunning ? '에코를 멈춘 뒤 쓸 수 있어요' : null,
+              icon: const Icon(Icons.library_music_rounded),
+              label: const Text('파일에 에코 넣기'),
+            )
+          : null,
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _files.isEmpty
-              ? const _EmptyRecordings()
+              ? _EmptyRecordings(
+                  onAddEcho: _echoSupported && echoEnabled ? _addEcho : null)
               : ListView.separated(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                  padding:
+                      EdgeInsets.fromLTRB(16, 8, 16, _echoSupported ? 88 : 24),
                   itemCount: _files.length,
                   separatorBuilder: (_, __) => const SizedBox(height: 10),
                   itemBuilder: (context, i) {
                     final f = _files[i];
                     final playing = _playing == f.path;
                     return Card(
+                      key: f.path == _newPath ? _newKey : null,
                       margin: EdgeInsets.zero,
                       clipBehavior: Clip.antiAlias,
                       child: ListTile(
@@ -365,7 +444,10 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
 }
 
 class _EmptyRecordings extends StatelessWidget {
-  const _EmptyRecordings();
+  const _EmptyRecordings({this.onAddEcho});
+
+  /// Null hides the "파일에 에코 넣기" button (not supported, or busy).
+  final VoidCallback? onAddEcho;
 
   @override
   Widget build(BuildContext context) {
@@ -385,6 +467,14 @@ class _EmptyRecordings extends StatelessWidget {
             Text('노래를 시작한 뒤 녹음 버튼을 눌러 보세요.',
                 textAlign: TextAlign.center,
                 style: tt.bodyMedium?.copyWith(color: muted)),
+            if (onAddEcho != null) ...[
+              const SizedBox(height: 20),
+              FilledButton.tonalIcon(
+                onPressed: onAddEcho,
+                icon: const Icon(Icons.library_music_rounded),
+                label: const Text('파일에 에코 넣기'),
+              ),
+            ],
           ],
         ),
       ),

@@ -1,0 +1,415 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import 'analytics.dart';
+import 'mr_import.dart';
+import 'premium.dart';
+import 'premium_sheet.dart';
+import 'premium_widgets.dart';
+import 'ui_colors.dart';
+
+/// "Add echo to a file" (plan_grow_109 F4): pick an audio file, choose a style,
+/// render it offline on the device (native `FileEchoPlugin`), and the result
+/// lands in the recordings list as `echo_<name>.wav`.
+
+/// Length of the input that is rendered: first minute free, ten with Premium.
+const int kFileEchoFreeSeconds = 60;
+const int kFileEchoPremiumSeconds = 600;
+
+int fileEchoMaxSeconds(bool premium) =>
+    premium ? kFileEchoPremiumSeconds : kFileEchoFreeSeconds;
+
+/// True when [durationMs] (null = not known) is longer than [maxSeconds].
+bool fileEchoTooLong(int? durationMs, int maxSeconds) =>
+    durationMs != null && durationMs > maxSeconds * 1000;
+
+/// GA bucket of the source length. 'unknown' when the picker had no duration.
+String fileEchoLenBucket(int? durationMs) {
+  if (durationMs == null || durationMs < 0) return 'unknown';
+  final s = durationMs ~/ 1000;
+  if (s < 60) return '<1m';
+  if (s < 180) return '1-3m';
+  if (s < 360) return '3-6m';
+  if (s < 600) return '6-10m';
+  return '10m+';
+}
+
+/// Display title of a rendered file (`echo_<name>[_N]`, as the native side
+/// names it), null for any other recording.
+String? fileEchoTitle(String base) {
+  const prefix = 'echo_';
+  if (!base.startsWith(prefix) || base.length == prefix.length) return null;
+  return '${base.substring(prefix.length)} (에코)';
+}
+
+/// "m:ss" of a duration in milliseconds.
+String fileEchoClock(int ms) {
+  final s = (ms / 1000).round();
+  return '${s ~/ 60}:${(s % 60).toString().padLeft(2, '0')}';
+}
+
+/// One style choice in the sheet (the home screen's presets, or the current
+/// custom settings).
+class FileEchoPreset {
+  const FileEchoPreset(this.name, this.delayMs, this.feedback, this.reverb,
+      {this.tone = 0.0, this.premium = false});
+
+  final String name;
+  final double delayMs;
+  final double feedback;
+  final double reverb;
+  final double tone;
+  final bool premium;
+}
+
+/// Native render event: `progress` (p 0..0.99), `done` (path) or `error` (code
+/// `unreadable | write_failed | no_space | cancelled`).
+class FileEchoEvent {
+  const FileEchoEvent(this.type, {this.p = 0, this.path, this.code});
+
+  final String type;
+  final double p;
+  final String? path;
+  final String? code;
+
+  bool get terminal => type == 'done' || type == 'error';
+
+  factory FileEchoEvent.fromMap(Map<dynamic, dynamic> m) => FileEchoEvent(
+        (m['type'] as String?) ?? '',
+        p: (m['p'] as num?)?.toDouble() ?? 0,
+        path: m['path'] as String?,
+        code: m['code'] as String?,
+      );
+}
+
+/// Client of the native file-echo plugin. No call throws: a platform without
+/// the plugin (iOS until F3) answers `supported == false`.
+class FileEcho {
+  FileEcho._();
+
+  static final FileEcho instance = FileEcho._();
+
+  static const MethodChannel _channel =
+      MethodChannel('com.dailightstudio.echomic/file_echo');
+  static const EventChannel _events =
+      EventChannel('com.dailightstudio.echomic/file_echo_events');
+
+  /// Asked of the native side (not `Platform.isIOS`), so the entry shows up on
+  /// each platform exactly when its plugin does.
+  Future<bool> get supported async {
+    try {
+      return await _channel.invokeMethod<bool>('supported') ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  Stream<FileEchoEvent> get events => _events
+      .receiveBroadcastStream()
+      .map((e) => FileEchoEvent.fromMap(e as Map));
+
+  /// Starts a render; null when it started, else the refusal code
+  /// (`bad_args | busy | recording | no_space | unsupported`). Progress and the
+  /// result arrive on [events].
+  Future<String?> render({
+    required String uri,
+    required int maxSeconds,
+    required FileEchoPreset preset,
+  }) async {
+    try {
+      await _channel.invokeMethod<bool>('render', {
+        'uri': uri,
+        'maxSeconds': maxSeconds,
+        'delayMs': preset.delayMs,
+        'feedback': preset.feedback,
+        'tone': preset.tone,
+        'reverbMix': preset.reverb,
+      });
+      return null;
+    } on MissingPluginException {
+      return 'unsupported';
+    } on PlatformException catch (e) {
+      return e.code;
+    }
+  }
+
+  Future<void> cancel() async {
+    try {
+      await _channel.invokeMethod<void>('cancel');
+    } on MissingPluginException {
+      // nothing to cancel
+    } on PlatformException {
+      // the render ends on its own
+    }
+  }
+}
+
+String _startError(String code) => switch (code) {
+      'recording' => '녹음 중에는 만들 수 없어요',
+      'busy' => '이미 만드는 중이에요',
+      'no_space' => '저장 공간이 부족해요',
+      _ => '지금은 만들 수 없어요',
+    };
+
+String _eventError(String? code) => switch (code) {
+      'unreadable' => '이 파일은 읽을 수 없어요. 보호된 파일이거나 지원하지 않는 형식이에요',
+      'no_space' => '저장 공간이 부족해요',
+      'write_failed' => '파일을 저장하지 못했어요',
+      _ => '만들지 못했어요',
+    };
+
+/// Whole flow: pick, choose a style, render with a progress dialog. Returns
+/// the path of the new file, or null (cancelled or failed; the failure was
+/// shown and logged). [presets] / [selected] seed the style chips.
+Future<String?> addEchoToFile(
+  BuildContext context, {
+  required List<FileEchoPreset> presets,
+  required int selected,
+  FileEcho? echo,
+  MrImport? picker,
+}) async {
+  final client = echo ?? FileEcho.instance;
+  final messenger = ScaffoldMessenger.of(context);
+  void say(String m) => messenger
+    ..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Text(m)));
+
+  final picked = await (picker ?? MrImport.instance).pickUri();
+  if (picked == null || !context.mounted) return null;
+  final bucket = fileEchoLenBucket(picked.durationMs);
+
+  final preset = await showModalBottomSheet<FileEchoPreset>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    builder: (_) => FileEchoSheet(
+      name: picked.name,
+      durationMs: picked.durationMs,
+      presets: presets,
+      selected: selected,
+    ),
+  );
+  if (preset == null || !context.mounted) return null;
+
+  // Checked now, not when the sheet opened: a trial may have ended meanwhile.
+  Premium.refresh();
+  if (preset.premium &&
+      !Premium.entitled &&
+      !await requirePremium(context, 'style', label: preset.name)) {
+    return null;
+  }
+  if (!context.mounted) return null;
+  final premium = Premium.entitled;
+
+  final progress = ValueNotifier<double>(0);
+  final terminal = Completer<FileEchoEvent>();
+  // Listen first: the native sink only exists once a listener is attached.
+  final sub = client.events.listen((e) {
+    if (e.terminal) {
+      if (!terminal.isCompleted) terminal.complete(e);
+    } else if (e.type == 'progress') {
+      progress.value = e.p;
+    }
+  });
+  final refused = await client.render(
+    uri: picked.uri,
+    maxSeconds: fileEchoMaxSeconds(premium),
+    preset: preset,
+  );
+  if (refused != null) {
+    await sub.cancel();
+    progress.dispose();
+    Analytics.fileEcho('error', bucket, premium);
+    say(_startError(refused));
+    return null;
+  }
+
+  // A route handle, not a dialog context: a render that fails at once is
+  // removed even before the dialog's first frame.
+  final nav = Navigator.of(context);
+  final route = DialogRoute<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) =>
+        _ProgressDialog(progress: progress, onCancel: () => client.cancel()),
+  );
+  unawaited(nav.push(route));
+  final result = await terminal.future;
+  await sub.cancel();
+  if (route.isActive) nav.removeRoute(route);
+  progress.dispose();
+
+  if (result.type == 'done' && result.path != null) {
+    Analytics.fileEcho('done', bucket, premium);
+    return result.path;
+  }
+  switch (result.code) {
+    case 'cancelled':
+      Analytics.fileEcho('cancel', bucket, premium);
+    case 'unreadable':
+      Analytics.fileEcho('unreadable', bucket, premium);
+      say(_eventError(result.code));
+    default:
+      Analytics.fileEcho('error', bucket, premium);
+      say(_eventError(result.code));
+  }
+  return null;
+}
+
+class _ProgressDialog extends StatelessWidget {
+  const _ProgressDialog({required this.progress, required this.onCancel});
+
+  final ValueNotifier<double> progress;
+  final VoidCallback onCancel;
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      child: AlertDialog(
+        title: const Text('에코 넣는 중'),
+        content: ValueListenableBuilder<double>(
+          valueListenable: progress,
+          builder: (_, p, __) => Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              LinearProgressIndicator(value: p > 0 ? p : null),
+              const SizedBox(height: 10),
+              Text('${(p * 100).round()}%'),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: onCancel, child: const Text('취소')),
+        ],
+      ),
+    );
+  }
+}
+
+/// Style chips plus the length rule. Pops the chosen [FileEchoPreset].
+class FileEchoSheet extends StatefulWidget {
+  const FileEchoSheet({
+    super.key,
+    required this.name,
+    required this.durationMs,
+    required this.presets,
+    required this.selected,
+  });
+
+  final String? name;
+  final int? durationMs;
+  final List<FileEchoPreset> presets;
+  final int selected;
+
+  @override
+  State<FileEchoSheet> createState() => _FileEchoSheetState();
+}
+
+class _FileEchoSheetState extends State<FileEchoSheet> {
+  late int _selected = widget.selected.clamp(0, widget.presets.length - 1);
+
+  FileEchoPreset get _preset => widget.presets[_selected];
+
+  Future<void> _pickStyle(int i) async {
+    final p = widget.presets[i];
+    if (p.premium && !await requirePremium(context, 'style', label: p.name)) {
+      return;
+    }
+    if (mounted) setState(() => _selected = i);
+  }
+
+  Future<void> _fullLength() async {
+    if (await requirePremium(context, 'file_echo') && mounted) {
+      Navigator.pop(context, _preset);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tt = Theme.of(context).textTheme;
+    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
+    final dur = widget.durationMs;
+    return ValueListenableBuilder<bool>(
+      valueListenable: Premium.active,
+      builder: (context, _, __) {
+        final entitled = Premium.entitled;
+        final max = fileEchoMaxSeconds(entitled);
+        final capped = fileEchoTooLong(dur, max);
+        final offerFull = !entitled && capped;
+        return SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('파일에 에코 넣기', style: tt.titleLarge),
+              const SizedBox(height: 6),
+              Text(
+                [
+                  if (widget.name != null && widget.name!.isNotEmpty)
+                    widget.name!,
+                  if (dur != null) fileEchoClock(dur),
+                ].join(' · '),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: tt.bodyMedium?.copyWith(color: muted),
+              ),
+              const SizedBox(height: 16),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  for (var i = 0; i < widget.presets.length; i++)
+                    PremiumChip(
+                      label: widget.presets[i].name,
+                      selected: i == _selected,
+                      premium: widget.presets[i].premium,
+                      locked: widget.presets[i].premium && !entitled,
+                      onSelected: () => _pickStyle(i),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              if (capped)
+                Text(
+                  entitled
+                      ? '처음 ${max ~/ 60}분까지 만들어요.'
+                      : '무료는 처음 1분까지 만들 수 있어요.',
+                  style: tt.bodyMedium?.copyWith(color: muted),
+                )
+              else if (dur == null && !entitled)
+                Text('무료는 처음 1분까지 만들 수 있어요.',
+                    style: tt.bodyMedium?.copyWith(color: muted)),
+              const SizedBox(height: 12),
+              if (offerFull) ...[
+                FilledButton(
+                  onPressed: () => Navigator.pop(context, _preset),
+                  child: const Text('처음 1분만 만들기'),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                      foregroundColor: kPremium,
+                      side: const BorderSide(color: kPremium)),
+                  onPressed: _fullLength,
+                  icon: const Icon(Icons.workspace_premium_rounded, size: 18),
+                  label: const Text('프리미엄으로 전체 만들기'),
+                ),
+              ] else
+                FilledButton(
+                  onPressed: () => Navigator.pop(context, _preset),
+                  child: const Text('만들기'),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}

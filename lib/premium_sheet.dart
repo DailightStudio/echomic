@@ -101,6 +101,7 @@ class _PremiumSheetState extends State<PremiumSheet> {
             ? '에코 스타일은 프리미엄이에요'
             : '${widget.label} 스타일은 프리미엄이에요',
         'tone' => '에코 음색 조절은 프리미엄이에요',
+        'file_echo' => '파일 전체에 에코 넣기는 프리미엄이에요',
         _ => null,
       };
 

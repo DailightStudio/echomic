@@ -1,0 +1,288 @@
+import 'dart:io';
+
+import 'package:echomic/ads.dart';
+import 'package:echomic/analytics.dart';
+import 'package:echomic/file_echo.dart';
+import 'package:echomic/premium.dart';
+import 'package:echomic/recordings_screen.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+const _echoChannel = MethodChannel('com.dailightstudio.echomic/file_echo');
+const _echoEvents = EventChannel('com.dailightstudio.echomic/file_echo_events');
+const _importChannel = MethodChannel('com.dailightstudio.echomic/mr_import');
+const _audioChannel = MethodChannel('com.dailightstudio.echomic/audio');
+
+const _players = [
+  MethodChannel('xyz.luan/audioplayers'),
+  MethodChannel('xyz.luan/audioplayers.global'),
+];
+const _playerEvents = EventChannel('xyz.luan/audioplayers.global/events');
+
+const _presets = [
+  FileEchoPreset('노래방', 120, 0.35, 0.25),
+  FileEchoPreset('빈티지', 300, 0.45, 0.25, tone: 0.7, premium: true),
+];
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+  group('helpers', () {
+    test('maxSeconds follows premium', () {
+      expect(fileEchoMaxSeconds(false), 60);
+      expect(fileEchoMaxSeconds(true), 600);
+    });
+
+    test('tooLong needs a known length over the limit', () {
+      expect(fileEchoTooLong(180000, 60), isTrue);
+      expect(fileEchoTooLong(60000, 60), isFalse);
+      expect(fileEchoTooLong(null, 60), isFalse);
+      expect(fileEchoTooLong(700000, 600), isTrue);
+    });
+
+    test('len bucket boundaries', () {
+      String b(int? s) => fileEchoLenBucket(s == null ? null : s * 1000);
+      expect(b(null), 'unknown');
+      expect(b(59), '<1m');
+      expect(b(60), '1-3m');
+      expect(b(179), '1-3m');
+      expect(b(180), '3-6m');
+      expect(b(359), '3-6m');
+      expect(b(360), '6-10m');
+      expect(b(599), '6-10m');
+      expect(b(600), '10m+');
+    });
+
+    test('output title shows the source name', () {
+      expect(fileEchoTitle('echo_My Song'), 'My Song (에코)');
+      expect(fileEchoTitle('echo_My Song_2'), 'My Song_2 (에코)');
+      expect(fileEchoTitle('echo_'), isNull);
+      expect(fileEchoTitle('20260101_101010'), isNull);
+      expect(fileEchoTitle('my echo_x'), isNull);
+    });
+
+    test('clock', () => expect(fileEchoClock(185000), '3:05'));
+  });
+
+  group('FileEcho client', () {
+    tearDown(() {
+      messenger.setMockMethodCallHandler(_echoChannel, null);
+      Analytics.logTap = null;
+    });
+
+    test('supported is false without the native plugin', () async {
+      expect(await FileEcho.instance.supported, isFalse);
+      messenger.setMockMethodCallHandler(
+          _echoChannel, (c) async => throw PlatformException(code: 'x'));
+      expect(await FileEcho.instance.supported, isFalse);
+      messenger.setMockMethodCallHandler(_echoChannel, (c) async => true);
+      expect(await FileEcho.instance.supported, isTrue);
+    });
+
+    test('render sends the preset and maps a refusal to its code', () async {
+      MethodCall? seen;
+      messenger.setMockMethodCallHandler(_echoChannel, (c) async {
+        seen = c;
+        return true;
+      });
+      expect(
+          await FileEcho.instance.render(
+              uri: 'content://a/1', maxSeconds: 60, preset: _presets[1]),
+          isNull);
+      expect(seen!.method, 'render');
+      expect(seen!.arguments, {
+        'uri': 'content://a/1',
+        'maxSeconds': 60,
+        'delayMs': 300.0,
+        'feedback': 0.45,
+        'tone': 0.7,
+        'reverbMix': 0.25,
+      });
+      messenger.setMockMethodCallHandler(
+          _echoChannel, (c) async => throw PlatformException(code: 'busy'));
+      expect(
+          await FileEcho.instance.render(
+              uri: 'content://a/1', maxSeconds: 60, preset: _presets[0]),
+          'busy');
+    });
+
+    test('analytics event carries result, bucket and premium flag', () {
+      final logged = <String, Map<String, Object>>{};
+      Analytics.logTap = (n, p) => logged[n] = p;
+      Analytics.fileEcho('done', '1-3m', true);
+      expect(logged['file_echo'],
+          {'file_echo_result': 'done', 'len_bucket': '1-3m', 'premium': 1});
+    });
+  });
+
+  group('recordings screen entry', () {
+    late Directory dir;
+    final calls = <MethodCall>[];
+
+    setUp(() {
+      Premium.reset();
+      calls.clear();
+      dir = Directory.systemTemp.createTempSync('file_echo_test');
+      messenger.setMockMethodCallHandler(_audioChannel, (c) async {
+        if (c.method == 'recordingsDir') return dir.path;
+        return null;
+      });
+      // The list owns an audioplayers player; the plugin is not there in tests.
+      for (final c in _players) {
+        messenger.setMockMethodCallHandler(c, (_) async => null);
+      }
+      messenger.setMockStreamHandler(
+          _playerEvents, MockStreamHandler.inline(onListen: (_, __) {}));
+    });
+
+    tearDown(() {
+      for (final ch in [
+        _echoChannel,
+        _importChannel,
+        _audioChannel,
+        ..._players,
+      ]) {
+        messenger.setMockMethodCallHandler(ch, null);
+      }
+      messenger.setMockStreamHandler(_echoEvents, null);
+      messenger.setMockStreamHandler(_playerEvents, null);
+      Analytics.logTap = null;
+      try {
+        dir.deleteSync(recursive: true);
+      } on FileSystemException {
+        // Windows: the duration probe may still hold the file.
+      }
+    });
+
+    // Real IO (the directory listing) needs wall-clock time inside testWidgets.
+    Future<void> settle(WidgetTester t) async {
+      for (var i = 0; i < 40; i++) {
+        if (i >= 3 &&
+            find.byType(CircularProgressIndicator).evaluate().isEmpty) {
+          break;
+        }
+        await t.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 60)));
+        await t.pump(const Duration(milliseconds: 50));
+        // The player's own event channel has no host here: expected noise.
+        while (t.takeException() != null) {}
+      }
+      await t
+          .pump(const Duration(milliseconds: 400)); // route / sheet animation
+    }
+
+    Future<void> mount(WidgetTester t,
+        {bool supported = true, int durationMs = 180000}) async {
+      messenger.setMockMethodCallHandler(_echoChannel, (c) async {
+        calls.add(c);
+        switch (c.method) {
+          case 'supported':
+            if (!supported) throw MissingPluginException();
+            return true;
+          case 'render':
+            // The result lands in the recordings directory, then `done`.
+            File('${dir.path}/echo_Song.wav')
+                .writeAsBytesSync(List.filled(64, 0));
+            Future<void>.delayed(const Duration(milliseconds: 20), () {
+              messenger.handlePlatformMessage(
+                  _echoEvents.name,
+                  const StandardMethodCodec().encodeSuccessEnvelope(
+                      {'type': 'done', 'path': '${dir.path}/echo_Song.wav'}),
+                  (_) {});
+            });
+            return true;
+        }
+        return null;
+      });
+      messenger.setMockMethodCallHandler(_importChannel, (c) async {
+        if (c.method == 'pickUri') {
+          return {
+            'uri': 'content://x/1',
+            'name': 'Song.mp3',
+            'durationMs': durationMs,
+          };
+        }
+        return null;
+      });
+      messenger.setMockStreamHandler(
+          _echoEvents, MockStreamHandler.inline(onListen: (a, sink) {}));
+      await t.pumpWidget(const MaterialApp(
+          home: RecordingsScreen(echoPresets: _presets, echoSelected: 0)));
+      await settle(t);
+    }
+
+    testWidgets('hidden when the native side does not answer', (t) async {
+      await mount(t, supported: false);
+      expect(find.text('파일에 에코 넣기'), findsNothing);
+    });
+
+    testWidgets('empty state offers the entry', (t) async {
+      await mount(t);
+      expect(find.text('저장된 녹음이 없습니다.'), findsOneWidget);
+      expect(find.text('파일에 에코 넣기'), findsOneWidget);
+    });
+
+    testWidgets('free user with a 3-minute file gets the 1-minute choice',
+        (t) async {
+      final logged = <String, Map<String, Object>>{};
+      Analytics.logTap = (n, p) => logged[n] = p;
+      await mount(t);
+      await t.tap(find.text('파일에 에코 넣기'));
+      await settle(t);
+      expect(find.text('처음 1분만 만들기'), findsOneWidget);
+      expect(find.text('프리미엄으로 전체 만들기'), findsOneWidget);
+      expect(find.text('만들기'), findsNothing);
+      expect(find.textContaining('3:00'), findsOneWidget);
+
+      await t.tap(find.text('처음 1분만 만들기'));
+      for (var i = 0;
+          i < 20 && find.text('Song (에코)').evaluate().isEmpty;
+          i++) {
+        await settle(t);
+      }
+      final render = calls.firstWhere((c) => c.method == 'render');
+      expect(render.arguments['maxSeconds'], 60);
+      expect(render.arguments['uri'], 'content://x/1');
+      expect(logged['file_echo'],
+          {'file_echo_result': 'done', 'len_bucket': '3-6m', 'premium': 0});
+      // Reloaded: the new file is listed under its source name.
+      expect(find.text('Song (에코)'), findsOneWidget);
+      expect(find.text('공유'), findsOneWidget);
+    });
+
+    testWidgets('premium renders the whole 3-minute file up to 10 minutes',
+        (t) async {
+      Ads.removed.value = true;
+      addTearDown(() => Ads.removed.value = false);
+      await mount(t);
+      await t.tap(find.text('파일에 에코 넣기'));
+      await settle(t);
+      expect(find.text('처음 1분만 만들기'), findsNothing);
+      await t.tap(find.text('만들기'));
+      await settle(t);
+      final render = calls.firstWhere((c) => c.method == 'render');
+      expect(render.arguments['maxSeconds'], 600);
+    });
+
+    testWidgets('a short file needs no choice', (t) async {
+      await mount(t, durationMs: 30000);
+      await t.tap(find.text('파일에 에코 넣기'));
+      await settle(t);
+      expect(find.text('처음 1분만 만들기'), findsNothing);
+      expect(find.text('만들기'), findsOneWidget);
+    });
+
+    testWidgets('disabled while echo is running', (t) async {
+      messenger.setMockMethodCallHandler(_echoChannel, (c) async => true);
+      await t.pumpWidget(const MaterialApp(
+          home: RecordingsScreen(
+              echoPresets: _presets, echoSelected: 0, echoRunning: true)));
+      await settle(t);
+      // Empty state hides the button while echo runs.
+      expect(find.text('파일에 에코 넣기'), findsNothing);
+    });
+  });
+}

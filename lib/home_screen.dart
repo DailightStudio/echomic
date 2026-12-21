@@ -21,6 +21,7 @@ import 'mr_player.dart';
 import 'pitch.dart';
 import 'pitch_panel.dart';
 import 'pitch_score.dart';
+import 'file_echo.dart';
 import 'premium.dart';
 import 'premium_sheet.dart';
 import 'premium_widgets.dart';
@@ -655,8 +656,29 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // Confirmation tick; a device or test host without a vibrator is not an error.
   void _haptic() => HapticFeedback.mediumImpact().catchError((Object _) {});
 
-  void _openRecordings() => Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => const RecordingsScreen()));
+  // "파일에 에코 넣기" offers the same styles; when the sliders match none of
+  // them the current settings come first, preselected.
+  void _openRecordings() {
+    final presets = [
+      for (final p in _kPresets)
+        FileEchoPreset(p.name, p.delayMs, p.feedback, p.reverb,
+            tone: p.tone, premium: p.premium),
+    ];
+    var selected = _kPresets.indexWhere(_isPresetActive);
+    if (selected < 0) {
+      presets.insert(
+          0,
+          FileEchoPreset('현재 설정', _echoDelayMs, _echoFeedback, _reverbMix,
+              tone: _echoTone, premium: _echoTone > 0));
+      selected = 0;
+    }
+    Navigator.of(context).push(MaterialPageRoute<void>(
+        builder: (_) => RecordingsScreen(
+              echoPresets: presets,
+              echoSelected: selected,
+              echoRunning: _running,
+            )));
+  }
 
   Future<void> _toggleRecording() async {
     // The native side reports start/stop through the 'record' event; the

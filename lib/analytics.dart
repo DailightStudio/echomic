@@ -158,6 +158,15 @@ class Analytics {
   static void recordingShare(String from, String result, String target) => _log(
       'recording_share',
       {'share_from': from, 'share_result': result, 'share_target': target});
+  /// "Add echo to a file" outcome. [result]: done | cancel | error |
+  /// unreadable; [lenBucket]: see fileEchoLenBucket; [premium]: the render ran
+  /// with the Premium length limit.
+  static void fileEcho(String result, String lenBucket, bool premium) =>
+      _log('file_echo', {
+        'file_echo_result': result,
+        'len_bucket': lenBucket,
+        'premium': premium ? 1 : 0,
+      });
   static void recordingRename() => _log('recording_rename', {});
   static void recordingDelete() => _log('recording_delete', {});
   static void adInterstitialShown() => _log('ad_interstitial_shown', {});

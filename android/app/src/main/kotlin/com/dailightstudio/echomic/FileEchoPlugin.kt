@@ -19,6 +19,8 @@ import java.util.concurrent.Executors
  * [MrImportPlugin]'s `pickUri` (`{uri, name, durationMs}`), the one document picker in the app.
  *
  * Methods (channel `com.dailightstudio.echomic/file_echo`):
+ *  - `supported` -> true. The Dart entry point shows only when this answers (a platform without the plugin throws
+ *    MissingPluginException, which reads as "not supported").
  *  - `render {uri, maxSeconds, delayMs, feedback, tone, reverbMix}` -> true once started; refused with a
  *    PlatformException code `bad_args` | `busy` | `recording` | `no_space`.
  *  - `cancel` -> null; the running render ends with an `error` event, code `cancelled`, at once (a decoder that
@@ -71,6 +73,7 @@ class FileEchoPlugin :
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "supported" -> result.success(true)
             "render" -> render(call, result)
             "cancel" -> {
                 val j = job
