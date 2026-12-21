@@ -468,6 +468,35 @@ Files: `docs/privacy.html`, `docs/store_listing.md`, `store/listing.json`, `stor
 - `store_listing.md` / `listing.json`: new feature lines written by us (no competitor phrasing).
 - Acceptance: text review only.
 
+### Adopt where theirs is better (owner 2026-12-21: "우리거 보다 좋으면 적극 반영")
+
+Re-check of table rows 13-15 and APK §4, §8, §9 against what we ship. Kept as ours: howl test
+(their harmonic test misfires on pure tones, see 1.0.8 15F), safe gain (no real ring-out), score
+model (same shape), file echo. Adopted below, each in our own design and copy:
+
+#### Step L1 — latency per output, shown to the user (theirs: §4 burst test + per-output chip)
+After 1.0.8 step 13. Reuse the step 13 bulk-delay estimate (no extra click sound) and expose
+`getRoundTripMs()` on both bridges; store per output key (same key as S4). Show "지연 약 N ms" under
+the output label; on Bluetooth add one line that the delay comes from Bluetooth and wired/LE Audio
+is lower (47 BT users in 30 days asked this). Fallback if 13 is cut: their 5 ms 2 kHz burst, -6 dB
+below their 0.7 amplitude, only on user tap. Analytics `latency {output, ms_bucket}`.
+
+#### Step H1 — howl guard strength 3 levels (theirs: §2 Gentle/Balanced/Aggressive)
+After 1.0.8 step 15. Map 약/보통/강 to our guard's parameters (notch count limit and trim per
+detection), default 보통 = today's behaviour so nothing changes for users who don't touch it. Sim
+gate: each level runs the speaker_sim matrix; 강 must howl in fewer cells than 보통, 약 must cost
+less voice distortion than 보통. Pref + `settings_change` analytics.
+
+#### Step C3 — score sheet celebration on a new best (theirs: §8 result effect)
+Light confetti/animation in the C2 sheet only when `best == 1`; respects reduced-motion. Dart only.
+
+#### Step N1 — disk full on save (theirs: `save_no_space`; ours has no handling)
+Recorder and file-echo writers: catch out-of-space, delete the partial file, show a clear message,
+analytics `save_fail {reason: no_space|other}`. Check free space before file echo starts.
+
+Still cut: sing-along (row 7) is the biggest gap but a release of its own; propose a spike for
+1.1.0 after 1.0.9 data. Wi-Fi listen, DAF, free limits stay cut for the reasons above.
+
 ---
 
 ## O. Console and store work (orchestrator / owner, not coder)
