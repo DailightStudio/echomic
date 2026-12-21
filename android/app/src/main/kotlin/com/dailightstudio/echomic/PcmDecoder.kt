@@ -1,8 +1,10 @@
 package com.dailightstudio.echomic
 
+import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.net.Uri
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -32,7 +34,12 @@ interface PcmSource : AutoCloseable {
  * ([IOException] from [read]); before that it is accepted (implicit-SBR HE-AAC / HE-AACv2 PS on some
  * vendor codecs announce the real format only after an empty first buffer).
  */
-class PcmDecoder(path: String) : PcmSource {
+class PcmDecoder private constructor(attach: (MediaExtractor) -> Unit) : PcmSource {
+    constructor(path: String) : this({ it.setDataSource(path) })
+
+    /** A picked `content://` document (file echo): no copy into app storage. */
+    constructor(context: Context, uri: Uri) : this({ it.setDataSource(context, uri, null) })
+
     override var sampleRate = 0
         private set
     override var channels = 0
@@ -60,15 +67,15 @@ class PcmDecoder(path: String) : PcmSource {
 
     init {
         try {
-            open(path)
+            open(attach)
         } catch (t: Throwable) {
             close()
             throw if (t is IOException) t else IOException(t.message ?: "decoder open failed", t)
         }
     }
 
-    private fun open(path: String) {
-        extractor.setDataSource(path)
+    private fun open(attach: (MediaExtractor) -> Unit) {
+        attach(extractor)
         var mime: String? = null
         var fmt: MediaFormat? = null
         for (i in 0 until extractor.trackCount) {

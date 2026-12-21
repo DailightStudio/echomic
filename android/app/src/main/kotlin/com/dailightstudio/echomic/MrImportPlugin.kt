@@ -151,7 +151,7 @@ class MrImportPlugin :
                     result.error("no_activity", "no activity", null)
                 } else if (beginPending(call.method, result)) {
                     try {
-                        activity.startActivityForResult(pickerIntent(), REQ_PICK)
+                        activity.startActivityForResult(AudioUri.pickerIntent(), REQ_PICK)
                     } catch (e: Exception) {
                         // No DocumentsUI on the device.
                         finishPending { it.error("no_picker", e.message, null) }
@@ -186,13 +186,6 @@ class MrImportPlugin :
             else -> result.notImplemented()
         }
     }
-
-    private fun pickerIntent(): Intent =
-        Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "audio/*"
-            putExtra(Intent.EXTRA_MIME_TYPES, PICK_MIME_TYPES)
-        }
 
     /** Claims the single pending slot; answers `busy` and returns false if taken. */
     private fun beginPending(kind: String, result: MethodChannel.Result): Boolean {
@@ -426,13 +419,7 @@ class MrImportPlugin :
         return dir
     }
 
-    private fun displayName(uri: Uri): String? =
-        try {
-            appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
-        } catch (e: Exception) {
-            null
-        }
+    private fun displayName(uri: Uri): String? = AudioUri.displayName(appContext, uri)
 
     private fun sizeOf(uri: Uri): Long =
         try {
@@ -442,17 +429,7 @@ class MrImportPlugin :
             -1L
         }
 
-    private fun durationMs(uri: Uri): Long? {
-        val mmr = MediaMetadataRetriever()
-        return try {
-            mmr.setDataSource(appContext, uri)
-            mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-        } catch (e: Exception) {
-            null
-        } finally {
-            try { mmr.release() } catch (_: Exception) {}
-        }
-    }
+    private fun durationMs(uri: Uri): Long? = AudioUri.durationMs(appContext, uri)
 
     private fun extensionFor(mime: String?, name: String?): String {
         when (mime?.lowercase()) {
@@ -680,11 +657,6 @@ class MrImportPlugin :
         private val AUDIO_EXTENSIONS = setOf(
             "mp3", "m4a", "mp4", "aac", "wav", "flac", "ogg", "oga", "opus",
             "amr", "awb", "3gp", "mka",
-        )
-
-        private val PICK_MIME_TYPES = arrayOf(
-            "audio/mpeg", "audio/mp4", "audio/x-m4a", "audio/aac",
-            "audio/wav", "audio/x-wav", "audio/flac", "audio/ogg",
         )
     }
 }

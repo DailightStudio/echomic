@@ -2,9 +2,12 @@
 
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <string>
+#include <vector>
 
 #include "audio_engine.h"
+#include "offline_fx.h"
 
 // Single process-wide engine instance shared by all JNI calls. Created
 // eagerly in JNI_OnLoad (which System.loadLibrary() runs synchronously
@@ -286,6 +289,80 @@ JNIEXPORT void JNICALL
 Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeMrUpdateDelay(
     JNIEnv * /*env*/, jobject /*thiz*/) {
     if (gEngine) gEngine->updateMrRecordDelay();
+}
+
+// ---- File echo (plan_grow_109 F2): offline render of a decoded file; see offline_fx.h -------------
+// Not part of the live engine: a session is owned by one Kotlin render thread (FileEchoPlugin) and shares
+// nothing with gEngine except nativeIsRecording below, which only reads an atomic flag.
+
+namespace {
+struct OfxSession {
+    OfflineFx fx;
+    WavWriter wav;
+    std::vector<float> buf;
+    int channels = 1;
+};
+constexpr int kOfxTailChunk = 4096;
+}  // namespace
+
+// Returns an opaque handle, 0 on any failure (bad rate/channels/path, cannot create the file).
+JNIEXPORT jlong JNICALL
+Java_com_dailightstudio_echomic_FileEchoPlugin_nativeOfxBegin(
+    JNIEnv *env, jobject /*thiz*/, jstring path, jint sampleRate, jint channels,
+    jfloat delayMs, jfloat feedback, jfloat tone, jfloat reverbMix) {
+    if (!path) return 0;
+    auto *s = new (std::nothrow) OfxSession();
+    if (!s) return 0;
+    const char *cPath = env->GetStringUTFChars(path, nullptr);
+    if (!cPath) { delete s; return 0; }
+    const bool ok = s->fx.prepare(sampleRate, channels, delayMs, feedback, tone, reverbMix) &&
+                    s->wav.open(cPath, sampleRate, channels);
+    env->ReleaseStringUTFChars(path, cPath);
+    if (!ok) { delete s; return 0; }
+    s->channels = channels;
+    return reinterpret_cast<jlong>(s);
+}
+
+// arr: interleaved float, at least frames * channels long. Echo, reverb, limiter, then written.
+JNIEXPORT jboolean JNICALL
+Java_com_dailightstudio_echomic_FileEchoPlugin_nativeOfxFeed(
+    JNIEnv *env, jobject /*thiz*/, jlong handle, jfloatArray arr, jint frames) {
+    auto *s = reinterpret_cast<OfxSession *>(handle);
+    if (!s || !arr || frames <= 0) return JNI_FALSE;
+    const jsize n = static_cast<jsize>(frames) * s->channels;
+    if (static_cast<int64_t>(frames) * s->channels > env->GetArrayLength(arr)) return JNI_FALSE;
+    s->buf.resize(static_cast<size_t>(n));
+    env->GetFloatArrayRegion(arr, 0, n, s->buf.data());
+    s->fx.process(s->buf.data(), frames);
+    return s->wav.write(s->buf.data(), frames) ? JNI_TRUE : JNI_FALSE;
+}
+
+// Writes the tail and closes the file; true only when the file is complete.
+JNIEXPORT jboolean JNICALL
+Java_com_dailightstudio_echomic_FileEchoPlugin_nativeOfxFinish(
+    JNIEnv * /*env*/, jobject /*thiz*/, jlong handle) {
+    auto *s = reinterpret_cast<OfxSession *>(handle);
+    if (!s) return JNI_FALSE;
+    s->buf.resize(static_cast<size_t>(kOfxTailChunk) * s->channels);
+    bool ok = true;
+    for (int n; ok && (n = s->fx.processTail(s->buf.data(), kOfxTailChunk)) > 0;) {
+        ok = s->wav.write(s->buf.data(), n);
+    }
+    const bool closed = s->wav.close();
+    return (ok && closed) ? JNI_TRUE : JNI_FALSE;
+}
+
+// Frees the session (closes the file unpatched if finish was not reached).
+JNIEXPORT void JNICALL
+Java_com_dailightstudio_echomic_FileEchoPlugin_nativeOfxEnd(
+    JNIEnv * /*env*/, jobject /*thiz*/, jlong handle) {
+    delete reinterpret_cast<OfxSession *>(handle);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_dailightstudio_echomic_FileEchoPlugin_nativeIsRecording(
+    JNIEnv * /*env*/, jobject /*thiz*/) {
+    return (gEngine && gEngine->isRecording()) ? JNI_TRUE : JNI_FALSE;
 }
 
 }  // extern "C"

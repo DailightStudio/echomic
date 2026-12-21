@@ -10,7 +10,6 @@ import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
-import android.os.StatFs
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.EventChannel
@@ -223,16 +222,13 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
             "recordingsDir" -> result.success(recordingsDir().absolutePath)
             "startRecording" -> {
                 val dir = recordingsDir()
-                if (StatFs(dir.absolutePath).availableBytes < MIN_FREE_BYTES) {
+                if (!RecordingFiles.hasFreeSpace(dir)) {
                     result.error("disk_full", "Less than 200 MB free", null)
                     return
                 }
                 val stem = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                 // 1 s resolution + native "wb" truncation: never reuse a name.
-                var file = File(dir, "$stem.wav")
-                var n = 2
-                while (file.exists()) file = File(dir, "${stem}_${n++}.wav")
-                val path = file.absolutePath
+                val path = RecordingFiles.uniqueFile(dir, stem).absolutePath
                 val ok = nativeStartRecording(path, MAX_RECORD_SECONDS)
                 if (ok) lastRecordingPath = path
                 result.success(ok)
@@ -321,8 +317,7 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
         pollingHandler?.post(runnable)
     }
 
-    private fun recordingsDir(): File =
-        File(appContext.filesDir, "recordings").apply { mkdirs() }
+    private fun recordingsDir(): File = RecordingFiles.dir(appContext)
 
     private fun stopPolling() {
         pollingHandler?.removeCallbacksAndMessages(null)
@@ -504,7 +499,6 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
         // 'state' event reason when Android refuses startForeground() later.
         private const val ERR_BACKGROUND = "background"
 
-        private const val MIN_FREE_BYTES = 200L * 1024 * 1024
         private const val MAX_RECORD_SECONDS = 600
 
         init {
