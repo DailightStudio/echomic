@@ -57,6 +57,13 @@ void main() {
     expect(calls[6].arguments, {'v': 1.0});
   });
 
+  test('setDuration sends the decoded length of the file', () async {
+    mock((c) async => null);
+    await MrPlayer.instance.setDuration('/f/a.mp3', 26122);
+    expect(calls.single.method, 'mrDuration');
+    expect(calls.single.arguments, {'path': '/f/a.mp3', 'ms': 26122});
+  });
+
   test('state maps codes; unknown code is error', () async {
     mock((c) async => {'state': 2, 'positionMs': 1500, 'durationMs': 60000});
     final s = await MrPlayer.instance.state();
@@ -79,5 +86,6 @@ void main() {
     expect((await MrPlayer.instance.load('/x')).error, 'unreadable');
     expect(await MrPlayer.instance.play(), isFalse);
     await MrPlayer.instance.seek(1);
+    await MrPlayer.instance.setDuration('/x', 1);
   });
 }

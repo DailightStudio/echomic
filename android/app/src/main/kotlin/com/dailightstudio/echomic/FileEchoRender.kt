@@ -66,6 +66,9 @@ internal object FileEchoRender {
 
     /** When maxSeconds cuts the file, the last part of the input fades out so the dry signal does not click. */
     const val CAP_FADE_MS = 30
+
+    /** Where [progress] stands when the input reaches the length its container gave. */
+    private const val CLAIM_SHARE = 0.9
     private const val STEM_MAX = 60
 
     /** OfflineFx handles mono and stereo; anything wider is averaged to mono. */
@@ -103,6 +106,22 @@ internal object FileEchoRender {
         }
     }
 
+    /**
+     * How far (0..1) the input is after [fed] frames, when its container says it holds [claim] frames (0 =
+     * unknown) and at most [cap] are taken. Only the cap is certain: the claim is an estimate, and the audio can
+     * go on long after it. So the claim is not the end of the scale. Up to it the progress is linear and stops
+     * short of the end ([CLAIM_SHARE], or the claim's share of the cap when that is more); past it the rest is
+     * spent evenly per doubling of the audio, which keeps moving however far the real end is and gets to 1 only
+     * at the cap. An input that ends before the cap is at 1 when it ends (the caller says so). Never goes back.
+     */
+    internal fun progress(fed: Long, claim: Long, cap: Long): Double {
+        val f = fed.coerceIn(0L, cap).toDouble()
+        if (claim <= 0 || claim >= cap) return f / cap
+        val atClaim = maxOf(CLAIM_SHARE, claim.toDouble() / cap)
+        if (f <= claim) return f / claim * atClaim
+        return atClaim + (1 - atClaim) * Math.log(f / claim) / Math.log(cap.toDouble() / claim)
+    }
+
     /** `echo_<name without extension>`: no path characters, at most [STEM_MAX] chars, `echo_audio` when empty. */
     fun outputStem(displayName: String?): String {
         var base = (displayName ?: "").substringAfterLast('/').substringAfterLast('\\')
@@ -124,8 +143,9 @@ internal object FileEchoRender {
      * `destDir/<stem>.wav` (unique name) after the sink finished. Whatever the outcome, [tmp] is gone unless it was
      * moved, and the source and the sink are released.
      *
-     * [onProgress] gets 0.0..0.99 whenever the whole percent changes (the `done` event is the 1.0).
+     * [onProgress] gets 0.0..0.99 whenever the whole percent of [progress] changes (the `done` event is the 1.0).
      * [hasSpace] is asked, once the format is known and before the temp file exists, whether the worst-case size
+     * (the cap: the container's length is no bound on what the decoder gives)
      * fits; no -> `no_space`. [diskFull] is asked when a write or the move fails: yes -> `no_space` instead of
      * `write_failed` (the sink only says "false", not why).
      */
@@ -158,15 +178,13 @@ internal object FileEchoRender {
             if (sr !in MIN_SAMPLE_RATE..MAX_SAMPLE_RATE || srcCh <= 0) return FileEchoOutcome("unreadable")
             val outCh = outChannels(srcCh)
             val capSeconds = clampSeconds(maxSeconds)
-            val dur = source.durationUs
-            val needSeconds = if (dur > 0) minOf(capSeconds.toLong(), (dur + 999_999L) / 1_000_000L).toInt() else capSeconds
-            if (!hasSpace(neededBytes(sr, outCh, needSeconds))) return FileEchoOutcome("no_space")
+            if (!hasSpace(neededBytes(sr, outCh, capSeconds))) return FileEchoOutcome("no_space")
             sink = openSink(tmp, sr, outCh) ?: return FileEchoOutcome("write_failed")
 
             val capFrames = capSeconds.toLong() * sr
-            // The container length (`dur`) is an estimate: decoded audio can be longer or shorter. It only sizes
-            // the progress; whether the cap CUTS the input is decided on the frames actually decoded (below).
-            var total = if (dur > 0) minOf(capFrames, dur * sr / 1_000_000L).coerceAtLeast(1L) else capFrames
+            // The container length is an estimate: decoded audio can be longer or shorter. It only shapes the
+            // progress; whether the cap CUTS the input is decided on the frames actually decoded (below).
+            val claim = source.durationUs * sr / 1_000_000L
             val fadeFrames = minOf(capFrames, sr.toLong() * CAP_FADE_MS / 1000).toInt()
             val holdFrom = capFrames - fadeFrames
             // The last [fadeFrames] frames before the cap are held back, not fed: only once the cap is reached
@@ -199,8 +217,7 @@ internal object FileEchoRender {
                     tailN += n - now
                 }
                 fed += n
-                if (fed > total) total = capFrames  // the container length was short: the cap is all that is known
-                val pct = (minOf(fed.toDouble() / total, 1.0) * 99).toInt()
+                val pct = (progress(fed, claim, capFrames) * 99).toInt()
                 if (pct > lastPct) {
                     lastPct = pct
                     onProgress(pct / 100.0)
@@ -208,6 +225,7 @@ internal object FileEchoRender {
             }
             if (fed == 0L) return FileEchoOutcome("unreadable")
             if (isCancelled()) return FileEchoOutcome("cancelled")
+            if (lastPct < 99) onProgress(0.99)  // the input ended before the cap: it is all in
             if (tailN > 0) {
                 // Audio after the cap (or a lookahead that failed) = the cap cuts the input: fade. Otherwise the
                 // file ended by itself at or before the cap and its end stays as it is.

@@ -10,7 +10,12 @@ import java.io.File
 /**
  * Dart-facing MR transport on the audio channel (plan_grow_109 M4), kept out of AudioEnginePlugin:
  * `mrSupported`, `mrLoad {path, durationMs?}`, `mrUnload`, `mrPlay`, `mrPause`, `mrSeek {ms}`,
- * `mrVolume {v}`, `mrState`. [emit] delivers an event on the plugin's event sink (main thread).
+ * `mrVolume {v}`, `mrState`, `mrDuration {path, ms}`. [emit] delivers an event on the plugin's event sink
+ * (main thread).
+ *
+ * The `durationMs` of the `mrLoad` reply is the container's, an estimate. The length is what a whole decode
+ * counts: Dart hands over the one of the peaks pass (`mrDuration`), or the transport played the file from its
+ * start to its end and says so (`{type: mr, durationMs}`), whichever is first.
  * Everything except the decode thread's callbacks runs on the main thread.
  */
 class MrController(
@@ -23,7 +28,11 @@ class MrController(
     private val main = Handler(Looper.getMainLooper())
     private val focus = MrFocus(context) { onFocusLoss() }
     private val state = MrPlayState()
-    private val transport = MrTransport(nat, { if (it == DEBUG_TONE) ToneSource() else PcmDecoder(it) }) { code ->
+    private val transport = MrTransport(
+        nat,
+        { if (it == DEBUG_TONE) ToneSource() else PcmDecoder(it) },
+        onDuration = { ms -> main.post { emit(mapOf("type" to "mr", "durationMs" to ms)) } },
+    ) { code ->
         main.post {
             focus.abandon()
             emit(mapOf("type" to "mr", "error" to code))
@@ -57,6 +66,17 @@ class MrController(
                 } else {
                     state.onSeek(nat.state(), nat.endCount())
                     transport.seek(ms)
+                    result.success(null)
+                }
+            }
+            "mrDuration" -> {
+                val path = call.argument<String>("path")
+                val ms = call.argument<Number>("ms")?.toLong()
+                if (path == null || ms == null) {
+                    result.error("bad_args", "path or ms missing", null)
+                } else {
+                    // The transport knows the loaded file by the canonical path [load] gave it.
+                    transport.setDuration(try { File(path).canonicalPath } catch (e: java.io.IOException) { path }, ms)
                     result.success(null)
                 }
             }

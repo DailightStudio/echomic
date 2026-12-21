@@ -37,7 +37,13 @@ interface MrNative {
  * thread sleeps on the queue (so a command wakes it at once; idle and not playing: a long sleep). The initial prefill is just the first
  * loop passes, and the load result is delivered right after the open, not after the prefill.
  *
- * Callbacks (`done`, [onError]) run on the decode thread; the caller marshals to its own thread.
+ * Length: the container's is an estimate (an MP3's Xing header can say twice, or less than, what the file
+ * holds, and the extractor's seek only maps time onto bytes from that same claim, so no seek can check it).
+ * The load answers with it at once, as provisional. The length is the number of frames decoded from the start
+ * to the end of the file, from whichever gets there first: the peaks pass ([setDuration]) or this thread
+ * ([onDuration]). [durationMs], and with it the seek clamp, is that value from then on.
+ *
+ * Callbacks (`done`, [onDuration], [onError]) run on the decode thread; the caller marshals to its own thread.
  *
  * Ownership: the native player is process wide and a stalled old thread can outlive its engine. Each
  * transport takes a generation when its thread starts; every native call is made under [LOCK] only
@@ -48,9 +54,10 @@ class MrTransport(
     private val nat: MrNative,
     private val open: (String) -> PcmSource,
     private val ringFrames: Int = RING_FRAMES,
+    private val onDuration: (ms: Long) -> Unit = {},
     private val onError: (code: String) -> Unit,
 ) {
-    /** [error] null on success; else `unreadable`, `unsupportedRate` or `closed`. */
+    /** [error] null on success; else `unreadable`, `unsupportedRate` or `closed`. [durationMs] is the container's. */
     class LoadResult(val error: String?, val durationMs: Long = 0, val sampleRate: Int = 0, val channels: Int = 0)
 
     private sealed interface Cmd
@@ -62,6 +69,7 @@ class MrTransport(
     ) : Cmd
     private class Unload(val done: () -> Unit) : Cmd
     private class Seek(val ms: Long) : Cmd
+    private class SetDuration(val path: String, val ms: Long) : Cmd
     private object Stop : Cmd
     private object Wake : Cmd
 
@@ -72,7 +80,7 @@ class MrTransport(
     @Volatile
     private var myGen = 0
 
-    /** Duration of the loaded file, 0 when none. Written by the decode thread. */
+    /** Duration of the loaded file (the container's until the decoded one is known), 0 when none. Written by the decode thread. */
     @Volatile
     var durationMs = 0L
         private set
@@ -89,6 +97,14 @@ class MrTransport(
 
     fun seek(ms: Long) {
         submit(Seek(ms))
+    }
+
+    /**
+     * The decoded length of [path], counted by a whole sequential decode elsewhere (the peaks pass). Ignored
+     * unless [path] is the file that is loaded when the decode thread gets to it.
+     */
+    fun setDuration(path: String, ms: Long) {
+        synchronized(this) { if (!closed && thread != null) queue.add(SetDuration(path, ms)) }
     }
 
     /** Wakes an idle decode thread (the ring was full and nothing was playing): call after play. */
@@ -156,6 +172,11 @@ class MrTransport(
     }
 
     private var source: PcmSource? = null
+    private var path: String? = null  // of [source]
+    // Frames read since the start of the file; -1 after a seek to anywhere else (the decoder's position is
+    // then only what the container's seek map says it is, so the count would not be a length).
+    private var counted = 0L
+    private var endKnown = false  // [durationMs] is a decoded length, no longer the container's
     private var eof = false
     private var backoff = false
     private var chunk = FloatArray(0)
@@ -259,6 +280,10 @@ class MrTransport(
                 cmd.done()
             }
             is Seek -> doSeek(cmd.ms)
+            is SetDuration -> if (source != null && cmd.path == path && cmd.ms > 0) {
+                endKnown = true
+                durationMs = cmd.ms
+            }
             Wake -> {}
             Stop -> {
                 closeSource()
@@ -286,20 +311,8 @@ class MrTransport(
             cmd.done(LoadResult("unreadable"))
             return
         }
-        var dur = if (src.durationUs > 0) src.durationUs / 1000 else cmd.hintMs
-        if (src.durationUs > 0) {
-            // The container length is an estimate (an MP3 whose Xing header overstates it): the card and the
-            // seek range take the end the decoder really has.
-            try {
-                dur = audioEndMs(src, dur)
-                src.seekTo(0)
-            } catch (e: Exception) {
-                src.close()
-                n.unload()
-                cmd.done(LoadResult("unreadable"))
-                return
-            }
-        }
+        // Provisional (see the class doc): nothing is decoded to answer the load.
+        val dur = if (src.durationUs > 0) src.durationUs / 1000 else cmd.hintMs
         val freeBefore = n.freeFrames()
         val rc = if (dur > 0) n.load(src.sampleRate, dur) else 2
         if (rc != 0) {
@@ -310,6 +323,9 @@ class MrTransport(
         }
         armGuard(freeBefore)
         source = src
+        path = cmd.path
+        counted = 0
+        endKnown = false
         eof = false
         backoff = false
         pendOff = 0
@@ -337,6 +353,7 @@ class MrTransport(
         pendOff = 0
         pendFrames = 0
         pushStalls = 0
+        counted = if (target == 0L) 0 else -1
         eof = false
     }
 
@@ -348,10 +365,18 @@ class MrTransport(
             if (pendFrames == 0) {
                 val got = src.read(chunk)
                 if (got <= 0) {
+                    // The whole file went through the decoder, start to end: that count is its length.
+                    if (counted > 0 && !endKnown) {
+                        endKnown = true
+                        val ms = counted * 1000 / src.sampleRate
+                        durationMs = ms
+                        if (current()) onDuration(ms)
+                    }
                     n.markEnd()
                     eof = true
                     return
                 }
+                if (counted >= 0) counted += got
                 pendOff = 0
                 pendFrames = got
             }
@@ -385,6 +410,7 @@ class MrTransport(
     private fun closeSource() {
         val s = source
         source = null
+        path = null
         pendOff = 0
         pendFrames = 0
         try { s?.close() } catch (e: Exception) { }
@@ -393,42 +419,6 @@ class MrTransport(
     companion object {
         const val CHUNK_FRAMES = 4096
 
-        /** Resolution of [audioEndMs]'s search. */
-        private const val END_RESOLUTION_MS = 20L
-
-        /**
-         * Where the audio of [src] really ends, given that the container says [claimedMs]: never above it. A
-         * seek to one chunk before the claimed end that still yields a full chunk confirms it (one seek); no
-         * audio there means the claim is too long, and a bisection finds the last position that decodes (to
-         * [END_RESOLUTION_MS], never past the true end). A read that throws is the caller's to handle.
-         * Leaves the decoder at an arbitrary position: seek it afterwards.
-         */
-        internal fun audioEndMs(src: PcmSource, claimedMs: Long): Long {
-            val rate = src.sampleRate
-            if (rate <= 0 || claimedMs <= 0) return claimedMs
-            val buf = FloatArray(CHUNK_FRAMES * src.channels)
-            fun ms(frames: Int) = frames * 1000L / rate
-            // Frames decoded at [at] (0 = nothing there).
-            fun readAt(at: Long): Int {
-                src.seekTo(at * 1000)
-                return src.read(buf)
-            }
-            val probe = maxOf(0L, claimedMs - ms(CHUNK_FRAMES))
-            val first = readAt(probe)
-            if (first > 0) return minOf(claimedMs, probe + ms(first))
-            var lo = 0L  // decodes (or is the start)
-            var hi = probe  // nothing here
-            while (hi - lo > END_RESOLUTION_MS) {
-                val mid = lo + (hi - lo) / 2
-                val got = readAt(mid)
-                when {
-                    got == 0 -> hi = mid
-                    got < CHUNK_FRAMES -> return mid + ms(got)
-                    else -> lo = minOf(mid + ms(got), hi)
-                }
-            }
-            return lo
-        }
         internal const val STATE_PLAYING = 2
 
         /**

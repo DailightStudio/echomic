@@ -190,6 +190,56 @@ class FileEchoRenderTest {
         assertTrue(p.isNotEmpty() && p.all { it < 1.0 })
     }
 
+    // Round 5, finding 5: container 2 s, decoder 120 s, cap 120 s. The progress ran up over the first 2 s, then
+    // the total became the cap and nothing was reported for a minute and a half.
+    @Test fun progressKeepsMovingWhenTheAudioGoesOnPastTheContainerLength() {
+        val sr = 8000
+        val at = mutableListOf<Int>()  // frames read when each progress was reported
+        val p = mutableListOf<Double>()
+        val src = FakeSource(120 * sr, channels = 1, claimedFrames = 2 * sr)
+        val out = FileEchoRender.render(
+            openSource = { src },
+            openSink = { t, r, ch -> FakeSink(t, r, ch) },
+            tmp = tmp, destDir = dest, stem = "echo_song", maxSeconds = 120, isCancelled = { false },
+            onProgress = { p += it; at += src.given },
+        )
+        assertEquals("done", out.code)
+        assertEquals(p.sorted(), p)
+        assertEquals(p.distinct(), p)
+        assertTrue(p.all { it in 0.0..0.99 })
+        assertEquals(0.99, p.last(), 1e-9)
+        assertEquals(120 * sr, at.last())  // the top only with the last frame
+        // never silent for long: no stretch without a report is half of the render
+        val gaps = (listOf(0) + at).zipWithNext { a, b -> b - a }
+        assertTrue("longest stretch without progress: ${gaps.max()} frames, $at", gaps.max() < 60 * sr)
+        assertTrue("reports after the claim: $at", at.count { it > 4 * sr && it < 100 * sr } >= 5)
+    }
+
+    @Test fun progressRuleNeverGoesBackAndReachesTheEndOnlyAtTheCap() {
+        val cap = 600L * 44100
+        for (claim in listOf(0L, 1L, 44100L, 10L * 44100, 58L * 44100, cap - 1, cap, 2 * cap)) {
+            var last = -1.0
+            var fed = 0L
+            while (fed < cap) {
+                val v = FileEchoRender.progress(fed, claim, cap)
+                assertTrue("claim $claim fed $fed: $v after $last", v > last)
+                assertTrue("claim $claim fed $fed: $v", v < 1.0)
+                last = v
+                fed += 4096
+            }
+            assertEquals(1.0, FileEchoRender.progress(cap, claim, cap), 1e-12)
+            assertEquals(1.0, FileEchoRender.progress(cap + 5, claim, cap), 1e-12)
+        }
+        // An input as long as its container says moves in a straight line, and is not at the end before the cap.
+        assertEquals(0.45, FileEchoRender.progress(5, 10, 1000), 1e-12)
+        assertEquals(0.9, FileEchoRender.progress(10, 10, 1000), 1e-12)
+        // Past the claim: the same step for every doubling.
+        val a = FileEchoRender.progress(20, 10, 1000) - FileEchoRender.progress(10, 10, 1000)
+        val b = FileEchoRender.progress(400, 10, 1000) - FileEchoRender.progress(200, 10, 1000)
+        assertTrue(a > 0.01)
+        assertEquals(a, b, 1e-12)
+    }
+
     @Test fun cancelDeletesTempAndCreatesNothing() {
         var reads = 0
         val src = FakeSource(1_000_000, onRead = { reads++ })
@@ -399,16 +449,19 @@ class FileEchoRenderTest {
         val src = FakeSource(10_000, sampleRate = 48_000, channels = 2)
         val out = run(src, maxSeconds = 600, sinks = sinks, hasSpace = { asked = it; false })
         assertEquals("no_space", out.code)
-        // 10_000 frames at 48 kHz is under 1 s of input: 1 s + the 8 s tail, stereo, 16 bit.
-        assertEquals(48_000L * 2 * 2 * (1 + 8), asked)
+        // The cap + the 8 s tail, stereo, 16 bit: the container's "under 1 s" is no bound on what gets written
+        // (round 5, finding 6: the claim was asked for, and a file that decodes longer could fill the disk).
+        assertEquals(48_000L * 2 * 2 * (600 + 8), asked)
         assertTrue(sinks.isEmpty() && src.closed)
         assertFalse(tmp.exists())
         assertEquals(emptyList<String>(), dest.list()?.toList() ?: emptyList<String>())
     }
 
-    @Test fun neededBytesUsesTheCapWhenTheDurationIsUnknownOrLonger() {
+    @Test fun neededBytesUsesTheCapWhateverTheContainerSays() {
         var asked = -1L
         run(FakeSource(1000, reportDuration = false, channels = 2), maxSeconds = 100, hasSpace = { asked = it; true })
+        assertEquals(8000L * 2 * 2 * (100 + 8), asked)
+        run(FakeSource(8000 * 66, channels = 2, claimedFrames = 8000 * 10), maxSeconds = 100, hasSpace = { asked = it; true })
         assertEquals(8000L * 2 * 2 * (100 + 8), asked)
         run(FakeSource(8000 * 200, channels = 6), maxSeconds = 100, hasSpace = { asked = it; true })
         assertEquals(8000L * 1 * 2 * (100 + 8), asked)  // 6 channels are written as mono

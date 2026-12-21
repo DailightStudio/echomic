@@ -175,6 +175,15 @@ class MrImportPlugin :
                 }
             }
             "list" -> runOn(meta, result) { listFiles() }
+            "setDuration" -> {
+                val file = call.argument<String>("file")
+                val ms = call.argument<Number>("durationMs")?.toLong()
+                if (file == null || ms == null) {
+                    result.error("bad_args", "file and durationMs required", null)
+                } else {
+                    runOn(meta, result) { setDuration(file, ms) }
+                }
+            }
             "delete" -> {
                 val file = call.argument<String>("file")
                 if (file == null) {
@@ -549,7 +558,10 @@ class MrImportPlugin :
             null
         }
 
-    /** Duration in ms when [f] has an audio track the platform can open, else null. */
+    /**
+     * Duration in ms when [f] has an audio track the platform can open, else null. It is what the container
+     * says, an estimate that only stands until the file has been decoded once ([setDuration]).
+     */
     private fun probe(f: File): Long? {
         val ex = MediaExtractor()
         try {
@@ -623,6 +635,19 @@ class MrImportPlugin :
             )
         }
         return out
+    }
+
+    /**
+     * Stores the decoded length of [path] (a direct child of `mr/`) in its sidecar, in place of the container's
+     * estimate the import wrote; the title stays.
+     */
+    private fun setDuration(path: String, durationMs: Long): Boolean {
+        val f = File(path).canonicalFile
+        val dir = mrDir().canonicalFile
+        if (durationMs <= 0 || f.parentFile != dir || !isMedia(f)) return false
+        val sidecar = File(dir, f.nameWithoutExtension + ".json")
+        val side = readSidecar(sidecar) ?: return false
+        return writeSidecar(sidecar, side.optString("title", ""), durationMs)
     }
 
     /** Deletes [path] (and its sidecar) only when it is a direct child of `mr/`. */

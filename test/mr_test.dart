@@ -473,6 +473,105 @@ void main() {
         c.dispose();
       });
 
+      // Waveform round 5: the container's length is an estimate (an MP3's Xing header can say twice, or less
+      // than, what the file holds). The length is the frames decoded, from the peaks pass or from the player.
+      group('the decoded length is the length', () {
+        List<Object?> told(List<MethodCall> calls, String m) =>
+            [for (final c in calls.where((c) => c.method == m)) c.arguments];
+
+        test('whole peaks replace the container length everywhere', () async {
+          mrLoadReply = () async => {'durationMs': 52244};
+          peaksReply = (_) async => {...reply(), 'durationMs': 26122};
+          nativeFiles = [_file('a.mp3', durationMs: 52244)];
+          final c = MrController(peaks: PeaksClient())..onMessage = (_) {};
+          await c.init();
+          final slow = Completer<Object?>();
+          final answer = peaksReply;
+          peaksReply = (call) async {
+            await slow.future;
+            return answer(call);
+          };
+          await c.load(c.library.items.single);
+          await settle();
+          expect(c.durationMs, 52244, reason: 'provisional until decoded');
+          slow.complete(null);
+          await settle();
+          await settle();
+          expect(c.durationMs, 26122);
+          expect(c.peaksDurationMs, 26122);
+          expect(c.library.items.single.durationMs, 26122);
+          expect(told(audioCalls, 'mrDuration'), [
+            {'path': '/mr/a.mp3', 'ms': 26122}
+          ]);
+          expect(told(importCalls, 'setDuration'), [
+            {'file': '/mr/a.mp3', 'durationMs': 26122}
+          ]);
+          await c.seek(40000);
+          expect(told(audioCalls, 'mrSeek').last, {'ms': 26122});
+          final again = MrLibrary();
+          await again.load();
+          expect(again.items.single.durationMs, 26122);
+          c.dispose();
+        });
+
+        test('a container that says less is corrected upwards', () async {
+          mrLoadReply = () async => {'durationMs': 58000};
+          peaksReply = (_) async => {...reply(), 'durationMs': 66063};
+          final c = MrController(peaks: PeaksClient())..onMessage = (_) {};
+          await c.init();
+          await c.load(_item('a.mp3'));
+          await settle();
+          expect(c.durationMs, 66063);
+          await c.seek(62000);
+          expect(told(audioCalls, 'mrSeek').last, {'ms': 62000});
+          c.dispose();
+        });
+
+        test('a decode that stopped early is not a length', () async {
+          peaksReply =
+              (_) async => {...reply(), 'durationMs': 20000, 'complete': false};
+          nativeFiles = [_file('a.mp3', durationMs: 90000)];
+          final c = MrController(peaks: PeaksClient())..onMessage = (_) {};
+          await c.init();
+          await c.load(c.library.items.single);
+          await settle();
+          expect(c.peaksDurationMs, 20000);
+          expect(c.durationMs, 90000);
+          expect(c.library.items.single.durationMs, 90000);
+          expect(told(audioCalls, 'mrDuration'), isEmpty);
+          expect(told(importCalls, 'setDuration'), isEmpty);
+          c.dispose();
+        });
+
+        test('the length the player found at the end of the file is taken',
+            () async {
+          nativeFiles = [_file('a.mp3', durationMs: 90000)];
+          final c = MrController(peaks: PeaksClient())..onMessage = (_) {};
+          await c.init();
+          c.onMrEvent({'type': 'mr', 'durationMs': 66000});
+          expect(c.durationMs, 0, reason: 'nothing is loaded');
+          await c.load(c.library.items.single);
+          await settle();
+          expect(c.durationMs, 90000);
+          var notified = 0;
+          c.addListener(() => notified++);
+          c.onMrEvent({'type': 'mr', 'durationMs': 66000});
+          await settle();
+          expect(c.durationMs, 66000);
+          expect(notified, 1);
+          expect(c.state, MrPlayState.paused);
+          expect(c.library.items.single.durationMs, 66000);
+          expect(told(importCalls, 'setDuration'), [
+            {'file': '/mr/a.mp3', 'durationMs': 66000}
+          ]);
+          // the same length again (the peaks pass after it) stores nothing twice
+          c.onMrEvent({'type': 'mr', 'durationMs': 66000});
+          await settle();
+          expect(told(importCalls, 'setDuration'), hasLength(1));
+          c.dispose();
+        });
+      });
+
       test('a committed delete forgets the memory copy', () async {
         peaksReply = (_) async => reply();
         nativeFiles = [_file('a.mp3'), _file('b.mp3', title: 'Other')];
@@ -1527,12 +1626,32 @@ void main() {
         expect(ms, closeTo(90000 * 0.75, 90000 * 0.03));
       });
 
-      testWidgets('bars are scaled when the decoded length is shorter',
+      testWidgets(
+          'whole peaks give the song its length: slider and bars span it',
+          (tester) async {
+        peaksReply = (_) async => {
+              'peaks': Uint8List.fromList(List.filled(kPeakCount, 100)),
+              'durationMs': 72000, // the container said 90000 ms
+              'cached': false,
+            };
+        nativeFiles = [_file('a.mp3')];
+        await pumpHome(tester);
+        await loadFromRecent(tester);
+        final p =
+            tester.widget<CustomPaint>(painter()).painter! as WaveformPainter;
+        expect(p.span, 1);
+        expect(seekSlider(), findsNothing);
+        expect(find.byWidgetPredicate((w) => w is Slider && w.max == 72000),
+            findsOneWidget);
+      });
+
+      testWidgets('bars are scaled when the decode stopped early',
           (tester) async {
         peaksReply = (_) async => {
               'peaks': Uint8List.fromList(List.filled(kPeakCount, 100)),
               'durationMs': 72000, // the card's song is 90000 ms
               'cached': false,
+              'complete': false,
             };
         nativeFiles = [_file('a.mp3')];
         await pumpHome(tester);
@@ -1542,12 +1661,14 @@ void main() {
         expect(p.span, closeTo(0.8, 1e-9));
       });
 
-      testWidgets('bars show only the first part when the audio is longer',
+      testWidgets(
+          'bars show only the first part when a partial decode is longer',
           (tester) async {
         peaksReply = (_) async => {
               'peaks': Uint8List.fromList(List.filled(kPeakCount, 100)),
               'durationMs': 108000, // the card's song is 90000 ms
               'cached': false,
+              'complete': false,
             };
         nativeFiles = [_file('a.mp3')];
         await pumpHome(tester);
@@ -1557,23 +1678,24 @@ void main() {
         expect(p.span, closeTo(1.2, 1e-9));
       });
 
-      // Peaks whose length is nowhere near the track's cannot be mapped to it (they were clamped to a
-      // span of 20 and drawn against the wrong time): no waveform, the plain slider.
+      // Partial peaks whose length is nowhere near the track's cannot be mapped to it (they were clamped to
+      // a span of 20 and drawn against the wrong time): no waveform, the plain slider.
       for (final ms in [90000 * 21, 4000]) {
-        testWidgets('peaks $ms ms long for the 90 s song keep the plain slider',
+        testWidgets(
+            'partial peaks $ms ms long for the 90 s song keep the plain slider',
             (tester) async {
           peaksReply = (_) async => {
                 'peaks': Uint8List.fromList(List.filled(kPeakCount, 100)),
                 'durationMs': ms,
                 'cached': false,
+                'complete': false,
               };
           nativeFiles = [_file('a.mp3')];
           await pumpHome(tester);
           await loadFromRecent(tester);
           expect(painter(), findsNothing);
           expect(seekSlider(), findsOneWidget);
-          expect(
-              tester.getSize(find.bySemanticsLabel('재생 위치')).height, 48);
+          expect(tester.getSize(find.bySemanticsLabel('재생 위치')).height, 48);
         });
       }
 

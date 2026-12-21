@@ -123,6 +123,19 @@ void main() {
     expect(l.single.durationMs, 180000);
   });
 
+  test('setDuration sends the file and its decoded length', () async {
+    final calls = <MethodCall>[];
+    mock((c) async {
+      calls.add(c);
+      return true;
+    });
+    expect(await MrImport.instance.setDuration('/x/a.mp3', 26122), isTrue);
+    expect(calls.single.method, 'setDuration');
+    expect(calls.single.arguments, {'file': '/x/a.mp3', 'durationMs': 26122});
+    mock((c) async => throw PlatformException(code: 'bad_args'));
+    expect(await MrImport.instance.setDuration('/x/a.mp3', 1), isFalse);
+  });
+
   test('events is one cached stream', () {
     expect(
         identical(MrImport.instance.events, MrImport.instance.events), isTrue);
@@ -135,6 +148,7 @@ void main() {
     expect((await MrImport.instance.deviceSongs()).granted, isFalse);
     expect(await MrImport.instance.list(), isNull);
     expect(await MrImport.instance.delete('/x'), isFalse);
+    expect(await MrImport.instance.setDuration('/x', 1), isFalse);
     await MrImport.instance.cancelImport();
   });
 

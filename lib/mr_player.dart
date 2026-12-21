@@ -30,7 +30,8 @@ class MrPlayerState {
 /// Thin client for the in-engine MR transport (Android `MrController`; iOS arrives with M6).
 /// Load only files imported through [MrImport] and only while not recording. Play needs a running
 /// engine session. Live position / state arrive as `mrPos` / `mrState` in the engine `level`
-/// events and as `{type: mr, ...}` events (focus loss, decoder error, unsupported rate).
+/// events and as `{type: mr, ...}` events (focus loss, decoder error, unsupported rate, and
+/// `durationMs`: the decoded length, once the player got to the end of the file).
 ///
 /// No call throws: a missing plugin maps to the "unsupported" value, any other native failure to
 /// the "failed" value (`unreadable`, false, empty state).
@@ -59,7 +60,8 @@ class MrPlayer {
       failed: false);
 
   /// Decodes [path] (a file under the app's `mr/` directory) and loads it paused at 0.
-  /// [durationMs] is only a fallback for containers that carry no duration.
+  /// [durationMs] is only a fallback for containers that carry no duration. The answer's length is the
+  /// container's, an estimate: the decoded one follows ([setDuration], or the `durationMs` event).
   Future<MrLoadResult> load(String path, {int? durationMs}) => _guard(() async {
         final raw = await _channel.invokeMethod<Map>('mrLoad', {
           'path': path,
@@ -90,6 +92,13 @@ class MrPlayer {
 
   Future<void> seek(int ms) => _guard<void>(
       () => _channel.invokeMethod<void>('mrSeek', {'ms': ms < 0 ? 0 : ms}),
+      unsupported: null,
+      failed: null);
+
+  /// Tells the player the decoded length of [path] (counted by the peaks pass): its seek limit and its
+  /// state use it from then on. Ignored unless [path] is the loaded file.
+  Future<void> setDuration(String path, int ms) => _guard<void>(
+      () => _channel.invokeMethod<void>('mrDuration', {'path': path, 'ms': ms}),
       unsupported: null,
       failed: null);
 

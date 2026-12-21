@@ -87,10 +87,10 @@ class MrItem {
   final int lastUsedAt;
   final int bytes;
 
-  MrItem copyWith({String? file, int? lastUsedAt}) => MrItem(
+  MrItem copyWith({String? file, int? lastUsedAt, int? durationMs}) => MrItem(
         file: file ?? this.file,
         title: title,
-        durationMs: durationMs,
+        durationMs: durationMs ?? this.durationMs,
         addedAt: addedAt,
         lastUsedAt: lastUsedAt ?? this.lastUsedAt,
         bytes: bytes,
@@ -229,6 +229,15 @@ class MrLibrary {
     _items[i] = _items[i].copyWith(lastUsedAt: _nowMs);
     _sort();
     await _save();
+  }
+
+  /// Replaces the length the import stored (the container's estimate) with the decoded one. True if it changed.
+  Future<bool> setDuration(String file, int ms) async {
+    final i = _items.indexWhere((e) => e.file == file);
+    if (i < 0 || ms <= 0 || _items[i].durationMs == ms) return false;
+    _items[i] = _items[i].copyWith(durationMs: ms);
+    await _save();
+    return true;
   }
 
   Future<void> remove(String file) async {
@@ -413,10 +422,17 @@ class MrController extends ChangeNotifier {
   }
 
   /// `{type: mr, ...}`: focus loss pauses, a decoder error or an unsupported
-  /// rate leaves the file loaded but unplayable.
+  /// rate leaves the file loaded but unplayable, `durationMs` is the length of
+  /// the loaded file now that the player decoded it to its end.
   void onMrEvent(Map<String, dynamic> e) {
     final err = e['error'] as String?;
-    if (err != null) {
+    final ms = (e['durationMs'] as num?)?.toInt() ?? 0;
+    if (ms > 0) {
+      final l = loaded;
+      if (l == null) return;
+      _setLength(l, ms);
+      notifyListeners();
+    } else if (err != null) {
       if (loaded == null) return;
       state = MrPlayState.error;
       notifyListeners();
@@ -495,7 +511,25 @@ class MrController extends ChangeNotifier {
     if (p == null || _disposed || !identical(loaded, item)) return;
     peaks = p.values;
     peaksDurationMs = p.durationMs;
+    // A whole decode counted the frames: that is the length (a partial one only got so far).
+    if (p.complete && p.durationMs > 0) {
+      _setLength(item, p.durationMs);
+      unawaited(_player.setDuration(item.file, p.durationMs));
+    }
     notifyListeners();
+  }
+
+  /// The length of [item], the loaded song, counted from its decoded audio (by the peaks pass, or by the player
+  /// reaching the end). What the import stored and what the load answered is the container's estimate, which
+  /// can be twice or a fraction of the audio: this replaces it on the card, in the list and in the import's
+  /// sidecar, so that there is one length.
+  void _setLength(MrItem item, int ms) {
+    durationMs = ms;
+    unawaited(() async {
+      if (await library.setDuration(item.file, ms)) {
+        await _import.setDuration(item.file, ms);
+      }
+    }());
   }
 
   Future<void> close() async {

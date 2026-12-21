@@ -206,6 +206,13 @@ class MrImport {
         return ok ?? false;
       }, unsupported: false, failed: false);
 
+  /// Stores the decoded length of [file] in place of the container's estimate the import stored.
+  Future<bool> setDuration(String file, int durationMs) => _guard(() async {
+        final ok = await _channel.invokeMethod<bool>(
+            'setDuration', {'file': file, 'durationMs': durationMs});
+        return ok ?? false;
+      }, unsupported: false, failed: false);
+
   Future<T> _guard<T>(
     Future<T> Function() body, {
     required T unsupported,
