@@ -253,6 +253,8 @@ final class AudioEngine: NSObject {
     // A write failure the tap saw ("no_space" / "error"); stopRecording reports it even if the user's
     // stop (which bumps recToken and so drops the tap's own hand-off) got there first. Guarded by recLock.
     private var recFailReason: String?
+    // Next time (ProcessInfo.systemUptime) the tap may look at the free space; guarded by recLock.
+    private var recNextSpaceCheck: TimeInterval = 0
     private var recTapNode: AVAudioNode?
     // Recording mix (MR present at record start): scratch for the tap thread, all guarded by recLock.
     private var recMixBuf: UnsafeMutablePointer<Float>?
@@ -590,6 +592,7 @@ final class AudioEngine: NSObject {
         recToken += 1
         let token = recToken
         recFailReason = nil
+        recNextSpaceCheck = ProcessInfo.processInfo.systemUptime + Self.spaceCheckInterval
         recFile = recordFile
         recFrames = 0
         recSampleRate = fmt.sampleRate
@@ -630,6 +633,7 @@ final class AudioEngine: NSObject {
     /// the main thread on cap or write error.
     private func writeTapBuffer(_ buffer: AVAudioPCMBuffer, when: AVAudioTime, token: Int) {
         var stopReason: String?
+        var spaceURL: URL?  // set when the once-a-second free-space look is due
         recLock.lock()
         if token == recToken, let file = recFile {
             do {
@@ -641,9 +645,23 @@ final class AudioEngine: NSObject {
                 stopReason = Self.isOutOfSpace(error, url: file.url) ? "no_space" : "error"
                 recFailReason = stopReason
             }
-            if stopReason != nil { recFile = nil }  // releasing closes the file
+            if stopReason != nil {
+                recFile = nil  // releasing closes the file
+            } else {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now >= recNextSpaceCheck {
+                    recNextSpaceCheck = now + Self.spaceCheckInterval
+                    spaceURL = file.url
+                }
+            }
         }
         recLock.unlock()
+        // Free space, off the lock (a file system call). Low: stop and keep the take (a clean save, not a
+        // failure); the main-thread stop below closes the file and finalizes it as usual.
+        if stopReason == nil, let url = spaceURL,
+           Self.isLowOnSpace(free: Self.freeBytes(url), min: AudioEnginePlugin.stopFreeBytes) {
+            stopReason = "low_space"
+        }
         if let reason = stopReason {
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
@@ -653,6 +671,21 @@ final class AudioEngine: NSObject {
                 if current { self.stopRecording(reason: reason) }
             }
         }
+    }
+
+    /// How often a running recording looks at the free space (tap thread, never the render thread).
+    private static let spaceCheckInterval: TimeInterval = 1
+
+    /// Free bytes on the volume holding `url`; nil when it cannot be read.
+    private static func freeBytes(_ url: URL) -> Int64? {
+        (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+            .volumeAvailableCapacityForImportantUsage
+    }
+
+    /// A reading below `min` is low; an unreadable one (nil) says nothing.
+    static func isLowOnSpace(free: Int64?, min: Int64) -> Bool {
+        guard let free = free else { return false }
+        return free < min
     }
 
     /// True if the file at `path` opens as audio and has at least one frame.

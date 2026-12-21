@@ -6,7 +6,11 @@ import java.io.File
 
 /** The recordings directory rules shared by live recording ([AudioEnginePlugin]) and file echo ([FileEchoPlugin]). */
 internal object RecordingFiles {
+    /** A recording (or file echo) is not started with less than this free. */
     const val MIN_FREE_BYTES = 200L * 1024 * 1024
+
+    /** A running recording stops and is saved when the free space drops below this (checked by the native writer). */
+    const val STOP_FREE_BYTES = 20L * 1024 * 1024
 
     fun dir(context: Context): File = File(context.filesDir, "recordings").apply { mkdirs() }
 

@@ -244,6 +244,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     reason: reason, failure: failed ? reason : null);
               }
               if (reason == kMrFreeCapReason) _mrFreeCapNotice();
+              if (reason == _kLowSpaceReason) _lowSpaceNotice();
             }
             _mrCapStop = false;
             if (rec && !_recording) {
@@ -740,6 +741,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           label: '프리미엄',
           onPressed: () => requirePremium(context, 'mr_rec'),
         ),
+      ));
+  }
+
+  /// Native stopped the take because the free space fell below its limit: a normal save, told as such.
+  void _lowSpaceNotice() {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(const SnackBar(
+        content: Text(kLowSpaceMessage),
+        duration: Duration(seconds: 6),
       ));
   }
 
@@ -2212,6 +2223,14 @@ class _MicLivePillState extends State<_MicLivePill>
   }
 }
 
+/// Stop reason of a take ended by native because the volume ran low on space (not a failure: the file is
+/// complete and kept). The limit lives in native code (`RecordingFiles.STOP_FREE_BYTES`, `stopFreeBytes`).
+const String _kLowSpaceReason = 'low_space';
+
+/// What the user is told when a take was ended and saved because the space ran low.
+@visibleForTesting
+const String kLowSpaceMessage = '저장 공간이 부족해 여기까지 저장했어요';
+
 /// A take cut short by a write error shorter than this is deleted, not offered.
 const int _kMinKeptTakeMs = 1000;
 
@@ -2290,6 +2309,7 @@ class _SavedCard extends StatelessWidget {
                               : switch (take.reason) {
                                   'cap' => '최대 시간에 도달해 저장했어요',
                                   kMrFreeCapReason => kMrFreeCapMessage,
+                                  _kLowSpaceReason => kLowSpaceMessage,
                                   _ => '이 기기에만 저장됐어요',
                                 },
                       style:

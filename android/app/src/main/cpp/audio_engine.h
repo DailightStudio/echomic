@@ -64,8 +64,9 @@ public:
     void setAutotuneHold(bool on)            { tuner_.setHold(on); }
     void setPitchMonitor(bool on)            { tuner_.setMonitor(on); }
     // Records the post-limiter output to a WAV at `path`. Ends on
-    // stopRecording(), maxSeconds, or any closeStreams() (reason "engine").
-    bool startRecording(const char *path, int maxSeconds);
+    // stopRecording(), maxSeconds, free space below minFreeBytes (reason "low_space"; 0 = never),
+    // or any closeStreams() (reason "engine").
+    bool startRecording(const char *path, int maxSeconds, int64_t minFreeBytes);
     void stopRecording(const char *reason);
     bool isRecording() const              { return recorder_.isRecording(); }
     int64_t recordingDurationMs() const   { return recorder_.durationMs(); }

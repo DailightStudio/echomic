@@ -223,12 +223,12 @@ bool AudioEngine::openStreams() {
     return true;
 }
 
-bool AudioEngine::startRecording(const char *path, int maxSeconds) {
+bool AudioEngine::startRecording(const char *path, int maxSeconds, int64_t minFreeBytes) {
     std::lock_guard<std::mutex> lock(lifecycleLock_);
     // running_ stays true through a reconnect (onErrorAfterClose) while the streams are gone: a
     // recording started then would begin before the reopen sets D, and the reopen would move D under it.
     if (!running_.load() || !inputStream_ || !outputStream_) return false;
-    return recorder_.start(path, sampleRate_, channelCount_, maxSeconds);
+    return recorder_.start(path, sampleRate_, channelCount_, maxSeconds, minFreeBytes);
 }
 
 void AudioEngine::stopRecording(const char *reason) {

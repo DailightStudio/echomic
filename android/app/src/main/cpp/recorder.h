@@ -8,9 +8,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <sys/statvfs.h>
 #include <thread>
 
 // Records the final (post-limiter) output to a 16-bit PCM WAV file.
@@ -23,11 +25,16 @@
 // engine calls them under its lifecycleLock_).
 //
 // Stop reasons: whatever stop() is given ("user"/"engine"), "cap" when
-// maxSeconds is reached, "no_space" when a write fails with ENOSPC/EDQUOT (disk
+// maxSeconds is reached, "low_space" (see below), "no_space" when a write fails with ENOSPC/EDQUOT (disk
 // full), "error" for any other write failure. A failure (no_space/error) found while the
 // writer finishes (final drain, header patch, close) overrides user/cap/engine; the first
 // failure stays. A take whose header could not be patched or whose file could not be
 // closed is invalid: it is deleted and reports 0 ms.
+//
+// Low space: when start() is given minFreeBytes > 0, the writer thread (never the audio
+// thread) asks the free space of the volume holding the file about once a second; below
+// minFreeBytes it ends the run with "low_space" and finalizes normally. That is a clean save
+// (valid file, kept), not a failure: the no_space/error paths above stay the last safety net.
 class Recorder {
 public:
     Recorder() : ring_(new float[kRingSize]) {}
@@ -39,10 +46,24 @@ public:
         return err == ENOSPC || err == EDQUOT ? "no_space" : "error";
     }
 
+    // Free bytes on the volume holding `path`; negative when unknown (then nothing is stopped).
+    using FreeBytesFn = std::function<int64_t(const std::string &path)>;
+
+    static int64_t statvfsFreeBytes(const std::string &path) {
+        struct statvfs s;
+        if (statvfs(path.c_str(), &s) != 0) return -1;
+        return static_cast<int64_t>(s.f_bavail) * static_cast<int64_t>(s.f_frsize);
+    }
+
+    // Tests: replace the free-space reading / its interval. Control thread, while not recording.
+    void setFreeBytesFn(FreeBytesFn fn) { freeBytes_ = std::move(fn); }
+    void setSpaceCheckInterval(std::chrono::milliseconds d) { spaceCheckInterval_ = d; }
+
     Recorder(const Recorder &) = delete;
     Recorder &operator=(const Recorder &) = delete;
 
-    bool start(const char *path, int sampleRate, int channels, int maxSeconds) {
+    bool start(const char *path, int sampleRate, int channels, int maxSeconds,
+               int64_t minFreeBytes = 0) {
         if (active_.load() || !path || sampleRate <= 0 || channels <= 0 || maxSeconds <= 0)
             return false;
         if (writer_.joinable()) writer_.join();  // previous run ended itself (cap/error)
@@ -72,6 +93,8 @@ public:
         sampleRate_ = sampleRate;
         channels_ = channels;
         maxSamples_ = static_cast<int64_t>(maxSeconds) * sampleRate * channels;
+        minFreeBytes_ = minFreeBytes;
+        spacePath_ = path;
         samplesWritten_.store(0);
         failReason_ = "error";
         overruns_.store(0);
@@ -183,10 +206,19 @@ private:
 
     void writerLoop() {
         bool ok = true;
+        auto nextSpaceCheck = std::chrono::steady_clock::now() + spaceCheckInterval_;
         while (active_.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             if (!drain()) { ok = false; fail(failReason_); break; }
             if (samplesWritten_.load() >= maxSamples_) { end("cap"); break; }
+            if (minFreeBytes_ > 0) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= nextSpaceCheck) {
+                    nextSpaceCheck = now + spaceCheckInterval_;
+                    const int64_t free = freeBytes_(spacePath_);
+                    if (free >= 0 && free < minFreeBytes_) { end("low_space"); break; }
+                }
+            }
         }
         // Whatever arrived before active_ flipped; a failure here overrides user/cap.
         if (ok && !drain()) fail(failReason_);
@@ -246,6 +278,10 @@ private:
     int channels_ = 0;
     int64_t maxSamples_ = 0;
     const char *failReason_ = "error";  // writer thread only: reason for a failed write
+    int64_t minFreeBytes_ = 0;          // 0: no low-space stop
+    std::string spacePath_;             // set before the writer starts, read by it only
+    FreeBytesFn freeBytes_ = &Recorder::statvfsFreeBytes;
+    std::chrono::milliseconds spaceCheckInterval_{1000};
 
     std::mutex infoLock_;
     std::string path_;

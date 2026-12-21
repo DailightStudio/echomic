@@ -230,7 +230,7 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
                 val stem = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                 // 1 s resolution + native "wb" truncation: never reuse a name.
                 val path = RecordingFiles.uniqueFile(dir, stem).absolutePath
-                val ok = nativeStartRecording(path, MAX_RECORD_SECONDS)
+                val ok = nativeStartRecording(path, MAX_RECORD_SECONDS, RecordingFiles.STOP_FREE_BYTES)
                 if (ok) lastRecordingPath = path
                 result.success(ok)
             }
@@ -480,7 +480,7 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
     private external fun nativeSetPitchMonitor(on: Boolean)
     private external fun nativeGetPitchHz(): Float
     private external fun nativeIsSpeakerAecActive(): Boolean
-    private external fun nativeStartRecording(path: String, maxSeconds: Int): Boolean
+    private external fun nativeStartRecording(path: String, maxSeconds: Int, minFreeBytes: Long): Boolean
     private external fun nativeStopRecording()
     private external fun nativeIsRecording(): Boolean
     private external fun nativeRecordingDurationMs(): Long

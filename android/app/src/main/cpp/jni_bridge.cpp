@@ -178,11 +178,12 @@ Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeIsSpeakerAecActive(
 
 JNIEXPORT jboolean JNICALL
 Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeStartRecording(
-    JNIEnv *env, jobject /*thiz*/, jstring path, jint maxSeconds) {
+    JNIEnv *env, jobject /*thiz*/, jstring path, jint maxSeconds, jlong minFreeBytes) {
     if (!gEngine || !path) return JNI_FALSE;
     const char *cPath = env->GetStringUTFChars(path, nullptr);
     if (!cPath) return JNI_FALSE;
-    const bool ok = gEngine->startRecording(cPath, static_cast<int>(maxSeconds));
+    const bool ok = gEngine->startRecording(cPath, static_cast<int>(maxSeconds),
+                                             static_cast<int64_t>(minFreeBytes));
     env->ReleaseStringUTFChars(path, cPath);
     return ok ? JNI_TRUE : JNI_FALSE;
 }

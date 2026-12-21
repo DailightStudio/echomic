@@ -6,6 +6,8 @@
 // Then failing writes (a fwrite shim: the "disk" holds g_limit bytes, a write at offset 0
 // can be made to fail): the stop reason, the header and the sample count must agree with
 // what is in the file. Needs LDFLAGS=-Wl,--wrap=fwrite (see line 1).
+// Then the low-space stop (an injected free-space reading): below the threshold the writer ends the
+// take as "low_space" with a valid file, at the threshold or unknown it does not, once a second at most.
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -155,6 +157,90 @@ static int failingWrites(const char *path) {
     return bad;
 }
 
+// Pushes 192-frame blocks at real-time pace for up to maxMs, or until the recording ended itself.
+static void pushFor(Recorder &rec, int maxMs) {
+    std::vector<float> buf(192, 0.25f);
+    for (int t = 0; t < maxMs && rec.isRecording(); t += 4) {
+        rec.push(buf.data(), 192);
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+}
+
+// Low free space stops and keeps the take; returns the number of failed checks.
+static int lowSpace(const char *path) {
+    int bad = 0;
+    constexpr int64_t kMin = 20LL * 1024 * 1024;
+    uint32_t data = 0;
+    long size = 0;
+
+    // (a) plenty of space for ~0.6 s, then 10 MB: the writer ends the take itself, as low_space,
+    // the file is a valid WAV that holds exactly what was counted, and a later user stop keeps the reason.
+    {
+        Recorder rec;
+        std::atomic<int64_t> free{500LL * 1024 * 1024};
+        std::atomic<int> calls{0};
+        rec.setSpaceCheckInterval(std::chrono::milliseconds(200));
+        rec.setFreeBytesFn([&](const std::string &) { ++calls; return free.load(); });
+        const bool started = rec.start(path, 48000, 1, 30, kMin);
+        pushFor(rec, 600);
+        const bool stillOn = rec.isRecording();
+        free = 10LL * 1024 * 1024;
+        pushFor(rec, 2000);
+        const bool ended = !rec.isRecording();
+        rec.stop("user");
+        const bool hdr = fileHeader(path, data, size);
+        bad += check(started && stillOn && ended && rec.lastReason() == "low_space" && hdr &&
+                         size == 44 + (long)data && data > 0 && rec.durationMs() == (int64_t)data / 2 * 1000 / 48000 &&
+                         rec.durationMs() >= 500 && rec.durationMs() < 1500,
+                     "low space ends the take cleanly",
+                     "reason=" + rec.lastReason() + " data=" + std::to_string(data) + " size=" + std::to_string(size) +
+                         " durMs=" + std::to_string(rec.durationMs()) + " calls=" + std::to_string(calls.load()));
+    }
+    // (b) exactly at the threshold, and an unknown reading (-1), do not stop; the user stop is the reason.
+    for (const int64_t reading : {kMin, (int64_t)-1}) {
+        Recorder rec;
+        rec.setSpaceCheckInterval(std::chrono::milliseconds(100));
+        rec.setFreeBytesFn([&](const std::string &) { return reading; });
+        const bool started = rec.start(path, 48000, 1, 30, kMin);
+        pushFor(rec, 700);
+        const bool on = rec.isRecording();
+        rec.stop("user");
+        bad += check(started && on && rec.lastReason() == "user" && fileHeader(path, data, size),
+                     reading < 0 ? "unknown free space never stops" : "free space at the threshold does not stop",
+                     "reason=" + rec.lastReason());
+    }
+    // (c) no threshold (0): the reading is never asked.
+    {
+        Recorder rec;
+        std::atomic<int> calls{0};
+        rec.setSpaceCheckInterval(std::chrono::milliseconds(50));
+        rec.setFreeBytesFn([&](const std::string &) { ++calls; return (int64_t)0; });
+        const bool started = rec.start(path, 48000, 1, 30);
+        pushFor(rec, 400);
+        rec.stop("user");
+        bad += check(started && calls.load() == 0 && rec.lastReason() == "user", "no threshold, no check",
+                     "calls=" + std::to_string(calls.load()));
+    }
+    // (d) the real interval: about once a second, never from the audio thread's pushes (2.5 s -> 2 reads).
+    {
+        Recorder rec;
+        std::atomic<int> calls{0};
+        rec.setFreeBytesFn([&](const std::string &) { ++calls; return (int64_t)1 << 40; });
+        const bool started = rec.start(path, 48000, 1, 30, kMin);
+        pushFor(rec, 2500);
+        rec.stop("user");
+        bad += check(started && calls.load() >= 1 && calls.load() <= 3, "free space read about once a second",
+                     "calls=" + std::to_string(calls.load()));
+    }
+    // (e) the default reading (statvfs) of a real file is a plausible, positive number.
+    {
+        const int64_t real = Recorder::statvfsFreeBytes(path);
+        bad += check(real > 0 && Recorder::statvfsFreeBytes("/no/such/dir/x") < 0, "statvfs reading",
+                     "free=" + std::to_string(real));
+    }
+    return bad;
+}
+
 int main() {
     const char *path = "/data/local/tmp/rec_sim.wav";
     const int rate = 48000, block = 192;
@@ -198,5 +284,6 @@ int main() {
     std::printf("%s write failure reasons\n", fullOk ? "PASS" : "FAIL");
 
     const int failBad = failingWrites(path);
-    return ok && !bad && fullOk && !failBad ? 0 : 1;
+    const int lowBad = lowSpace(path);
+    return ok && !bad && fullOk && !failBad && !lowBad ? 0 : 1;
 }

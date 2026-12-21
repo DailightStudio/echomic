@@ -158,7 +158,10 @@ final class AudioEnginePlugin: NSObject {
         }
     }
 
+    /// A recording is not started with less than this free.
     static let minFreeBytes: Int64 = 200 * 1024 * 1024
+    /// A running recording stops and is saved when the free space drops below this (AudioEngine's tap checks).
+    static let stopFreeBytes: Int64 = 20 * 1024 * 1024
     private static let maxRecordSeconds = 600
 
     /// Whether the live engine records (main thread); read by FileEchoPlugin, which refuses to render then.

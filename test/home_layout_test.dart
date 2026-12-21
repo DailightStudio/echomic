@@ -457,6 +457,35 @@ void main() {
       expect(p.getInt('engSavedRecordings'), 1);
     });
 
+    testWidgets('a take ended by low space is a normal save and says so',
+        (tester) async {
+      final logs = <String, Map<String, Object>>{};
+      Analytics.logTap = (name, params) => logs[name] = params;
+      final f = File('${dir.path}/echo_1.wav')..writeAsBytesSync(_wavHead(0));
+      await pumpHome(tester, running: true);
+      await stopOn(tester, 'low_space', f, 83000);
+      expect(logs['record_stop'], {'reason': 'low_space', 'duration_s': 83, 'mr': 0});
+      expect(logs.containsKey('save_fail'), isFalse, reason: 'not a failure');
+      expect(find.text('녹음 저장됨 · 1:23'), findsOneWidget);
+      expect(find.text(kLowSpaceMessage), findsNWidgets(2),
+          reason: 'snackbar and the saved card');
+      expect(find.text('저장 공간이 부족해 여기까지 저장했어요'), findsNWidgets(2));
+      expect(find.text(recordingFailedMessage('no_space', kept: true)),
+          findsNothing);
+      expect(f.existsSync(), isTrue);
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      final p = await SharedPreferences.getInstance();
+      expect(p.getInt('engSavedRecordings'), 1, reason: 'counts in Engagement');
+    });
+
+    testWidgets('a short take ended by low space is kept too', (tester) async {
+      final f = File('${dir.path}/echo_1.wav')..writeAsBytesSync(_wavHead(0));
+      await pumpHome(tester, running: true);
+      await stopOn(tester, 'low_space', f, 400);
+      expect(find.byKey(const Key('savedCard')), findsOneWidget);
+      expect(f.existsSync(), isTrue, reason: 'the file is complete, not a partial');
+    });
+
     testWidgets('a blip is deleted and no card offers it', (tester) async {
       final f = File('${dir.path}/echo_1.wav')..writeAsBytesSync(_wavHead(0));
       await pumpHome(tester, running: true);
