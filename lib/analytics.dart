@@ -136,8 +136,21 @@ class Analytics {
 
   static void presetSelect(String name) => _log('preset_select', {'name': name});
   static void recordStart() => _log('record_start', {});
-  static void recordStop(String reason, int durationMs) => _log(
-      'record_stop', {'reason': reason, 'duration_s': durationMs ~/ 1000});
+  /// [mr]: an MR was loaded when the recording started (its mix is in the file).
+  static void recordStop(String reason, int durationMs, {bool mr = false}) =>
+      _log('record_stop', {
+        'reason': reason,
+        'duration_s': durationMs ~/ 1000,
+        'mr': mr ? 1 : 0,
+      });
+  /// [src]: pick | device | share | open; [result]: ok | cancel | unreadable |
+  /// drm | no_space | denied; [ext]: file extension, 'unknown' when not known.
+  static void mrImport(String src, String result, String ext) => _log(
+      'mr_import', {'mr_src': src, 'mr_result': result, 'ext': ext});
+
+  /// Once per echo session, the first time the MR is played.
+  static void mrPlay(String output) => _log('mr_play', {'output': output});
+
   static void recordingPlay() => _log('recording_play', {});
 
   /// [from]: 'list' | 'post_record'; [result]: ShareResultStatus.name;

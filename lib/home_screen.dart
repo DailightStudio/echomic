@@ -15,6 +15,9 @@ import 'recording_share.dart';
 import 'audio_engine.dart';
 import 'echo_session.dart';
 import 'engagement.dart';
+import 'mr.dart';
+import 'mr_import.dart';
+import 'mr_player.dart';
 import 'pitch.dart';
 import 'pitch_panel.dart';
 import 'pitch_score.dart';
@@ -25,6 +28,8 @@ import 'purchases.dart';
 import 'recordings_screen.dart';
 import 'reminder.dart';
 import 'ui_colors.dart';
+
+part 'mr_card.dart';
 
 // Echo/reverb presets. The first one (karaoke) is also the fresh-install
 // default, so the first Start already sounds like one.
@@ -160,6 +165,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   double? _latencyMs;
   Timer? _latencyTimer;
   StreamSubscription? _eventSub;
+  final MrController _mr = MrController();
+  bool _mrAtRecordStart = false;
 
   final Map<String, DateTime> _lastParamSend = {};
   final Map<String, Timer> _pendingSend = {};
@@ -172,12 +179,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     RewardedUnlock.preload();
     Premium.active.addListener(_onPremiumChanged);
     _loadPrefs();
+    _mr.onMessage = (m) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(m)));
+    };
+    _mr.init().catchError((Object e) => debugPrint('mr init failed: $e'));
     try {
       _eventSub = _engine.audioEvents.listen(
         (event) {
           if (!mounted) return;
           final type = event['type'] as String?;
           if (type == 'level') {
+            _mr.onLevel(event);
             final rms = (event['rms'] as double? ?? 0.0).clamp(0.0, 1.0);
             if ((rms - _rmsLevel.value).abs() > 0.005) _rmsLevel.value = rms;
             if (_pitchView) {
@@ -202,13 +217,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               final reason = event['reason'] as String? ?? 'unknown';
               final path = event['path'] as String?;
               final durationMs = (event['durationMs'] as num?)?.toInt() ?? 0;
-              Analytics.recordStop(reason, durationMs);
+              Analytics.recordStop(reason, durationMs, mr: _mrAtRecordStart);
               if (path != null && reason != 'engine' && durationMs >= 10000) {
                 Engagement.recordingSaved();
               }
               saved = _SavedTake(path, durationMs, capped: reason == 'cap');
             }
-            if (rec && !_recording) _recStart = DateTime.now();
+            if (rec && !_recording) {
+              _recStart = DateTime.now();
+              _mrAtRecordStart = _mr.loaded != null;
+            }
+            _mr.setRecording(rec);
             if (!rec) _recStart = null;
             _recSeconds.value = 0;
             setState(() {
@@ -220,6 +239,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             _routeEvents++;
             _applyRoute(RouteInfo.fromMap(event));
             _refreshRouteAfterSwitch();
+          } else if (type == 'mr') {
+            _mr.onMrEvent(event);
           } else if (type == 'state') {
             final running = event['running'] as bool? ?? false;
             final reason = event['reason'] as String?;
@@ -230,6 +251,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               WakelockPlus.enable();
               _session ??= EchoSession(sessionClock(), _output, _speakerAec);
               _pitchScorer.reset();
+              _mr.setRunning(true);
               setState(() {
                 _running = true;
                 _status = _runningStatus();
@@ -254,6 +276,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 freqShift: _freqShiftEnabled,
               );
               var lapsed = false;
+              _mr.setRunning(false);
               setState(() {
                 _running = false;
                 _speakerAec = false;
@@ -340,6 +363,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     Premium.active.removeListener(_onPremiumChanged);
     _cancelLatencySample();
     _eventSub?.cancel();
+    _mr.dispose();
     _rmsLevel.dispose();
     _pitch.dispose();
     _pitchTick.dispose();
@@ -362,6 +386,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (!mounted) return;
     final wasSpeakerOut = _output == AudioOutput.speaker;
     final wasSpeakerAec = _speakerAec;
+    _mr.onRoute(info.output);
     setState(() {
       _output = info.output;
       _latencyMs = info.latencyMs;
@@ -754,9 +779,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         await _engine.stop();
         _cancelLatencySample();
         WakelockPlus.disable();
-        final pitchScore = _pitchScorer.result();
+        // The MR's bleed into the mic can steer the detector: no score then.
+        final pitchScore = _mr.speakerTainted ? null : _pitchScorer.result();
         _resetLiveState();
         var lapsed = false;
+        _mr.setRunning(false);
         setState(() {
           _running = false;
           _speakerAec = false;
@@ -828,6 +855,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           WakelockPlus.enable();
           _session = EchoSession(sessionClock(), _output, _speakerAec);
           _pitchScorer.reset();
+          _mr.setRunning(true);
           await _refreshRoute();
           final session = _session;
           if (!mounted || session == null) return;
@@ -957,6 +985,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           tick: _pitchTick),
                       const SizedBox(height: 12),
                     ],
+                    _MrCard(controller: _mr),
                     Card(
                       margin: const EdgeInsets.symmetric(horizontal: 16),
                       child: Padding(

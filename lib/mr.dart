@@ -1,0 +1,573 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'analytics.dart';
+import 'audio_engine.dart';
+import 'mr_import.dart';
+import 'mr_player.dart';
+
+const String kMrIndexKey = 'mrIndex';
+const String kMrVolumeKey = 'mrVolume';
+const double kMrDefaultVolume = 0.8;
+
+/// Above this many bytes in app storage the picker sheet suggests deleting.
+const int kMrSizeHintBytes = 1024 * 1024 * 1024;
+
+/// "mm:ss"; minutes are not wrapped at 60 (a 75 minute file is "75:00").
+String formatMmSs(int ms) {
+  final total = (ms < 0 ? 0 : ms) ~/ 1000;
+  final m = total ~/ 60;
+  final s = total % 60;
+  return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+}
+
+String _baseName(String path) => path.split(RegExp(r'[\\/]')).last;
+
+String _extOf(String path) {
+  final name = _baseName(path);
+  final i = name.lastIndexOf('.');
+  if (i < 0 || i == name.length - 1) return 'unknown';
+  final ext = name.substring(i + 1).toLowerCase();
+  return ext.length <= 8 && RegExp(r'^[a-z0-9]+$').hasMatch(ext)
+      ? ext
+      : 'unknown';
+}
+
+/// One MR in the recent list.
+class MrItem {
+  const MrItem({
+    required this.file,
+    required this.title,
+    required this.durationMs,
+    required this.addedAt,
+    required this.lastUsedAt,
+    this.bytes = 0,
+  });
+
+  final String file;
+  final String title;
+  final int durationMs;
+  final int addedAt; // ms since epoch
+  final int lastUsedAt;
+  final int bytes;
+
+  MrItem copyWith({String? file, int? lastUsedAt}) => MrItem(
+        file: file ?? this.file,
+        title: title,
+        durationMs: durationMs,
+        addedAt: addedAt,
+        lastUsedAt: lastUsedAt ?? this.lastUsedAt,
+        bytes: bytes,
+      );
+
+  Map<String, Object> toJson() => {
+        'file': file,
+        'title': title,
+        'durationMs': durationMs,
+        'addedAt': addedAt,
+        'lastUsedAt': lastUsedAt,
+        'bytes': bytes,
+      };
+
+  static MrItem? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final file = raw['file'];
+    if (file is! String || file.isEmpty) return null;
+    int n(String k) => (raw[k] as num?)?.toInt() ?? 0;
+    return MrItem(
+      file: file,
+      title: (raw['title'] as String?) ?? '',
+      durationMs: n('durationMs'),
+      addedAt: n('addedAt'),
+      lastUsedAt: n('lastUsedAt'),
+      bytes: n('bytes'),
+    );
+  }
+}
+
+/// The recent-MR list, kept in prefs (`mrIndex`). The files themselves live in
+/// app storage; [reconcile] keeps the two in step.
+class MrLibrary {
+  MrLibrary({DateTime Function()? now}) : _now = now ?? DateTime.now;
+
+  final DateTime Function() _now;
+  List<MrItem> _items = [];
+
+  /// Most recently used first.
+  List<MrItem> get items => List.unmodifiable(_items);
+
+  int get totalBytes => _items.fold(0, (a, b) => a + b.bytes);
+
+  bool get overSizeHint => totalBytes > kMrSizeHintBytes;
+
+  int get _nowMs => _now().millisecondsSinceEpoch;
+
+  void _sort() => _items.sort((a, b) {
+        final c = b.lastUsedAt.compareTo(a.lastUsedAt);
+        return c != 0 ? c : b.addedAt.compareTo(a.addedAt);
+      });
+
+  Future<void> load() async {
+    final p = await SharedPreferences.getInstance();
+    final raw = p.getString(kMrIndexKey);
+    final out = <MrItem>[];
+    if (raw != null) {
+      try {
+        final list = jsonDecode(raw);
+        if (list is List) {
+          for (final m in list) {
+            final it = MrItem.fromJson(m);
+            if (it != null) out.add(it);
+          }
+        }
+      } catch (e) {
+        debugPrint('mr index unreadable: $e');
+      }
+    }
+    _items = out;
+    _sort();
+  }
+
+  Future<void> _save() async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString(
+        kMrIndexKey, jsonEncode([for (final i in _items) i.toJson()]));
+  }
+
+  /// Matches [native] (the files really in app storage) against the index by
+  /// file name: entries without a file are dropped, files without an entry are
+  /// added (an import whose event was lost), and the path is refreshed because
+  /// an iOS container path can change between launches. True if anything changed.
+  Future<bool> reconcile(List<MrFile> native) async {
+    final byName = {for (final f in native) _baseName(f.file): f};
+    final kept = <MrItem>[];
+    final seen = <String>{};
+    for (final it in _items) {
+      final name = _baseName(it.file);
+      final f = byName[name];
+      if (f == null || !seen.add(name)) continue;
+      kept.add(f.file == it.file ? it : it.copyWith(file: f.file));
+    }
+    final now = _nowMs;
+    for (final f in native) {
+      if (seen.contains(_baseName(f.file))) continue;
+      kept.add(_fromFile(f, now));
+    }
+    final changed = kept.length != _items.length ||
+        [for (final i in kept) i.file].join('|') !=
+            [for (final i in _items) i.file].join('|');
+    _items = kept;
+    _sort();
+    if (changed) await _save();
+    return changed;
+  }
+
+  MrItem _fromFile(MrFile f, int now) => MrItem(
+        file: f.file,
+        title: f.title,
+        durationMs: f.durationMs,
+        addedAt: now,
+        lastUsedAt: now,
+        bytes: f.bytes,
+      );
+
+  /// Adds (or refreshes) an imported file and marks it as just used.
+  Future<MrItem> add(MrFile f) async {
+    final now = _nowMs;
+    final name = _baseName(f.file);
+    final old = _items.indexWhere((i) => _baseName(i.file) == name);
+    final item = _fromFile(f, now);
+    if (old >= 0) {
+      _items[old] = item;
+    } else {
+      _items.add(item);
+    }
+    _sort();
+    await _save();
+    return item;
+  }
+
+  Future<void> touch(String file) async {
+    final i = _items.indexWhere((e) => e.file == file);
+    if (i < 0) return;
+    _items[i] = _items[i].copyWith(lastUsedAt: _nowMs);
+    _sort();
+    await _save();
+  }
+
+  Future<void> remove(String file) async {
+    _items.removeWhere((e) => e.file == file);
+    await _save();
+  }
+}
+
+/// Where an import came from (analytics `mr_src`).
+enum MrSrc { pick, device, share, open }
+
+/// The MR card's state: library, the loaded file, live transport and imports.
+/// Position and state arrive in the engine's `level` events ([onLevel]); other
+/// engine events go through [onMrEvent]; share / open-with imports arrive on
+/// the import event channel.
+class MrController extends ChangeNotifier {
+  MrController({MrLibrary? library, MrPlayer? player, MrImport? importer})
+      : library = library ?? MrLibrary(),
+        _player = player ?? MrPlayer.instance,
+        _import = importer ?? MrImport.instance;
+
+  final MrLibrary library;
+  final MrPlayer _player;
+  final MrImport _import;
+
+  /// Shown by the owner as a snackbar.
+  void Function(String message)? onMessage;
+
+  bool supported = false;
+  MrItem? loaded;
+  MrPlayState state = MrPlayState.none;
+  int positionMs = 0;
+  int durationMs = 0;
+  double volume = kMrDefaultVolume;
+  bool running = false;
+  bool recording = false;
+  bool importing = false;
+  bool loading = false;
+  AudioOutput output = AudioOutput.other;
+
+  /// The MR played while the output was the speaker in this session: its bleed
+  /// can steer the pitch detector, so the session gets no score.
+  bool speakerTainted = false;
+  bool _playLogged = false;
+  bool _disposed = false;
+  StreamSubscription<Map<String, dynamic>>? _importSub;
+
+  bool get busy => importing || loading;
+
+  /// Load, close, import: nothing changes while a recording holds the MR.
+  bool get canChange => !recording && !busy;
+
+  Future<void> init() async {
+    supported = await _player.supported;
+    if (_disposed) return;
+    if (!supported) {
+      notifyListeners();
+      return;
+    }
+    final p = await SharedPreferences.getInstance();
+    volume = (p.getDouble(kMrVolumeKey) ?? kMrDefaultVolume).clamp(0.0, 1.0);
+    await library.load();
+    await library.reconcile(await _import.list());
+    // A native MR left from an earlier Dart state would still be mixed into
+    // recordings while the card shows nothing.
+    if ((await _player.state()).state != MrPlayState.none) {
+      await _player.unload();
+    }
+    await _player.setVolume(volume);
+    if (_disposed) return;
+    _importSub = _import.events.listen(_onImportEvent, onError: (Object e) {
+      debugPrint('mr import events: $e');
+    });
+    notifyListeners();
+  }
+
+  // Async native replies can land after the screen is gone.
+  @override
+  void notifyListeners() {
+    if (!_disposed) super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _importSub?.cancel();
+    super.dispose();
+  }
+
+  void _say(String m) => onMessage?.call(m);
+
+  // ---- session / engine events -------------------------------------------
+
+  void setRunning(bool r) {
+    if (r == running) return;
+    running = r;
+    if (r) {
+      _playLogged = false;
+      speakerTainted = false;
+    } else if (state == MrPlayState.playing) {
+      state = MrPlayState.paused; // native pauses the MR with the session
+    }
+    notifyListeners();
+  }
+
+  void setRecording(bool r) {
+    if (r == recording) return;
+    recording = r;
+    notifyListeners();
+  }
+
+  void onRoute(AudioOutput o) {
+    output = o;
+    if (o == AudioOutput.speaker && state == MrPlayState.playing) {
+      speakerTainted = true;
+    }
+  }
+
+  /// `mrPos` / `mrState` ride on every level event while an MR is loaded.
+  void onLevel(Map<String, dynamic> e) {
+    final s = (e['mrState'] as num?)?.toInt();
+    if (s == null || loaded == null) return;
+    final st = MrPlayer.parseState(s);
+    final pos = (e['mrPos'] as num?)?.toInt() ?? positionMs;
+    final moved = (pos - positionMs).abs() >= 250;
+    if (st == state && !moved) return;
+    state = st;
+    positionMs = pos;
+    notifyListeners();
+  }
+
+  /// `{type: mr, ...}`: focus loss pauses, a decoder error or an unsupported
+  /// rate leaves the file loaded but unplayable.
+  void onMrEvent(Map<String, dynamic> e) {
+    final err = e['error'] as String?;
+    if (err != null) {
+      if (loaded == null) return;
+      state = MrPlayState.error;
+      notifyListeners();
+      _say(_loadMessage(err));
+    } else if (e['state'] == 'paused' && state == MrPlayState.playing) {
+      state = MrPlayState.paused;
+      notifyListeners();
+    }
+  }
+
+  // ---- transport ---------------------------------------------------------
+
+  String _loadMessage(String? err) => switch (err) {
+        'unsupportedRate' => '이 파일은 샘플레이트가 너무 높아서 쓸 수 없어요',
+        'recording' => '녹음 중에는 MR을 바꿀 수 없어요',
+        _ => '이 파일은 재생할 수 없어요',
+      };
+
+  Future<bool> load(MrItem item) async {
+    if (!canChange) {
+      if (recording) _say(_loadMessage('recording'));
+      return false;
+    }
+    loading = true;
+    notifyListeners();
+    try {
+      final r = await _player.load(item.file, durationMs: item.durationMs);
+      if (!r.ok) {
+        _say(_loadMessage(r.error));
+        return false;
+      }
+      loaded = item;
+      state = MrPlayState.paused;
+      positionMs = 0;
+      final d = r.durationMs ?? 0;
+      durationMs = d > 0 ? d : item.durationMs;
+      await _player.setVolume(volume);
+      await library.touch(item.file);
+      return true;
+    } finally {
+      loading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> close() async {
+    if (loaded == null || !canChange) return;
+    if (await _player.unload()) {
+      loaded = null;
+      state = MrPlayState.none;
+      positionMs = 0;
+      durationMs = 0;
+      notifyListeners();
+    } else {
+      _say(_loadMessage('recording'));
+    }
+  }
+
+  bool get canPlay =>
+      running && loaded != null && state != MrPlayState.error && !loading;
+
+  Future<bool> play() async {
+    if (!canPlay) return false;
+    if (state == MrPlayState.ended) {
+      await _player.seek(0);
+      positionMs = 0;
+    }
+    if (!await _player.play()) {
+      _say('재생하지 못했어요');
+      return false;
+    }
+    state = MrPlayState.playing;
+    if (output == AudioOutput.speaker) speakerTainted = true;
+    if (!_playLogged) {
+      _playLogged = true;
+      Analytics.mrPlay(output.name);
+    }
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> pause() async {
+    if (state != MrPlayState.playing) return;
+    state = MrPlayState.paused;
+    notifyListeners();
+    await _player.pause();
+  }
+
+  Future<void> seek(int ms) async {
+    if (loaded == null) return;
+    final max = durationMs > 0 ? durationMs : ms;
+    positionMs = ms.clamp(0, max);
+    if (state == MrPlayState.ended) state = MrPlayState.paused;
+    notifyListeners();
+    await _player.seek(positionMs);
+  }
+
+  void setVolume(double v) {
+    volume = v.clamp(0.0, 1.0);
+    notifyListeners();
+    _player.setVolume(volume);
+  }
+
+  Future<void> saveVolume() async {
+    final p = await SharedPreferences.getInstance();
+    await p.setDouble(kMrVolumeKey, volume);
+  }
+
+  // ---- library -----------------------------------------------------------
+
+  /// Removes [item] from the list at once and its file in the background.
+  Future<void> deleteItem(MrItem item) async {
+    if (loaded?.file == item.file) return;
+    await library.remove(item.file);
+    notifyListeners();
+    await _import.delete(item.file);
+  }
+
+  // ---- import ------------------------------------------------------------
+
+  bool _begin() {
+    if (!canChange) return false;
+    importing = true;
+    notifyListeners();
+    return true;
+  }
+
+  void _end() {
+    importing = false;
+    notifyListeners();
+  }
+
+  Future<void> pickFile() async {
+    if (!_begin()) return;
+    try {
+      await _handle(await _import.pick(), MrSrc.pick);
+    } finally {
+      _end();
+    }
+  }
+
+  /// Android: lists phone songs (asks for the permission); logs a denial.
+  Future<DeviceSongs> deviceSongs() async {
+    final d = await _import.deviceSongs();
+    if (!d.granted) Analytics.mrImport(MrSrc.device.name, 'denied', 'unknown');
+    return d;
+  }
+
+  Future<void> importSong(DeviceSong song) async {
+    if (!_begin()) return;
+    try {
+      await _handle(await _import.importDeviceSong(song.id), MrSrc.device);
+    } finally {
+      _end();
+    }
+  }
+
+  /// iOS: the system music picker imports the chosen song itself.
+  Future<void> importFromMusicLibrary() async {
+    if (!_begin()) return;
+    try {
+      final d = await _import.deviceSongs();
+      if (!d.granted) {
+        Analytics.mrImport(MrSrc.device.name, 'denied', 'unknown');
+        _say('설정에서 음악 접근을 허용해 주세요');
+        return;
+      }
+      await _handle(d.imported, MrSrc.device);
+    } finally {
+      _end();
+    }
+  }
+
+  Future<void> cancelImport() => _import.cancelImport();
+
+  Future<void> _onImportEvent(Map<String, dynamic> e) async {
+    final src = defaultTargetPlatform == TargetPlatform.iOS
+        ? MrSrc.open
+        : MrSrc.share;
+    try {
+      if (e['type'] == 'imported') {
+        await _handle(MrImportResult.ok(MrFile.fromMap(e)), src);
+      } else if (e['type'] == 'import_error') {
+        await _handle(
+            MrImportResult.fail((e['code'] as String?) ?? 'unreadable'), src);
+      }
+    } catch (err) {
+      debugPrint('mr import event: $err');
+    }
+  }
+
+  static String resultCode(String? error) => switch (error) {
+        null => 'ok',
+        'cancelled' => 'cancel',
+        'no_space' => 'no_space',
+        'drm' => 'drm',
+        'permission' => 'denied',
+        _ => 'unreadable',
+      };
+
+  String? _errorMessage(String error) => switch (error) {
+        'cancelled' => null,
+        'drm' => 'Apple Music·iCloud 곡은 쓸 수 없어요',
+        'no_space' => '저장 공간이 부족해요',
+        'too_large' => '파일이 너무 커요',
+        'permission' => '음악 접근 권한이 필요해요',
+        'unsupported' => '이 기기에서는 쓸 수 없어요',
+        _ => '이 파일은 재생할 수 없어요',
+      };
+
+  /// Logs, adds to the library and loads (unless a recording holds the MR).
+  Future<void> _handle(MrImportResult? r, MrSrc src) async {
+    if (r == null) {
+      Analytics.mrImport(src.name, 'cancel', 'unknown');
+      return;
+    }
+    final file = r.file;
+    if (file == null) {
+      final err = r.error ?? 'unreadable';
+      Analytics.mrImport(src.name, resultCode(err), 'unknown');
+      final m = _errorMessage(err);
+      if (m != null) _say(m);
+      return;
+    }
+    Analytics.mrImport(src.name, 'ok', _extOf(file.file));
+    final item = await library.add(file);
+    notifyListeners();
+    if (recording) {
+      _say('MR을 목록에 담았어요. 녹음이 끝나면 불러올 수 있어요');
+      return;
+    }
+    // A user import holds [importing] itself; a share event does not.
+    final wasImporting = importing;
+    importing = false;
+    final ok = await load(item);
+    importing = wasImporting;
+    if (ok) _say('MR을 불러왔어요');
+  }
+}

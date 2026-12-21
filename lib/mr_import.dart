@@ -76,11 +76,17 @@ class DeviceSongs {
     required this.granted,
     this.permanentlyDenied = false,
     this.items = const [],
+    this.imported,
   });
 
   final bool granted;
   final bool permanentlyDenied;
   final List<DeviceSong> items;
+
+  /// iOS only: the music-library picker imports the chosen song itself and
+  /// answers with the result here (`error: drm` for Apple Music / iCloud songs).
+  /// Null when the user cancelled the picker.
+  final MrImportResult? imported;
 }
 
 /// A URI picked without copying (file echo reads it directly).
@@ -147,6 +153,9 @@ class MrImport {
             for (final m in (raw['items'] as List? ?? const []))
               DeviceSong.fromMap(m as Map),
           ],
+          imported: raw['imported'] is Map
+              ? MrImportResult.fromMap(raw['imported'] as Map)
+              : null,
         );
       },
           unsupported: const DeviceSongs(granted: false),
