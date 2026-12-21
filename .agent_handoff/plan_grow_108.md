@@ -188,92 +188,19 @@ Files: new `tools/dsp_sim/speaker_sim.cpp`, new `tools/dsp_sim/speaker_baseline.
   still build and run unchanged. Report the count of main-chain howls at fb 0.35 vs 0.55. That
   measured number confirms or refutes step 3's cap.
 
-## Step 6 — [NATIVE] speaker_guard.h + sim gates (header only, not wired)
-Files: new `android/app/src/main/cpp/speaker_guard.h`, `tools/dsp_sim/speaker_sim.cpp`.
-- API: `prepare(float sr, int ch)`, `reset()`,
-  `process(float* buf, int frames, int ch)`, `uint32_t events() const` (relaxed atomic),
-  `float trimDb() const`.
-- Algorithm (starting constants; the sim decides the final values):
-  - Every 10 ms block (frame count from sr), compute the pre-trim block RMS. A block is "hot" if
-    rms >= kHotDbfs (-12 dBFS). Keep the last 100 hot flags in a fixed `uint8_t[100]` ring. A
-    non-finite rms counts as cold and must not enter any state.
-  - Trigger: hot fraction >= 0.7 and target > floor. Then target -= 4 dB (floor -12 dB) and
-    ceiling = target + 2 dB. Count an event if at least 5 s of samples have passed since the last
-    event (sample counter, so it does not depend on the sample rate).
-  - Release: after 3 s with hot fraction < 0.2, target += 1 dB every 2 s, up to `ceiling`. The
-    ceiling relaxes +1 dB per 10 s clean, up to 0 dB.
-  - Gain smoothing: per-sample one-pole, attack 20 ms, release 300 ms. If gain == 1 and target == 1,
-    skip the loop so the path stays bit-exact.
-  - `prepare()` sets coefficients and clears the ring and gain, but **does not reset `events`**,
-    because Android re-prepares on every stream reopen (`audio_engine.cpp:161`) and Dart diffs the
-    count.
-- Realtime: no allocation, locks, logging or syscalls in process(). Fixed members only. The atomic
-  is single-writer (`store(load+1, relaxed)`).
-- Sim gates in `speaker_sim.cpp`, applied after master and before the limiter, as in step 7:
-  1. Containment: in every config that howls on main (from step 5), the tail is < -20 dBFS in >= 95%
-     of them. No config that main contains may get worse (tail +1 dB at most).
-  2. False positives: the fp/noise matrix, the `sim.cpp:147` voice set, the speech source and the
-     melody/crescendo/whistle/"oo"-jump controls from howl_review_r3 #3, all without a loop: events
-     == 0 in >= 99% of runs, no run trims more than 4 dB, total trimmed time <= 2% overall.
-  3. A NaN/Inf burst followed by clean input recovers (trim back to 0 dB within 15 s).
-  4. Reopen: prepare() at 44.1 kHz then 48 kHz keeps `events`, and the 5 s spacing holds in both.
-  If gate 1 or 2 fails, tune kHotDbfs, the hot fraction and the step size **only**. Do not touch
-  `feedback_suppressor.h`. Report the numbers if the gates cannot both pass.
-- Acceptance: `SRC=speaker_sim.cpp sh tools/dsp_sim/run.sh` prints ALL PASS and exits 0. sim.cpp and
-  rooms.cpp output is byte-identical to before, since the header is not included there.
+## Step 6 — SUPERSEDED by step 15 (do not build the pinned-only guard)
+Step 5 measured (commit 6118722, `tools/dsp_sim/speaker_baseline.txt`, "no acoustic path" section)
+that the pinned-share trigger fires on ordinary singing with no acoustic path. Plain singing is
+pinned 97.2% with boost on (voice peak .25, karaoke) and 37.0% with boost off. Howling cells on
+main are pinned 85.1% (fb 0.35) and 95.4% (fb 0.55). The pinned share alone cannot tell the two
+apart. Step 15 keeps step 6's trim mechanics and adds a second, loop-based condition taken from the
+feedback canceller (step 12). Nothing from step 6 should be committed before step 12 exists.
 
-## Step 7 — [NATIVE] Android: wire the guard in speaker mode + expose the count
-Files: `audio_engine.h`, `audio_engine.cpp`, `jni_bridge.cpp`, `kotlin/.../AudioEnginePlugin.kt`.
-- `audio_engine.h`: `#include "speaker_guard.h"`. Add member `SpeakerGuard guard_;` next to
-  `FeedbackSuppressor suppressor_;` (:133). Add getter next to `:73`:
-  `uint32_t getHowlEvents() const { return guard_.events(); }`.
-- `audio_engine.cpp:161-162`: add `guard_.prepare(static_cast<float>(sampleRate_), channelCount_);`.
-- `audio_engine.cpp:274-282` currently has:
-  ```cpp
-      float master = masterGain_.load();
-      if (aec) master *= kSpeakerMasterCap;
-      if (master < 0.9999f) {
-          for (int i = 0; i < sampleCount; ++i) buf[i] *= master;
-      }
+## Step 7 — SUPERSEDED by step 16 (Android wiring of canceller + guard together)
 
-      // Limiter: always-on safety ceiling, independent of boost.
-      comp_.limit(buf, sampleCount);
-  ```
-  Insert `if (aec) guard_.process(buf, numFrames, channels);` between the master block and
-  `comp_.limit`. The `aec` local is already defined at :265. A mode switch reopens the streams, so
-  prepare() resets the trim.
-- `jni_bridge.cpp`: add `nativeGetHowlEvents` returning `jint`, modeled on `nativeGetRmsLevel`
-  (:69-73).
-- `AudioEnginePlugin.kt:226-233`: add `"howl" to nativeGetHowlEvents()` to the level map. Declare
-  `private external fun nativeGetHowlEvents(): Int` next to :385.
-- Realtime: one extra in-place pass, only in speaker mode. The getter is a relaxed atomic read on the
-  50 ms timer thread.
-- Acceptance: `flutter build apk --debug` (CMake + Kotlin) and `flutter analyze`.
-  `SRC=speaker_sim.cpp sh tools/dsp_sim/run.sh` still ALL PASS. Device smoke test (Android phone,
-  speaker, default settings, phone held facing its own speaker): the howl is cut within about 2 s,
-  and normal singing at arm's length does not audibly drop.
+## Step 8 — SUPERSEDED by step 17 (iOS wiring of canceller + guard together)
 
-## Step 8 — [NATIVE] iOS: same guard through DspBridge
-Files: `ios/Runner/DspBridge.h`, `ios/Runner/DspBridge.mm`, `ios/Runner/AudioEngine.swift`,
-`ios/Runner/AudioEnginePlugin.swift`. No pbxproj change: DspBridge.mm is already compiled, and the
-header comes in through its relative include like `pitch_corrector.h` (`DspBridge.mm:3-4`).
-- `DspBridge.h/.mm`: mirror the `pc_*` block (`.h:14-24`, `.mm:6-28`) as `SpeakerGuardHandle`,
-  `sg_create/sg_destroy/sg_prepare/sg_process/sg_events`, with
-  `#include "../../android/app/src/main/cpp/speaker_guard.h"`.
-- `AudioEngine.swift`:
-  - next to `:174` (`private let tuner: OpaquePointer = pc_create()`), add
-    `private let guardH: OpaquePointer = sg_create()`
-  - `:289` `deinit { pc_destroy(tuner) }` becomes `deinit { pc_destroy(tuner); sg_destroy(guardH) }`
-  - after `:378` `pc_prepare(...)`, add `sg_prepare(guardH, Float(format.sampleRate), Int32(channels))`
-  - render, `:890-897` currently multiplies by `vol` and accumulates `sumSq` in one loop. Split it:
-    multiply by vol first, then `if speakerAecActive { sg_process(guardH, scratch, Int32(count), Int32(channels)) }`,
-    then compute RMS. That way the UI level reflects the trim.
-  - add `var howlEvents: Int { Int(sg_events(guardH)) }` next to `pitchHz` (:287).
-- `AudioEnginePlugin.swift:201`: add `"howl": self.engine.howlEvents` to the level event dictionary.
-- Acceptance: CI `ios` job (`flutter build ios --release --no-codesign`, `.github/workflows/build.yml`).
-  There is no local Mac. Then the same device smoke test on an iPhone as in step 7.
-
-## Step 9 — Dart: howl analytics + post-trigger tip (Dart only; safe to ship before step 8)
+## Step 9 — Dart: howl analytics + post-trigger tip (Dart only; safe to ship before step 17)
 Files: `lib/analytics.dart`, `lib/home_screen.dart`, `test/analytics_test.dart`.
 - `analytics.dart`: add
   `static void howlGuard(AudioOutput o, bool aec, {required bool freqShift, required int n}) =>
@@ -338,11 +265,314 @@ Files: new `lib/recording_share.dart`, `lib/recordings_screen.dart`, `lib/home_s
 
 ---
 
+# Part 2 — Acoustic feedback control for speaker mode (steps 11-17)
+
+Base: main @ 6118722. Anchors in steps 11-17 were re-read on that commit. All of this applies to
+speaker mode only (`speakerAecActive_` / `speakerAecActive`). Earphone paths stay bit-exact.
+
+## Decision: adaptive feedback cancellation (NLMS), decorrelated by the existing frequency shifter
+**Chosen technique.** Add a time-domain NLMS feedback canceller (AFC) at the very start of the speaker
+chain. It subtracts an estimate of the speaker-to-mic signal, computed from the exact samples the app
+sent to the speaker. Decorrelation already exists: the SSB frequency shifter
+(`frequency_shifter.h`, 8 Hz, `prepare(sr, shiftHz = 8.0f)`) sits inside the loop
+(`audio_engine.cpp:270`, `AudioEngine.swift:888`) and is on by default (`home_screen.dart:51`).
+No new decorrelator is added. The step 15 guard uses the canceller's own feedback estimate as its
+missing second trigger condition.
+
+**Why this fits a singing app on a phone**
+- Latency: zero added. The canceller subtracts from samples already in the buffer and adds no
+  lookahead and no block buffering.
+- CPU: 512 taps cost about 1k multiply-adds per sample (about 49 M/s at 48 kHz, mono). The chain is
+  mono in practice: the output builder requests `ChannelCount::Mono` (`audio_engine.cpp:78`) and the
+  input copies `channelCount_` (`:114`). The canceller runs only when channels == 1 and is a no-op
+  otherwise. Step 16 measures the cost on a low-end phone, and there is a fallback to 256 taps.
+- Pitch display: the panel reads YIN inside `tuner_` (`audio_engine.cpp:264`, `audio_engine.h:74`),
+  which comes after the canceller. Cancelling feedback should make the panel's input cleaner. Step 12
+  makes this a gate rather than an assumption.
+- Sung-pitch perception: the current 8 Hz shift moves a 220 Hz fundamental by
+  1200·log2(228/220) = 62 cents and a 440 Hz one by 31 cents. This is already shipped as the
+  default. How far that shifts *perceived* pitch for a harmonic voice was not verified. The
+  canceller does not need more shift than today. Step 14 measures whether it holds its gain with a
+  smaller shift (4 or 2 Hz). If it does, the speaker-mode shift is lowered, which reduces the pitch
+  offset the singer hears.
+
+**Why this is not the reverted notch (bd2bd73).** No notch is proposed. The old design classified
+spectra as "howl vs. tone/voice" and failed both ways: 165/1210 howls missed and 412/1392 pure-tone
+false hits (`howl_review_r3.md`). The canceller does no classification. It models the path from a
+reference it knows exactly. When there is no acoustic path, the reference does not predict the mic,
+so the weights stay near zero and a pure tone has nothing to correlate with. Step 12 gates exactly
+that case with the step 5 pure-tone and whistle probes. The existing `feedback_suppressor.h` is left
+untouched.
+
+**Rejected alternatives**
+- Frequency shift alone, made larger: the baseline shows it buys little in this model. Shift on vs.
+  off at fb 0.35 is 22+23 vs. 29+31 main-howl cells. A larger shift also directly worsens the pitch
+  offset.
+- Noise-injection decorrelation: it adds audible hiss on a speaker, and the shifter already exists.
+- Frequency-domain (block) AFC: it needs a block of latency or a split filter. Time-domain NLMS at
+  512 taps fits the CPU budget without that.
+- Replacing the platform AEC (dropping VOICE_COMMUNICATION): this changes the mode switch, routing
+  and AGC/NS behaviour. Out of scope.
+
+**Not verified.** I could not open the cited paper (PMC7545262) from this environment, so no number
+in this plan comes from it. Every gain figure below is a gate to be measured, not a citation.
+
+## Expected gain, and what gets cut
+- Sim (step 12, dense rooms): **+6 dB median added stable gain** over main's chain, at least +3 dB
+  in every dense room. On the legacy 280-cell matrix, howling cells should drop from 105 to ≤ 35
+  (fb 0.35) and from 129 to ≤ 45 (fb 0.55).
+- Device (step 16): **expect +3 to +6 dB**, gated at ≥ +3 dB. The device number will be lower than
+  the sim because the loop also contains the platform AEC/NS/AGC, speaker nonlinearity, hand
+  movement, and round-trip delay jitter. The sim only approximates the last three (step 11).
+- With the guard (step 15): legacy howling cells ≤ 15 (fb 0.35) and ≤ 25 (fb 0.55) out of 280.
+- Cut rules:
+  1. Step 12, added stable gain < +3 dB median, or the distortion or pitch gate fails after tuning
+     μ/taps/leak only: **stop at step 12**. Do not ship the canceller or the guard (the guard needs
+     the canceller's estimate). Speaker mode keeps step 3's cap and step 4's hint. Report the numbers.
+  2. Step 12 passes but the CPU gate fails: drop to 256 taps and re-run every gate. If it still fails,
+     apply cut 1.
+  3. Step 13 (delay estimator) fails: stop. The canceller is not wired with an unknown delay.
+  4. Step 14: the shift goes down only if every step 12 gate still passes at the lower value.
+     Otherwise it stays at 8 Hz.
+  5. Device gain < +3 dB, or audible artifacts: ship the canceller in **estimate-only** mode (it
+     computes ŷ but does not subtract). The guard still gets its loop evidence. Flip a single
+     constant (`kAfcSubtractDefault`) in steps 16 and 17.
+  6. iOS fails its device check (step 17), but Android passes: ship on Android only. iOS stays as
+     today. That is safe because Dart treats `howl` as nullable (step 9).
+
+## Step 11 — [NATIVE harness] Sim upgrade: dense rooms, stable-gain search, pitch probe, CPU timing
+Files: `tools/dsp_sim/speaker_sim.cpp`, `tools/dsp_sim/speaker_baseline.txt`. No app code.
+- The current loop is a single 2-pole resonance (r = 0.97) behind a fixed 30 ms delay (`Res`/`Room`
+  at `speaker_sim.cpp:85-97`, `Room room(loopDb, frs, 30)` at `:107`). That is the worst case for
+  shift decorrelation and the easiest case for an adaptive filter, so it cannot rank either one by
+  itself. Keep it unchanged as the "legacy matrix" (the 280-cell table must stay byte-identical) and
+  add:
+  1. `DenseRoom`: a fixed seeded RIR of 2048 taps. The direct path has gain 1 at tap 0. A tail of
+     seeded noise decays at T60 = 0.15 s from tap 24. It is followed by the existing `Res`(2500) as
+     the phone transducer peak and a bulk delay D ∈ {20, 60, 150} ms. Use 3 RIR seeds. L keeps the
+     existing small-signal convention (`:6-7`, `:154`).
+  2. Disturbances, each switchable per run: speaker soft clip `y = tanh(1.5x)/tanh(1.5)` before the
+     room; a path change at t = 5 s (linear crossfade over 1 s to a second seed); a delay jump at
+     t = 6 s (D += 240 frames, one burst).
+  3. `msg(chainFactory, room, cfg)`: bisection on L from -10 to +20 dB to 0.25 dB. It returns the
+     highest L where both mode 0 and mode 1 (`loop()` at `:105-124`) have a tail ≤ -30 dBFS.
+     "Added stable gain" is msg(X) − msg(main).
+  4. Pitch probe: a `PitchCorrector` with `setMonitor(true)` (`pitch_corrector.h`, the same class as
+     the tuner) placed where `tuner_` sits, in mode 0 with held harmonic notes at 196/262/392/523 Hz
+     (8 harmonics, no vibrato, 3 s each), at L = msg(main) − 3 dB. Report the median |cents error|
+     of `lastDetectedHz()` against true f0 over 0.5-3 s of each note. Add a second probe on the final
+     output, to report what the singer hears.
+  5. CPU: time `Chain::run` with `std::chrono::steady_clock` over the whole legacy matrix and report
+     mean µs per 192-frame block (`BLOCK`, `:24`). This is emulator-relative only. Step 16 is the
+     real CPU gate.
+- Make `Chain` (`:31-63`) able to host extra stages through an optional pre-chain hook and a
+  post-master hook (callbacks or a template parameter). That way steps 12 and 15 plug in without
+  copying the chain. With no hooks the legacy output must be identical.
+- Acceptance: `SRC=speaker_sim.cpp sh tools/dsp_sim/run.sh` runs. The first section (through the
+  "no acoustic path" block) is byte-identical to the committed `speaker_baseline.txt`, checked with
+  `git diff`. New sections list msg(main) per dense room / D / cfg (shift 0/1 × boost 0/1, fb 0.35
+  and 0.55), the pitch-probe table for main, and µs/block for main. `sim.cpp` and `rooms.cpp` still
+  build and run unchanged. Commit the regenerated baseline.
+
+## Step 12 — [NATIVE] `afc.h`: NLMS feedback canceller with a given delay + sim gates (not wired)
+Files: new `android/app/src/main/cpp/afc.h`, `tools/dsp_sim/speaker_sim.cpp`.
+- Class `FeedbackCanceller`:
+  - `prepare(float sr, int ch)`: sets `active_ = (ch == 1)`, clears the ring and weights, and sets
+    the delay to the default (`kDefaultDelayMs` = 40). Control thread only.
+  - `setDelaySamples(int d)`: used by the sim now and by the estimator in step 13.
+  - `pushReference(const float* out, int frames)`: writes the samples actually sent to the speaker
+    into a fixed ring `float ref_[16384]` (≈ 341 ms at 48 kHz) and updates a running ‖x‖² over the
+    tap window incrementally.
+  - `process(float* mic, int frames)`: per sample, ŷ = Σ w_k·ref[n−D−k] for k < kTaps (512);
+    e = mic − ŷ when `subtract_` is true, otherwise mic is left as it is; then
+    w += μ·e·x / (δ + ‖x‖²). Starting values: μ = 0.005, δ = 1e-6·kTaps, leak 1 − 1e-6 per update.
+    Adaptation freezes while the reference rms is < -70 dBFS. Writes e back in place.
+  - `std::atomic<bool> subtract_` (constant `kAfcSubtractDefault = true`).
+  - `float fbShareDb() const`: 10·log10(Σŷ² / Σmic²) over the last 100 blocks of 10 ms, using fixed
+    rings. This is the guard's evidence. -120 when inactive.
+  - Non-finite e, ŷ or ‖x‖²: zero the weights and the running norm, then continue. Never write a
+    NaN to the buffer (lesson from howl_review_r3).
+- Realtime: fixed arrays only, no allocation, locks, logging or syscalls. All state is touched only
+  on the audio thread except the `subtract_` atomic.
+- Sim: in the pre-chain hook, run `afc.process` before `hpf`. After `comp.limit` (`:60`), call
+  `afc.pushReference` with the block. Use the true loop delay: the room delay plus the one-block
+  `prevOut` lag (`loop()` at `:113-121`).
+- Gates (all in `speaker_sim.cpp`, printed with PASS/FAIL, exit code nonzero on fail):
+  1. Added stable gain, dense rooms, shift on: median ≥ +6 dB, minimum ≥ +3 dB across seeds × D
+     × boost × fb. With the soft clip and the path change enabled: median ≥ +3 dB.
+  2. Legacy 280-cell matrix with the canceller: howling cells ≤ 35/280 at fb 0.35 and ≤ 45/280 at
+     fb 0.55. Baseline: 105 and 129.
+  3. Shift off (the user can turn it off): no dense room or legacy cell may howl that does not
+     already howl on main. The canceller must never be worse than main.
+  4. No path (the existing `noPath` set at `:179-187`, boost on/off, karaoke/cave): the canceller's
+     change to the signal, Σ(e−mic)²/Σmic², ≤ -30 dB, and `fbShareDb()` ≤ -20 dB at all times
+     after 1 s.
+  5. Voice distortion with a path, at L = msg(main) − 3 dB: Σ(e−v)²/Σv² (v = dry voice in the sim)
+     is ≥ 6 dB lower than main's Σ(mic−v)²/Σv².
+  6. Pitch: the panel probe's median |cents error| with the canceller ≤ main's + 2 cents, and
+     ≤ 10 cents absolute, for every note.
+  7. Recovery: a NaN/Inf burst on the mic, then clean input, makes the output finite within one
+     block, and gate 1's gain returns within 5 s.
+  8. CPU (reported): canceller µs/block and its ratio to main's µs/block.
+- If a gate fails, tune μ, kTaps (512 or 256), the leak and the freeze threshold **only**. Then apply
+  cut rule 1 or 2.
+- Acceptance: `SRC=speaker_sim.cpp sh tools/dsp_sim/run.sh` prints ALL PASS. The legacy section
+  stays byte-identical. Commit the updated baseline.
+
+## Step 13 — [NATIVE] Bulk-delay estimator inside `afc.h` + sim gates
+Files: `android/app/src/main/cpp/afc.h`, `tools/dsp_sim/speaker_sim.cpp`.
+- Why: on a device the speaker-to-mic delay is the round trip (input + output buffers + platform
+  processing). It varies by phone and shifts after an xrun. iOS adds a ring buffer between the input
+  tap and render (`AudioEngine.swift:874`). 512 taps cover only 10.7 ms, so the delay must be found.
+- Design: envelope cross-correlation at 1 ms resolution. For every 1 ms of samples, store the
+  log-energy of the reference and of the mic, with first differences (this removes sustained-note
+  bias) in fixed rings of 1024 entries. Every 250 ms, correlate the mic envelope over the last 1 s
+  against the reference envelope at lags 2..300 ms. That is 299 lags × 1000 points ≈ 0.3 M
+  multiply-adds per 250 ms, split across callbacks with a lag cursor so no callback does the whole
+  scan.
+- Lock: the peak normalized correlation must be ≥ 0.5 and win twice in a row with the same lag
+  (±1 ms). Then set D = lag − 2 ms, so the 512 taps cover −2..+8.7 ms around the peak. While a
+  change is pending, the weights keep adapting at the old D. A new D shifts the weights' delay origin
+  and zeroes them.
+- Before the first lock, the canceller adapts at `kDefaultDelayMs` (40), and `fbShareDb()` reports
+  -120, so the guard cannot fire on an unlocked canceller.
+- Gates (sim, D unknown to the canceller):
+  1. D ∈ {20, 60, 150} ms × 3 seeds, singing from t = 0: locks within 2 s to within ±1 ms of truth
+     in ≥ 95% of runs, and step 12's gate 1 still passes with the estimated D.
+  2. Delay jump at t = 6 s: re-locks within 2 s, and there are no tail > -30 dBFS seconds after
+     t = 8 s at L = msg(step 12) − 3 dB.
+  3. No path (the `noPath` set): it never locks, or if it locks, `fbShareDb()` stays ≤ -20 dB.
+  4. CPU: estimator µs/block ≤ 20% of the canceller's (reported, step 16 confirms).
+- Acceptance: ALL PASS, legacy section byte-identical.
+
+## Step 14 — Shift amount for speaker mode (sim measurement + one constant)
+Files: `tools/dsp_sim/speaker_sim.cpp`, and **only if the result says so**
+`android/app/src/main/cpp/audio_engine.cpp`, `ios/Runner/AudioEngine.swift`.
+- Run step 12's gates 1-6 (with step 13's estimator) with `fs.prepare(SR, s)` for s ∈ {2, 4, 8} Hz,
+  and report the output-pitch probe from step 11. Pick the smallest s where every gate passes. If
+  that is 8, change nothing in the app.
+- If s < 8: add `static constexpr float kSpeakerShiftHz = s;` next to `audio_engine.h:172-173`.
+  Change `audio_engine.cpp:159`
+  `freqShifter_.prepare(static_cast<float>(sampleRate_));` to
+  `freqShifter_.prepare(static_cast<float>(sampleRate_), aec ? kSpeakerShiftHz : 8.0f);`.
+  `aec` is in scope; it is used at `:117`. On iOS, change `AudioEngine.swift:378`
+  `freqShifter.prepare(sampleRate: Float(format.sampleRate))` to pass
+  `shiftHz: aec ? s : 8.0`, using the mode local in scope there (`speakerAecActive` is set at
+  `:340`). Earphone keeps 8 Hz.
+- Acceptance: the sim table for s ∈ {2, 4, 8} is committed in the baseline. If the app changed:
+  `flutter build apk --debug`, CI `ios` job.
+
+## Step 15 — [NATIVE] `speaker_guard.h` (revised step 6) with loop evidence + sim gates (not wired)
+Files: new `android/app/src/main/cpp/speaker_guard.h`, `tools/dsp_sim/speaker_sim.cpp`.
+- Keep step 6's API and mechanics unchanged: 10 ms hot blocks at -12 dBFS, a `uint8_t[100]` ring,
+  -4 dB steps to a -12 dB floor, a per-session ceiling, slow release, 20/300 ms smoothing, bit-exact
+  skip at unity, events counted 5 s apart by sample counter, `prepare()` not resetting `events`, and
+  non-finite input counted as cold.
+- **Changed trigger:** process becomes
+  `process(float* buf, int frames, int ch, float fbShareDb)`, and a trim requires
+  hot fraction ≥ 0.7 **and** `fbShareDb ≥ kLoopShareDb` (start at -6 dB: at least a quarter of the
+  mic power is predicted by what the speaker played). Release also requires
+  `fbShareDb < kLoopShareDb - 6`. The guard then acts only when the canceller sees a real loop and
+  the output is pinned anyway, meaning the canceller is lagging (path change or delay jump).
+- Sim placement: post-master hook, before `comp.limit` (as old step 7), fed `afc.fbShareDb()`.
+- Gates:
+  1. Containment: legacy howling cells with canceller + guard ≤ 15/280 (fb 0.35) and ≤ 25/280
+     (fb 0.55). Dense rooms with path change and delay jump at L = msg(step 12) + 3 dB: tail
+     < -20 dBFS in ≥ 95% of runs.
+  2. False positives: on the `noPath` set (including the boost-on voice that is pinned 97.2% today),
+     events == 0 in every run and the trim stays at 0 dB. With a path and singing at
+     L = msg(step 12) − 3 dB: events == 0 in ≥ 99% of runs, with a trim of at most 4 dB.
+  3. NaN/Inf burst recovery (trim back to 0 dB within 15 s) and reopen (prepare at 44.1 kHz then
+     48 kHz keeps `events`): same as old step 6 gates 3-4.
+- Tune kHotDbfs, the hot fraction, kLoopShareDb and the step size only. Do not touch
+  `feedback_suppressor.h` or `afc.h`.
+- Acceptance: ALL PASS, legacy section byte-identical.
+
+## Step 16 — [NATIVE] Android: wire canceller + guard in speaker mode (replaces step 7)
+Files: `audio_engine.h`, `audio_engine.cpp`, `jni_bridge.cpp`,
+`kotlin/com/dailightstudio/echomic/AudioEnginePlugin.kt`.
+- `audio_engine.h`: `#include "afc.h"` and `#include "speaker_guard.h"` next to the include at
+  `:21`. Add members `FeedbackCanceller afc_; SpeakerGuard guard_;` after `PitchCorrector tuner_;`
+  (`:133`). Add a getter next to `:73`: `uint32_t getHowlEvents() const { return guard_.events(); }`.
+- `audio_engine.cpp:159-162`: add `afc_.prepare(static_cast<float>(sampleRate_), channelCount_);` and
+  `guard_.prepare(static_cast<float>(sampleRate_), channelCount_);`. Then read the debug property
+  once with `__system_property_get("debug.echomic.afc", v)` (`<sys/system_properties.h>`, control
+  thread):
+  `"off"` → do not run the canceller at all; `"est"` → `subtract_ = false`; anything else → default.
+  Store the result in `std::atomic<int> afcMode_`. This is the device A/B switch, with no UI.
+- `runDsp` (`:243-291`): move `const bool aec = speakerAecActive_.load();` from `:265` to the top
+  of the function. Before `hpf_.process` (`:252`) add
+  `if (aec && afcMode_.load(std::memory_order_relaxed) != kAfcOff) afc_.process(buf, numFrames);`.
+  Between the master block (`:275-279`) and `comp_.limit` (`:282`) add
+  `if (aec) guard_.process(buf, numFrames, channels, afc_.fbShareDb());`.
+- `processBothStreamsReady` (`:293-322`): after the output copy and zero-fill (`:317-320`) add
+  `if (speakerAecActive_.load()) afc_.pushReference(out, numOutputFrames);`. The reference is
+  exactly what went to the speaker, including the zero-fill.
+- `jni_bridge.cpp`: add `nativeGetHowlEvents` returning `jint`, modeled on `nativeGetRmsLevel`
+  (`:70`). `AudioEnginePlugin.kt`: add `"howl" to nativeGetHowlEvents()` to the level map
+  (`:240-244`), and declare `private external fun nativeGetHowlEvents(): Int` next to `:401`.
+- Earphone path: with `aec == false`, nothing new runs, so the output is bit-exact.
+- Acceptance (build): `flutter build apk --debug`, `flutter analyze`, sim still ALL PASS.
+- Acceptance (device, two Android phones including the lowest-end one available; speaker mode,
+  boost on, karaoke preset, phone flat on a table):
+  1. Added stable gain: raise the master slider until a howl lasts more than 2 s, and note the value.
+     Do this 3 times with `adb shell setprop debug.echomic.afc off` and 3 times with the default,
+     restarting echo after each `setprop` because the property is read when streams open. Gain is
+     20·log10(master_default / master_off), as a median. **Gate ≥ +3 dB on both phones.** If the
+     default never howls at maximum master, record "≥" and pass.
+  2. CPU on the low-end phone: `adb shell top -H -p <pid>`, audio callback thread CPU%, `off` vs.
+     default, while singing for 60 s. The increase must be ≤ 5 percentage points of one core, with
+     no new audible glitches.
+  3. Pitch panel: a 220 Hz and a 440 Hz tone from a second device 30 cm away. The panel reading with
+     `off` and with the default must be the same note, within ±5 cents if the panel shows cents.
+  4. Latency: `getLatencyMs` (`audio_engine.cpp:206`) is unchanged within ±2 ms.
+  5. Hand test: while singing, cup and uncup a hand over the phone 5 times. No howl lasts more
+     than 2 s, and the singing never audibly drops when there is no howl.
+  6. Earphones: wired earphone session sounds unchanged.
+- If 1 fails or the canceller is audible (warble, voice thinning): set `kAfcSubtractDefault = false`
+  (cut rule 5) and re-run 2, 3 and 5.
+
+## Step 17 — [NATIVE] iOS: same canceller + guard through DspBridge (replaces step 8)
+Files: `ios/Runner/DspBridge.h`, `ios/Runner/DspBridge.mm`, `ios/Runner/AudioEngine.swift`,
+`ios/Runner/AudioEnginePlugin.swift`. No pbxproj change (same relative-include pattern as
+`DspBridge.mm:3-4`).
+- `DspBridge.h/.mm`: mirror the `pc_*` block (`.h:14-24`, `.mm:6-28`) as `FeedbackCancellerHandle`
+  (`fc_create/fc_destroy/fc_prepare/fc_set_subtract/fc_process/fc_push_reference/fc_share_db`) and
+  `SpeakerGuardHandle` (`sg_create/sg_destroy/sg_prepare/sg_process(…, float fbShareDb)/sg_events`).
+- `AudioEngine.swift`:
+  - next to `:174`: `private let afcH: OpaquePointer = fc_create()` and
+    `private let guardH: OpaquePointer = sg_create()`.
+  - `:289` `deinit { pc_destroy(tuner) }` becomes
+    `deinit { pc_destroy(tuner); fc_destroy(afcH); sg_destroy(guardH) }`.
+  - after `:379` `pc_prepare(...)`: `fc_prepare` and `sg_prepare`. Read
+    `UserDefaults.standard.string(forKey: "afcMode")` (settable as launch argument `-afcMode off|est`)
+    and store it in a plain `let`-captured value for the render closure.
+  - render `:874-898`: after `ring.readInterleaved` (`:874`) and before `hpf.process` (`:876`):
+    `if speakerAecActive && afcMode != off { fc_process(afcH, scratch, Int32(count)) }`. Split the
+    `:894-897` loop: multiply by `vol`, then `if speakerAecActive { sg_process(guardH, scratch,
+    Int32(count), Int32(channels), fc_share_db(afcH)) }`, then compute `sumSq`. After the
+    de-interleave (`:900-906`): `if speakerAecActive { fc_push_reference(afcH, scratch, Int32(count)) }`.
+    iOS has no limiter in this render path (verified at `:876-898`), so the reference is the
+    post-master scratch.
+  - `var howlEvents: Int { Int(sg_events(guardH)) }` next to `pitchHz` (`:287`).
+- `AudioEnginePlugin.swift:213`: add `"howl": self.engine.howlEvents` to the level dictionary.
+- Acceptance: CI `ios` job (`flutter build ios --release --no-codesign`). Device (iPhone via the
+  Mac server): checks 1, 3, 5 and 6 from step 16, with `-afcMode off` vs. default in the Xcode
+  scheme. Same ≥ +3 dB gate. If it fails, apply cut rule 6.
+
+---
+
 ## Shipping order and review notes
 - Ship anytime: 1 (ops/tool), 2, 3, 4, 10, all Dart/docs only.
-- 5 → 6 → 7 → 8 are sequential native work. 9 can ship with 7 even if 8 slips, because iOS simply
+- Native, sequential: 5 (done) → 11 → 12 → 13 → 14 → 15 → 16 → 17. Steps 6, 7 and 8 are
+  superseded and must not be built. Step 9 ships with 16 even if 17 slips, because iOS simply
   reports no howl count.
-- [NATIVE] steps that need DSP/realtime review: 5 (harness), 6, 7, 8.
+- Stop points: after 12 (cut rule 1/2), after 13 (cut rule 3), at 16/17 device checks (cut rules
+  5/6). Each stop leaves main in a shippable state, because 11-15 add no app wiring.
+- [NATIVE] steps that need DSP/realtime review: 5 (harness), 11, 12, 13, 15, 16, 17 (14 only if it
+  changes the app).
 - Unverified items to keep in mind: GA's documented Android-only scope of app_remove, the exact
-  build behind App Store 1.0.2, App Store `ct`/`pt` tracking, and whether share text survives per
-  target.
+  build behind App Store 1.0.2, App Store `ct`/`pt` tracking, whether share text survives per
+  target, the contents of PMC7545262, how much the existing 8 Hz shift moves *perceived* sung
+  pitch, and how the platform AEC/NS/AGC interacts with an in-app canceller (only step 16/17
+  device checks can answer the last one).
