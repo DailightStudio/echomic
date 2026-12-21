@@ -236,7 +236,7 @@ final class AudioEnginePlugin: NSObject {
             if mrState == 4 && self.lastMrState != 4 {
                 sink(["type": "mr", "error": "unsupportedRate"])
             }
-            self.mrController.onPoll(mrState)  // every tick: MrPlayState needs each reading
+            self.mrController.onPoll(mrState, ends: Int(mr_end_count(self.engine.mr)))  // every tick: MrPlayState needs each reading
             self.lastMrState = mrState
             // 녹음 상태 변화: engine stops it on its own (cap, engine stop)
             let recording = self.engine.isRecording
@@ -291,9 +291,10 @@ final class MrPlayState {
 
     private var seekAtEnd = false    // the user seeked: the next play() resumes there, no rewind
     private var playPending = false  // play() waits for a seek to leave ENDED: not a (new) end yet
+    private var pendingEnds = 0      // native end count when that play() was pressed
 
-    func onSeek(_ nativeState: Int) {
-        observe(nativeState)
+    func onSeek(_ nativeState: Int, ends: Int) {
+        observe(nativeState, ends)
         if nativeState == Self.stateEnded { seekAtEnd = true }
     }
 
@@ -306,19 +307,22 @@ final class MrPlayState {
     }
 
     /// True when play() must queue a seek to 0 first. Call only when play() goes ahead.
-    func onPlay(_ nativeState: Int) -> Bool {
-        observe(nativeState)
+    func onPlay(_ nativeState: Int, ends: Int) -> Bool {
+        observe(nativeState, ends)
         if nativeState != Self.stateEnded { return false }
         let rewind = !seekAtEnd || playPending
         seekAtEnd = false
         playPending = true
+        pendingEnds = ends
         return rewind
     }
 
-    func onPoll(_ nativeState: Int) { observe(nativeState) }
+    func onPoll(_ nativeState: Int, ends: Int) { observe(nativeState, ends) }
 
-    private func observe(_ nativeState: Int) {
-        if nativeState != Self.stateEnded { clear() }
+    // `ends` is native's end count. A restart that played and ended again between two ticks leaves the
+    // state ENDED all along, but the count moved past the one play() saw: that is a real end.
+    private func observe(_ nativeState: Int, _ ends: Int) {
+        if nativeState != Self.stateEnded || (playPending && ends != pendingEnds) { clear() }
     }
 
     private func clear() {
@@ -391,19 +395,27 @@ final class MrTransport {
     }
 
     // ---- any thread ---------------------------------------------------------------------------
-    /// `allowed` is re-checked on the queue right before the load; false -> error `recording`.
-    func load(path: String, allowed: @escaping () -> Bool, done: @escaping (LoadResult) -> Void) {
+    /// Runs `body` unless a recording runs/starts (AudioEngine.whenNotRecording); false = refused.
+    typealias Gate = (() -> Void) -> Bool
+
+    /// The decision (recording or not) and the mr_load / mr_unload it allows happen inside `gate`, so a
+    /// recording that starts meanwhile sees the new song or none, never one that changes under it.
+    /// Refused -> error `recording`.
+    func load(path: String, gate: @escaping Gate, done: @escaping (LoadResult) -> Void) {
         queue.async { [self] in
-            doLoad(path: path, allowed: allowed, done: done)
+            doLoad(path: path, gate: gate, done: done)
             reschedule(after: 0)
         }
     }
 
-    func unload(done: @escaping () -> Void) {
+    /// `done(false)`: refused, a recording runs (the song stays).
+    func unload(gate: @escaping Gate, done: @escaping (Bool) -> Void) {
         queue.async { [self] in
-            closeSource()
-            mr_unload(mr)
-            done()
+            let ok = gate {
+                closeSource()
+                mr_unload(mr)
+            }
+            done(ok)
         }
     }
 
@@ -444,8 +456,13 @@ final class MrTransport {
     }
 
     private func armGuard(freeBefore: Int) {
+        let limit = Self.ringFrames - max(Self.ringFrames - freeBefore, Self.seekReserve)
+        // A guard still armed (no block finished since: the free count is exactly what our pushes left)
+        // keeps protecting the original content: freeBefore no longer counts it, so the new limit alone
+        // would be looser. Only a stored tail lets go.
+        let stillArmed = guardOn && freeBefore == Self.ringFrames - guardPushed
+        guardLimit = stillArmed ? min(guardLimit, limit) : limit
         guardPushed = 0
-        guardLimit = Self.ringFrames - max(Self.ringFrames - freeBefore, Self.seekReserve)
         // Not running: no audio block can be in flight.
         guardOn = isRunning()
     }
@@ -461,30 +478,41 @@ final class MrTransport {
         return max(0, guardLimit - guardPushed)
     }
 
-    private func doLoad(path: String, allowed: () -> Bool, done: (LoadResult) -> Void) {
-        // Checked here, not only where the call arrived: a recording may have started in between.
-        // Nothing is touched, the current song keeps playing.
-        if !allowed() {
+    private func doLoad(path: String, gate: Gate, done: (LoadResult) -> Void) {
+        // The slow part (opening the file) runs outside the gate; the old song keeps playing meanwhile.
+        let opened: (file: AVAudioFile, buf: AVAudioPCMBuffer)?
+        if let f = try? AVAudioFile(forReading: URL(fileURLWithPath: path)),
+           f.processingFormat.sampleRate >= 1, f.processingFormat.channelCount > 0, f.length > 0,
+           let buf = AVAudioPCMBuffer(pcmFormat: f.processingFormat,
+                                      frameCapacity: AVAudioFrameCount(Self.chunkFrames)) {
+            opened = (f, buf)
+        } else {
+            opened = nil
+        }
+        // Checked here, in the same gate as everything that touches the player: a recording that started
+        // while the file opened is not changed under. Refused: nothing touched, the current song plays on.
+        var result = LoadResult()
+        if !gate({ result = commitLoad(opened) }) {
             done(LoadResult(error: "recording"))
             return
         }
+        done(result)
+    }
+
+    // Inside the gate.
+    private func commitLoad(_ opened: (file: AVAudioFile, buf: AVAudioPCMBuffer)?) -> LoadResult {
         closeSource()  // no push can follow from here on
         setDuration(0)
-        guard let f = try? AVAudioFile(forReading: URL(fileURLWithPath: path)),
-              f.processingFormat.sampleRate >= 1, f.processingFormat.channelCount > 0, f.length > 0,
-              let buf = AVAudioPCMBuffer(pcmFormat: f.processingFormat,
-                                         frameCapacity: AVAudioFrameCount(Self.chunkFrames)) else {
+        guard let (f, buf) = opened else {
             mr_unload(mr)  // the old song is gone; do not leave it loaded without a producer
-            done(LoadResult(error: "unreadable"))
-            return
+            return LoadResult(error: "unreadable")
         }
         let rate = Int(f.processingFormat.sampleRate.rounded())
         let freeBefore = Int(mr_free_frames(mr))
         let rc = mr_load(mr, Int32(rate), f.length)
         if rc != 0 {
             mr_unload(mr)
-            done(LoadResult(error: rc == 1 ? "unsupportedRate" : "unreadable"))
-            return
+            return LoadResult(error: rc == 1 ? "unsupportedRate" : "unreadable")
         }
         armGuard(freeBefore: freeBefore)
         file = f
@@ -497,8 +525,8 @@ final class MrTransport {
         pushStalls = 0
         let dur = f.length * 1000 / Int64(rate)
         setDuration(dur)
-        done(LoadResult(error: nil, durationMs: dur, sampleRate: rate,
-                        channels: Int(f.processingFormat.channelCount)))
+        return LoadResult(error: nil, durationMs: dur, sampleRate: rate,
+                          channels: Int(f.processingFormat.channelCount))
     }
 
     private func doSeek(_ ms: Int64) {
@@ -605,14 +633,23 @@ final class MrController {
     }
 
     /// Every poll tick, with the native state.
-    func onPoll(_ nativeState: Int) { state.onPoll(nativeState) }
+    func onPoll(_ nativeState: Int, ends: Int) { state.onPoll(nativeState, ends: ends) }
 
     /// True when `call` was an MR method (result is answered).
     func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) -> Bool {
         let args = call.arguments as? [String: Any]
         switch call.method {
         case "mrSupported":
+            // Plan_grow_109 M6 spike gate: whether the record tap's when.sampleTime and the MR node's
+            // render mSampleTime differ by a constant offset was never checked on a device, so the
+            // recording mix may be misaligned. Until it passes (DEBUG NSLog "echomic: MR spike
+            // tap.sampleTime=... diff=..." in AudioEngine.mixMrIntoTap: diff must stay constant) only
+            // DEBUG builds offer MR; Dart hides it when unsupported. Then return true unconditionally.
+            #if DEBUG
             result(true)
+            #else
+            result(false)
+            #endif
         case "mrLoad":
             load(args, result)
         case "mrUnload":
@@ -620,8 +657,13 @@ final class MrController {
             if engine.isRecording {
                 result(false)
             } else {
-                state.onUnload()
-                transport.unload { DispatchQueue.main.async { result(true) } }
+                let eng = engine
+                transport.unload(gate: { eng.whenNotRecording($0) }) { ok in
+                    DispatchQueue.main.async { [self] in
+                        if ok { state.onUnload() }  // a refused unload touched nothing
+                        result(ok)
+                    }
+                }
             }
         case "mrPlay":
             result(play())
@@ -633,7 +675,7 @@ final class MrController {
                 result(FlutterError(code: "bad_args", message: "ms missing", details: nil))
                 return true
             }
-            state.onSeek(Int(mr_state(engine.mr)))
+            state.onSeek(Int(mr_state(engine.mr)), ends: Int(mr_end_count(engine.mr)))
             transport.seek(ms: ms)
             result(nil)
         case "mrVolume":
@@ -672,9 +714,10 @@ final class MrController {
             result(["error": "unreadable"])
             return
         }
-        // The decoder opens the checked, symlink-resolved file; recording is re-checked on the queue.
+        // The decoder opens the checked, symlink-resolved file; recording is re-checked on the queue,
+        // atomically with the load.
         let eng = engine
-        transport.load(path: file.path, allowed: { !eng.isRecording }) { r in
+        transport.load(path: file.path, gate: { eng.whenNotRecording($0) }) { r in
             DispatchQueue.main.async { [self] in
                 state.onLoadResult(r.error)
                 if let e = r.error {
@@ -691,7 +734,7 @@ final class MrController {
         let s = Int(mr_state(engine.mr))
         if s == MrPlayState.stateNone || s == MrPlayState.stateError { return false }
         // Ended and no seek of the user waiting: replay from the start.
-        if state.onPlay(s) { transport.seek(ms: 0) }
+        if state.onPlay(s, ends: Int(mr_end_count(engine.mr))) { transport.seek(ms: 0) }
         mr_set_playing(engine.mr, true)
         transport.wake()
         return true

@@ -261,6 +261,11 @@ final class AudioEngine: NSObject {
     private var mrDbgTapCount = 0
     #endif
     private(set) var isRecording = false
+    // Recording gate, any thread. startRecording decides "mix the MR" and raises it under this lock; the MR
+    // decode queue checks it and runs mr_load / mr_unload under the same lock (whenNotRecording), so a
+    // load can neither slip in between that decision and the first tap buffer nor change the song mid-take.
+    private let recGate = NSLock()
+    private var recGateOn = false
     private(set) var lastRecordingPath: String?
     private(set) var lastRecordStopReason: String?
 
@@ -522,16 +527,37 @@ final class AudioEngine: NSObject {
 
     // MARK: - Recording (post-limiter = exactly what reaches the output)
 
+    /// Runs `body` (any thread) unless a recording runs or is starting; false = refused, body not run.
+    /// The gate is held during `body`: keep it short (no file open, no waiting).
+    func whenNotRecording(_ body: () -> Void) -> Bool {
+        recGate.lock()
+        defer { recGate.unlock() }
+        if recGateOn { return false }
+        body()
+        return true
+    }
+
+    private func setRecGate(_ on: Bool) {
+        recGate.lock()
+        recGateOn = on
+        recGate.unlock()
+    }
+
     /// Starts writing the limiter output to an AAC .m4a at `path`. Main thread.
     func startRecording(path: String, maxSeconds: Int) -> Bool {
         guard isRunning, !isRecording else { return false }
         // With an MR loaded the recording is voice (tapped before the limiter, so the MR is not in it)
         // + the MR delayed by the round trip, through the MR player's own limiter; without one it is the
-        // limiter output exactly as before. Load/unload are refused while recording, so this holds.
+        // limiter output exactly as before (the limiter tap, bit-identical). Decided once per take, under
+        // the gate that load/unload also take, and held until stopRecording: the MR cannot appear or
+        // change mid-take. (Per-buffer deciding would need the limiter re-applied to a reverb tap.)
+        recGate.lock()
         let mixMr = mr_state(mr) != 0
+        recGateOn = true
+        recGate.unlock()
         let tapNode: AVAudioNode = mixMr ? reverb : limiter
         let fmt = tapNode.outputFormat(forBus: 0)
-        guard fmt.sampleRate > 0, fmt.channelCount > 0 else { return false }
+        guard fmt.sampleRate > 0, fmt.channelCount > 0 else { setRecGate(false); return false }
         let url = URL(fileURLWithPath: path)
         var settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
@@ -553,6 +579,7 @@ final class AudioEngine: NSObject {
         }
         guard let recordFile = file else {
             NSLog("echomic: cannot create recording file at \(path)")
+            setRecGate(false)
             return false
         }
 
@@ -674,6 +701,7 @@ final class AudioEngine: NSObject {
         recMixBuf = nil
         recLock.unlock()
         isRecording = false
+        setRecGate(false)
         lastRecordStopReason = reason
         // D was frozen while recording: catch up now (the delay may have moved).
         if removeTap && isRunning { updateMrRecordDelay() }

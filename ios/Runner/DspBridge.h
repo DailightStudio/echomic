@@ -56,6 +56,8 @@ void mr_mix_record(MrPlayerHandle* _Nonnull h, float* _Nonnull voice, int frames
 int64_t mr_position_ms(const MrPlayerHandle* _Nonnull h);
 // 0 none, 1 paused, 2 playing, 3 ended, 4 error (loaded but unplayable at the stream rate).
 int mr_state(const MrPlayerHandle* _Nonnull h);
+// Songs that played to their end since creation (wraps; compare for inequality only).
+int mr_end_count(const MrPlayerHandle* _Nonnull h);
 
 // Lock-free float cell for main-thread -> render-thread parameter handoff
 // (std::atomic<float>, relaxed store/load; same design as the Android echo

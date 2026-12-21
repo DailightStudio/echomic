@@ -78,6 +78,8 @@ int64_t mr_position_ms(const MrPlayerHandle* h) { return h->mr.positionMs(); }
 
 int mr_state(const MrPlayerHandle* h) { return h->mr.state(); }
 
+int mr_end_count(const MrPlayerHandle* h) { return static_cast<int>(h->mr.endCount()); }
+
 struct AtomicFloat {
     std::atomic<float> v;
     explicit AtomicFloat(float x) : v(x) {}
