@@ -225,4 +225,99 @@ void main() {
     expect(lastTone(), 0.9);
     Premium.reset();
   });
+
+  group('a lapsed trial does not carry its sound into a new session', () {
+    final t0 = DateTime(2026, 12, 21, 12);
+    var clock = t0;
+    const storedVintage = {
+      'echoDelayMs': 300.0,
+      'echoFeedback': 0.45,
+      'reverbMix': 0.25,
+      'echoTone': 0.7,
+    };
+
+    setUp(() {
+      clock = t0;
+      Premium.now = () => clock;
+    });
+
+    Future<void> entitledHome(WidgetTester tester) async {
+      await Premium.grantTrial(Premium.trialLength);
+      arrange(storedVintage);
+      await pumpHome(tester);
+      expect(
+          tester
+              .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '빈티지'))
+              .selected,
+          isTrue);
+    }
+
+    testWidgets('trial over by the clock at Start: the engine gets the default',
+        (tester) async {
+      await entitledHome(tester);
+      // The expiry timer has not fired (device slept), so nobody refreshed.
+      clock = t0.add(const Duration(minutes: 16));
+      expect(Premium.active.value, isTrue);
+      expect(Premium.entitled, isFalse);
+      await start(tester);
+      expect((calls['setEchoDelay']!.last as Map)['delayMs'], 120.0);
+      expect(lastTone(), 0.0);
+      final p = await SharedPreferences.getInstance();
+      expect(p.getDouble('echoTone'), 0.0);
+      Premium.reset();
+    });
+
+    testWidgets('trial ends while stopped: the style falls back at once',
+        (tester) async {
+      await entitledHome(tester);
+      clock = t0.add(const Duration(minutes: 16));
+      Premium.refresh();
+      await tester.pump();
+      expect(Premium.active.value, isFalse);
+      expect(
+          tester
+              .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '빈티지'))
+              .selected,
+          isFalse);
+      final p = await SharedPreferences.getInstance();
+      expect(p.getDouble('echoTone'), 0.0);
+      Premium.reset();
+    });
+
+    testWidgets('a session in progress keeps its sound until it stops',
+        (tester) async {
+      await entitledHome(tester);
+      await start(tester);
+      expect(lastTone(), 0.7);
+      final delayCalls = calls['setEchoDelay']!.length;
+      clock = t0.add(const Duration(minutes: 16));
+      Premium.refresh();
+      await tester.pump();
+      expect(calls['setEchoDelay']!.length, delayCalls);
+      expect(lastTone(), 0.7);
+      await tester.tap(find.byIcon(Icons.stop_rounded));
+      await tester.pump();
+      for (var i = 0; i < 3; i++) {
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      final p = await SharedPreferences.getInstance();
+      expect(p.getDouble('echoTone'), 0.0);
+      Premium.reset();
+    });
+
+    testWidgets('a tone slider drag after the trial ended sends nothing',
+        (tester) async {
+      await entitledHome(tester);
+      await start(tester);
+      final sent = calls['setEchoTone']!.length;
+      clock = t0.add(const Duration(minutes: 16));
+      toneSlider(tester).onChanged!(0.2); // thumb still down at expiry
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(calls['setEchoTone']!.length, sent);
+      expect(lastTone(), 0.7);
+      expect(find.byType(LockedSlider), findsOneWidget);
+      Premium.reset();
+    });
+  });
 }

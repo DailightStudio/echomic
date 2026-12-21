@@ -55,9 +55,25 @@ class PitchScorer {
   static const double accuracyWeight = 0.8;
   static const double steadinessWeight = 0.2;
 
+  /// A run is closed (and counted) at this length and the next frame starts a
+  /// new one, so one very long note cannot grow the buffers without bound.
+  static const int _maxRunFrames = 400; // 20 s
+
+  /// How much of the window's own scatter (standard deviation, semitones) is
+  /// added to the 50 cent limit for calling a step. A wide vibrato makes the
+  /// window mean wander further than a steady note's does, a step between two
+  /// notes has the scatter of the step itself, so this tolerates the first
+  /// and still cuts the second.
+  static const double _scatterSlack = 0.2;
+
+  /// Trend (least-squares change over a run, semitones) a held note may have
+  /// before it costs accuracy: wide vibrato cut mid-cycle leaves a little.
+  static const double _driftSlack = 0.5;
+
   final List<double> _run = <double>[]; // raw frames of the current run
-  final List<double> _runSmooth = <double>[]; // sliding mean at each of them
-  final List<double> _window = <double>[]; // last frames of the run, for the mean
+  double _runSum = 0; // sum of _run, kept so a frame is O(1)
+  final List<double> _window =
+      <double>[]; // last frames of the run, for the mean
   double _windowSum = 0;
   final List<double> _noteDevCents = <double>[];
   final List<double> _frameDiffCents = <double>[];
@@ -69,7 +85,7 @@ class PitchScorer {
 
   void reset() {
     _run.clear();
-    _runSmooth.clear();
+    _runSum = 0;
     _window.clear();
     _windowSum = 0;
     _noteDevCents.clear();
@@ -92,11 +108,17 @@ class PitchScorer {
     if (_window.length > _minHeldFrames) _windowSum -= _window.removeAt(0);
     final smooth = _windowSum / _window.length;
     if (_run.isNotEmpty) {
-      final center = (_runSmooth.fold(0.0, (a, b) => a + b) / _run.length)
-          .roundToDouble();
+      // Raw mean of the run, not a mean of means: a few early window means of a
+      // wide vibrato are off by the swing and would drag the centre with them.
+      final center = (_runSum / _run.length).roundToDouble();
       // A mean over only a few frames of a wide vibrato is still off by up to
       // the swing, so a young window needs a full semitone to call a step.
-      final limit = _window.length < _minHeldFrames ? 1.0 : 0.5;
+      var limit = _window.length < _minHeldFrames ? 1.0 : 0.5;
+      var ss = 0.0;
+      for (final w in _window) {
+        ss += (w - smooth) * (w - smooth);
+      }
+      limit += _scatterSlack * math.sqrt(ss / _window.length);
       if ((smooth - center).abs() > limit) {
         // The newest [moved] frames (the last is [midi]) belong to the new
         // note; the mean only crossed after a few of them. Cut them off the
@@ -104,24 +126,22 @@ class PitchScorer {
         final moved =
             math.min(_window.length - _changeIndex(), _run.length + 1);
         final fresh = _window.sublist(_window.length - moved);
-        _run.length -= moved - 1;
-        _runSmooth.length -= moved - 1;
+        for (var i = 0; i < moved - 1; i++) {
+          _runSum -= _run.removeLast();
+        }
         _closeRun();
         _window
           ..clear()
           ..addAll(fresh);
         _windowSum = fresh.fold(0.0, (a, b) => a + b);
-        var sum = 0.0;
-        for (var i = 0; i < fresh.length; i++) {
-          sum += fresh[i];
-          _run.add(fresh[i]);
-          _runSmooth.add(sum / (i + 1));
-        }
+        _run.addAll(fresh);
+        _runSum = _windowSum;
         return;
       }
     }
     _run.add(midi);
-    _runSmooth.add(smooth);
+    _runSum += midi;
+    if (_run.length >= _maxRunFrames) _closeRun();
   }
 
   /// Index in [_window] of the first frame of the newest note: the split that
@@ -152,10 +172,33 @@ class PitchScorer {
     return e;
   }
 
+  /// Least-squares change over the run in semitones (slope x length): about 0
+  /// for a note with vibrato, the whole excursion for a glide.
+  double _drift() {
+    final n = _run.length;
+    final xm = (n - 1) / 2;
+    var ym = 0.0;
+    for (final y in _run) {
+      ym += y;
+    }
+    ym /= n;
+    var sxy = 0.0, sxx = 0.0;
+    for (var i = 0; i < n; i++) {
+      sxy += (i - xm) * (_run[i] - ym);
+      sxx += (i - xm) * (i - xm);
+    }
+    return sxx == 0 ? 0 : sxy / sxx * (n - 1);
+  }
+
   void _closeRun() {
     if (_run.length >= _minHeldFrames) {
       final note = _median(_run).round();
-      _noteDevCents.add((_median(_run) - note).abs() * 100);
+      // A glide or a chromatic run crosses the grid: its median can land on a
+      // semitone, yet the singer was not holding it. Whatever trend a note has
+      // beyond [_driftSlack] counts as off-pitch.
+      final dev = math.max((_median(_run) - note).abs() * 100,
+          (_drift().abs() - _driftSlack) * 100);
+      _noteDevCents.add(dev);
       for (var i = 1; i < _run.length; i++) {
         _frameDiffCents.add((_run[i] - _run[i - 1]).abs() * 100);
       }
@@ -163,7 +206,7 @@ class PitchScorer {
       if (_noteDevCents.length == 1 || note > _high) _high = note;
     }
     _run.clear();
-    _runSmooth.clear();
+    _runSum = 0;
   }
 
   /// Null until there is enough singing to judge (20 s voiced, 8 held notes).

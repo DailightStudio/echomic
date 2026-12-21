@@ -35,8 +35,9 @@ class Premium {
   /// monotonic budget anyway.
   static const _skew = Duration(minutes: 1);
 
-  /// How often a running trial is re-checked and its used time saved, so a
-  /// killed process loses at most this much of the budget.
+  /// How often a running trial is re-checked and its used time saved. A save
+  /// charges this much ahead (see [_persist]), so a killed process cannot get
+  /// more than this much unpaid use out of the budget.
   static const _tick = Duration(seconds: 30);
 
   /// Overridable clock for tests.
@@ -113,24 +114,30 @@ class Premium {
     _clearState();
     try {
       final prefs = await SharedPreferences.getInstance();
-      final ms = prefs.getInt(_trialKey);
-      if (ms != null) {
-        final until = DateTime.fromMillisecondsSinceEpoch(ms);
-        final startMs = prefs.getInt(_startKey);
-        _trialUntil = until;
-        // Saved by an older build, which kept no grant time: only the expiry
-        // check applies to it.
-        _trialStart = startMs != null
-            ? DateTime.fromMillisecondsSinceEpoch(startMs)
-            : until.subtract(_maxAhead);
-        _usedBase = Duration(milliseconds: prefs.getInt(_usedKey) ?? 0);
-        _segStart = uptime();
+      final untilMs = prefs.get(_trialKey);
+      final startMs = prefs.get(_startKey);
+      final usedMs = prefs.get(_usedKey);
+      if (untilMs != null || startMs != null || usedMs != null) {
+        // All three or nothing: a missing or odd key means the pair was not
+        // written by us (or half-written), so no trial is better than a guess.
+        if (untilMs is int &&
+            startMs is int &&
+            usedMs is int &&
+            usedMs >= 0 &&
+            usedMs <= trialLength.inMilliseconds &&
+            startMs <= untilMs) {
+          _trialUntil = DateTime.fromMillisecondsSinceEpoch(untilMs);
+          _trialStart = DateTime.fromMillisecondsSinceEpoch(startMs);
+          _usedBase = Duration(milliseconds: usedMs);
+          _segStart = uptime();
+        }
         if (trialLeft == null) {
           _clearState();
           await _persist();
         }
       }
     } catch (e) {
+      _clearState();
       debugPrint('loading premium trial failed: $e');
     }
     _refresh();
@@ -187,14 +194,21 @@ class Premium {
 
   /// Save the used budget now (app going to the background).
   static void _flush() {
-    if (!owned && _trialUntil != null) _persist();
+    if (!owned && _trialUntil != null) _persist(exact: true);
   }
 
   /// Writes the current trial, or removes it when there is none. Reads the
   /// state before the first await so a later change cannot be overwritten.
-  static Future<void> _persist() async {
+  ///
+  /// Unless [exact], the saved used time is charged one [_tick] ahead: if the
+  /// process is killed before the next save, the segment it was running is
+  /// already paid for, so kill + clock wind-back cannot farm free minutes. A
+  /// clean flush ([exact]) writes the true value back.
+  static Future<void> _persist({bool exact = false}) async {
     final until = _trialUntil, start = _trialStart;
-    final used = _used.inMilliseconds;
+    var usedD = exact ? _used : _used + _tick;
+    if (usedD > trialLength) usedD = trialLength;
+    final used = usedD.inMilliseconds;
     try {
       final prefs = await SharedPreferences.getInstance();
       if (until == null || start == null) {

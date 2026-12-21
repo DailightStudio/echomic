@@ -306,7 +306,26 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // Lock icons follow the entitlement. A premium style that is already playing
   // when a trial ends keeps playing until the next preset change.
   void _onPremiumChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    // Stopped: the premium sound goes with the entitlement. Running: it plays
+    // on until stop (see [_toggle]).
+    final fellBack = !_running && _fallBackIfLapsed();
+    setState(() {});
+    if (fellBack) _savePrefs();
+  }
+
+  // A premium style or tone does not outlive the entitlement: back to the
+  // default preset and no tone. Changes fields only (call inside setState or
+  // before one); true when something changed and the prefs need saving.
+  bool _fallBackIfLapsed() {
+    if (Premium.entitled || !(_echoTone > 0 || _isPremiumStyleActive())) {
+      return false;
+    }
+    _echoDelayMs = _kDefaultPreset.delayMs;
+    _echoFeedback = _kDefaultPreset.feedback;
+    _reverbMix = _kDefaultPreset.reverb;
+    _echoTone = _kDefaultPreset.tone;
+    return true;
   }
 
   @override
@@ -457,15 +476,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _echoFeedback = p.getDouble('echoFeedback') ?? _kDefaultPreset.feedback;
       _reverbMix = p.getDouble('reverbMix') ?? _kDefaultPreset.reverb;
       _echoTone = (p.getDouble('echoTone') ?? 0.0).clamp(0.0, 1.0);
-      // A premium style or tone saved while entitled does not outlive the
-      // entitlement: back to the default preset and no tone.
-      if (!Premium.entitled && (_echoTone > 0 || _isPremiumStyleActive())) {
-        _echoDelayMs = _kDefaultPreset.delayMs;
-        _echoFeedback = _kDefaultPreset.feedback;
-        _reverbMix = _kDefaultPreset.reverb;
-        _echoTone = _kDefaultPreset.tone;
-        fellBack = true;
-      }
+      fellBack = _fallBackIfLapsed();
       _masterVolume = p.getDouble('masterVolume') ?? 1.0;
       _gateThresholdDb = p.getDouble('gateThresholdDb') ?? _kDefaultGateDb;
       for (int i = 0; i < 5; i++) {
@@ -739,13 +750,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         WakelockPlus.disable();
         final pitchScore = _pitchScorer.result();
         _resetLiveState();
+        var lapsed = false;
         setState(() {
           _running = false;
           _speakerAec = false;
           _latencyMs = null;
           _status = '정지됨';
           _hint = null;
+          // A trial that ended while singing: the premium sound ends too.
+          lapsed = _fallBackIfLapsed();
         });
+        if (lapsed) _savePrefs();
         final session = _session;
         _session = null;
         final played = session?.elapsed(sessionClock());
@@ -782,6 +797,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         // Android stops showing the dialog by itself after two denials.
         if (Platform.isAndroid) await Permission.notification.request();
 
+        // A style or tone from an earlier trial must not reach the engine.
+        if (_fallBackIfLapsed()) {
+          setState(() {});
+          _savePrefs();
+        }
         await _engine.setBoost(_boostEnabled);
         await _engine.setGain(_gain);
         await _engine.setEchoDelay(_echoDelayMs);
@@ -987,6 +1007,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                     ? '밝게'
                                     : '${(_echoTone * 100).round()}%',
                                 onChanged: (v) {
+                                  // The trial can end while the thumb is down.
+                                  if (!Premium.entitled) {
+                                    setState(() {});
+                                    return;
+                                  }
                                   setState(() => _echoTone = v);
                                   _sendParam('echoTone',
                                       () => _engine.setEchoTone(v));

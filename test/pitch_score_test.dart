@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:echomic/pitch.dart';
 import 'package:echomic/pitch_score.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -122,5 +123,93 @@ void main() {
     expect(s.result(), isNotNull);
     s.reset();
     expect(s.result(), isNull);
+  });
+
+  group('glides and chromatic runs are not held notes', () {
+    // Ramps of 12 semitones with a 100 ms breath between, 35 s. Totals
+    // before the step-aware start of 74029dc (a7aba47) for the same input:
+    // 79 and 58; at 0.2 it found no held note at all (null), so the cap there
+    // is simply "low".
+    final cap = {0.05: 79, 0.1: 58, 0.2: 30, 0.3: 30};
+    for (final e in cap.entries) {
+      test('glide at ${e.key} st/frame scores no higher than before', () {
+        final s = PitchScorer();
+        var p = 60.0;
+        for (var f = 0; f < 700; f++) {
+          if (p > 72) {
+            s.add(null);
+            s.add(null);
+            p = 60;
+          } else {
+            s.add(p);
+            p += e.key;
+          }
+        }
+        final r = s.result();
+        expect(r == null || r.total <= e.value, isTrue,
+            reason: 'total ${r?.total}, cap ${e.value}');
+      });
+    }
+
+    test('a chromatic run at 150 ms per semitone is null or low', () {
+      final s = PitchScorer();
+      for (var f = 0; f < 600; f++) {
+        s.add(60.0 + (f ~/ 3) % 24);
+      }
+      final r = s.result();
+      expect(r == null || r.total <= 40, isTrue, reason: 'total ${r?.total}');
+    });
+
+    test('legato steps of 300-450 ms and 2-12 semitones still score', () {
+      for (final frames in [6, 7, 9]) {
+        for (final jump in [2, 5, 12]) {
+          final s = PitchScorer();
+          for (var f = 0; f < 480; f++) {
+            s.add(60.0 + ((f ~/ frames).isEven ? 0 : jump));
+          }
+          final r = s.result();
+          expect(r, isNotNull, reason: '$frames frames, jump $jump');
+          expect(r!.total, greaterThanOrEqualTo(95),
+              reason: '$frames frames, jump $jump');
+        }
+      }
+    });
+  });
+
+  test('wide vibrato at random phase, through the smoother, stays scored', () {
+    // The smoother (median of 3) turns +-250 cents at 4-6 Hz (4-5 frames per
+    // cycle) into a +-1.7 semitone square wave that never passes its onset
+    // check, so those never reach the scorer; the rest must all be scored.
+    final rnd = math.Random(109);
+    for (final c in [
+      (100.0, [3.0, 3.5, 4.0, 5.0, 6.0, 6.5]),
+      (250.0, [3.0, 3.5, 6.5]),
+    ]) {
+      for (final hz in c.$2) {
+        for (var trial = 0; trial < 20; trial++) {
+          final phase = rnd.nextDouble() * 2 * math.pi;
+          final smoother = PitchSmoother();
+          final s = PitchScorer();
+          const melody = [60, 62, 64, 65, 67, 69, 71, 72];
+          for (var f = 0; f < 800; f++) {
+            final midi = melody[(f ~/ 40) % melody.length] +
+                c.$1 / 100 * math.sin(2 * math.pi * hz * f * 0.05 + phase);
+            s.add(smoother.add(440 * math.pow(2, (midi - 69) / 12).toDouble()));
+          }
+          expect(s.result(), isNotNull,
+              reason: '+-${c.$1} cents, $hz Hz, phase $phase');
+        }
+      }
+    }
+  });
+
+  test('a 160 s drone is split into bounded runs and still scores as held', () {
+    final s = PitchScorer();
+    for (var f = 0; f < 3200; f++) {
+      s.add(60.0 + 0.2 * math.sin(f * 0.7));
+    }
+    final r = s.result()!;
+    expect(r.heldNotes, 8); // 400-frame runs
+    expect(r.total, greaterThanOrEqualTo(80));
   });
 }

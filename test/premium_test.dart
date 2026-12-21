@@ -1,5 +1,6 @@
 import 'package:echomic/ads.dart';
 import 'package:echomic/premium.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -114,14 +115,23 @@ void main() {
   test('stored expiry within the slack survives a small clock correction',
       () async {
     final ahead = t0.add(const Duration(minutes: 19)).millisecondsSinceEpoch;
-    SharedPreferences.setMockInitialValues({'premiumTrialUntil': ahead});
+    SharedPreferences.setMockInitialValues({
+      'premiumTrialUntil': ahead,
+      'premiumTrialStart': t0.millisecondsSinceEpoch,
+      'premiumTrialUsedMs': 0,
+    });
     await Premium.load();
     expect(Premium.active.value, isTrue);
     // Within the slack, but one trial never offers more than 15 minutes.
     expect(Premium.trialLeft, const Duration(minutes: 15));
     Premium.reset();
+    installClocks();
     final beyond = t0.add(const Duration(minutes: 21)).millisecondsSinceEpoch;
-    SharedPreferences.setMockInitialValues({'premiumTrialUntil': beyond});
+    SharedPreferences.setMockInitialValues({
+      'premiumTrialUntil': beyond,
+      'premiumTrialStart': t0.millisecondsSinceEpoch,
+      'premiumTrialUsedMs': 0,
+    });
     await Premium.load();
     expect(Premium.active.value, isFalse);
     expect(await storedTrial(), isNull);
@@ -139,7 +149,8 @@ void main() {
     expect(await storedTrial(), isNull);
   });
 
-  test('a clock step back of seconds keeps the trial, minutes end it', () async {
+  test('a clock step back of seconds keeps the trial, minutes end it',
+      () async {
     await Premium.load();
     await Premium.grantTrial(const Duration(minutes: 15));
     clock = t0.subtract(const Duration(seconds: 30)); // NTP correction
@@ -188,7 +199,7 @@ void main() {
     await Premium.grantTrial(const Duration(minutes: 15));
     mono = const Duration(minutes: 10);
     clock = t0.add(const Duration(minutes: 10));
-    Premium.refresh(); // flushes the used budget
+    Premium.refresh(); // saves the used budget, one tick ahead
     clock = t0; // wound back 10 min: wall clock alone would say 15 left
     await Future<void>.delayed(Duration.zero); // let the save finish
     Premium.reset();
@@ -196,16 +207,138 @@ void main() {
     mono = Duration.zero; // new process
     await Premium.load();
     expect(Premium.active.value, isTrue);
-    expect(Premium.trialLeft, const Duration(minutes: 5));
-    mono = const Duration(minutes: 5);
+    // The save was not a clean flush, so the running 30 s segment is paid.
+    expect(Premium.trialLeft, const Duration(minutes: 4, seconds: 30));
+    mono = const Duration(minutes: 4, seconds: 30);
     Premium.refresh();
     expect(Premium.active.value, isFalse);
+  });
+
+  test('a clean flush on pause saves the exact used time', () async {
+    await Premium.load();
+    await Premium.grantTrial(const Duration(minutes: 15));
+    mono = const Duration(minutes: 10);
+    clock = t0.add(const Duration(minutes: 10));
+    TestWidgetsFlutterBinding.instance
+        .handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    clock = t0;
+    await Future<void>.delayed(Duration.zero);
+    Premium.reset();
+    installClocks();
+    mono = Duration.zero;
+    await Premium.load();
+    expect(Premium.trialLeft, const Duration(minutes: 5));
+    Premium.reset();
+  });
+
+  test('200 kill + wind-back + cold-start cycles of 29 s stay within 15:30',
+      () async {
+    await Premium.load();
+    await Premium.grantTrial(const Duration(minutes: 15));
+    var used = Duration.zero; // real app-open time the user got
+    var cycles = 0;
+    for (; cycles < 200; cycles++) {
+      Premium.reset(); // killed: no flush
+      installClocks();
+      mono = Duration.zero; // new process
+      clock = t0; // wall clock wound back to the grant
+      await Premium.load();
+      if (!Premium.entitled) break;
+      mono = const Duration(seconds: 29); // used 29 s, then killed
+      used += mono;
+      await Future<void>.delayed(Duration.zero);
+    }
+    expect(Premium.entitled, isFalse, reason: 'ended after $cycles cycles');
+    expect(used <= const Duration(minutes: 15, seconds: 30), isTrue,
+        reason: '$used');
+    expect((await SharedPreferences.getInstance()).getInt('premiumTrialUntil'),
+        isNull);
+  });
+
+  group('stored state is validated as a whole', () {
+    Map<String, Object> good() => {
+          'premiumTrialUntil':
+              t0.add(const Duration(minutes: 10)).millisecondsSinceEpoch,
+          'premiumTrialStart': t0.millisecondsSinceEpoch,
+          'premiumTrialUsedMs': const Duration(minutes: 5).inMilliseconds,
+        };
+
+    Future<void> expectCleared() async {
+      final p = await SharedPreferences.getInstance();
+      expect(Premium.active.value, isFalse);
+      expect(Premium.trialLeft, isNull);
+      for (final k in [
+        'premiumTrialUntil',
+        'premiumTrialStart',
+        'premiumTrialUsedMs'
+      ]) {
+        expect(p.containsKey(k), isFalse, reason: k);
+      }
+    }
+
+    test('the untampered state loads', () async {
+      SharedPreferences.setMockInitialValues(good());
+      await Premium.load();
+      expect(Premium.active.value, isTrue);
+      expect(Premium.trialLeft, const Duration(minutes: 10));
+      Premium.reset();
+    });
+
+    test('an expiry without a grant time is no trial', () async {
+      SharedPreferences.setMockInitialValues({
+        'premiumTrialUntil': good()['premiumTrialUntil']!,
+      });
+      await Premium.load();
+      await expectCleared();
+    });
+
+    test('a missing used time is no trial', () async {
+      SharedPreferences.setMockInitialValues(
+          good()..remove('premiumTrialUsedMs'));
+      await Premium.load();
+      await expectCleared();
+    });
+
+    test('leftover keys without an expiry are removed', () async {
+      SharedPreferences.setMockInitialValues(
+          good()..remove('premiumTrialUntil'));
+      await Premium.load();
+      await expectCleared();
+    });
+
+    for (final bad in <String, Object>{
+      'premiumTrialUsedMs': -1,
+      'premiumTrialUsedMs ': const Duration(minutes: 16).inMilliseconds,
+      'premiumTrialStart':
+          t0.add(const Duration(minutes: 11)).millisecondsSinceEpoch,
+    }.entries) {
+      test('${bad.key.trim()} = ${bad.value} clears everything', () async {
+        SharedPreferences.setMockInitialValues(
+            good()..[bad.key.trim()] = bad.value);
+        await Premium.load();
+        await expectCleared();
+      });
+    }
+
+    for (final key in [
+      'premiumTrialUntil',
+      'premiumTrialStart',
+      'premiumTrialUsedMs'
+    ]) {
+      test('a wrong-typed $key clears everything, valid siblings included',
+          () async {
+        SharedPreferences.setMockInitialValues(good()..[key] = 'garbage');
+        await Premium.load();
+        await expectCleared();
+      });
+    }
   });
 
   test('cold load with the budget already used is inactive and cleared',
       () async {
     SharedPreferences.setMockInitialValues({
-      'premiumTrialUntil': t0.add(const Duration(minutes: 15)).millisecondsSinceEpoch,
+      'premiumTrialUntil':
+          t0.add(const Duration(minutes: 15)).millisecondsSinceEpoch,
       'premiumTrialStart': t0.millisecondsSinceEpoch,
       'premiumTrialUsedMs': const Duration(minutes: 15).inMilliseconds,
     });
