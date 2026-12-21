@@ -88,8 +88,13 @@ void main() {
     await tester.pump();
   }
 
-  Future<void> route(WidgetTester tester, String output, String mode) async {
-    nativeRoute = {'output': output, 'mode': mode};
+  Future<void> route(WidgetTester tester, String output, String mode,
+      {double? latencyMs}) async {
+    nativeRoute = {
+      'output': output,
+      'mode': mode,
+      if (latencyMs != null) 'latencyMs': latencyMs,
+    };
     await emit(tester, {'type': 'route', ...nativeRoute});
     await tester.pump(const Duration(milliseconds: 800));
     await tester.runAsync(() => Future<void>.delayed(Duration.zero));
@@ -178,13 +183,40 @@ void main() {
 
       await route(tester, 'bluetooth', 'raw');
       expect(tip, findsOneWidget);
-      expect(find.textContaining('블루투스는'), findsOneWidget);
+      expect(find.textContaining('LE 오디오'), findsOneWidget);
       expect(find.textContaining('이어폰을 연결하면'), findsNothing);
       expect(find.byType(SnackBar), findsNothing);
 
       await route(tester, 'wired', 'raw');
       expect(tip, findsNothing);
       expect(find.byType(SnackBar), findsNothing);
+    });
+
+    testWidgets('the latency chip sits under the output and follows the route',
+        (tester) async {
+      await pumpHome(tester, running: true);
+      final chip = find.byKey(const Key('latencyChip'));
+      expect(chip, findsNothing); // nothing measured or remembered yet
+
+      await route(tester, 'wired', 'raw', latencyMs: 31.6);
+      expect(tester.widget<Text>(chip).data, '지연 약 32ms');
+      await route(tester, 'bluetooth', 'raw', latencyMs: 188.2);
+      expect(tester.widget<Text>(chip).data, '지연 약 188ms');
+      expect(find.textContaining('LE 오디오'), findsOneWidget);
+
+      // A reading the engine could not make keeps the last one for that output.
+      await route(tester, 'wired', 'raw');
+      expect(tester.widget<Text>(chip).data, '지연 약 32ms');
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getInt('latencyMs.wired'), 32);
+      expect(prefs.getInt('latencyMs.bluetooth'), 188);
+      // Under the live status line, inside the pinned stage, not in 고급 설정.
+      expect(
+          find.descendant(
+              of: find.byKey(const Key('liveStage')), matching: chip),
+          findsOneWidget);
+      expect(tester.getSize(find.byKey(const Key('liveStage'))).height,
+          lessThan(160));
     });
 
     testWidgets('the session button says 끝내기 and nothing else stops it',

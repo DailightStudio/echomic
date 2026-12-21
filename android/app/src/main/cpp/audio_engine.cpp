@@ -242,9 +242,12 @@ double AudioEngine::getLatencyMs() {
     double total = 0.0;
     auto in = inputStream_->calculateLatencyMillis();
     auto out = outputStream_->calculateLatencyMillis();
+    if (!in && !out) return -1.0;
     if (in) total += in.value();
     if (out) total += out.value();
-    if (!in && !out) return -1.0;
+    // Oboe gives no input timestamp: without it only half the round trip is known. Add the same typical
+    // input latency the MR record delay (updateMrRecordDelayLocked, lastTry) assumes, one source.
+    if (!in) total += kMrInputLatencyFallbackMs;
     return total;
 }
 

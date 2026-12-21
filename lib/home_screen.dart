@@ -22,6 +22,7 @@ import 'pitch.dart';
 import 'pitch_panel.dart';
 import 'pitch_score.dart';
 import 'file_echo.dart';
+import 'latency.dart';
 import 'premium.dart';
 import 'premium_sheet.dart';
 import 'premium_widgets.dart';
@@ -164,6 +165,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   AudioOutput _output = AudioOutput.other;
   int _routeEvents = 0; // native route events seen, see _refreshRoute
   double? _latencyMs;
+  final LatencyMemory _latency = LatencyMemory();
   Timer? _latencyTimer;
   StreamSubscription? _eventSub;
   final MrController _mr = MrController();
@@ -179,6 +181,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     RewardedUnlock.preload();
     Premium.active.addListener(_onPremiumChanged);
     _loadPrefs();
+    _latency.load().then((_) {
+      if (mounted) setState(() {});
+    });
     _mr.onMessage = (m) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
@@ -383,7 +388,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     super.dispose();
   }
 
-  // What to do, and where the sound goes. The latency lives under 고급 설정.
+  // What to do, and where the sound goes; the latency chip sits under it.
   String _runningStatus() => switch (_output) {
         AudioOutput.speaker => '노래하세요 · 스피커',
         AudioOutput.bluetooth => '노래하세요 · 블루투스',
@@ -396,6 +401,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final wasSpeakerOut = _output == AudioOutput.speaker;
     final wasSpeakerAec = _speakerAec;
     _mr.onRoute(info.output);
+    unawaited(_latency.record(info.output, info.latencyMs));
     setState(() {
       _output = info.output;
       _latencyMs = info.latencyMs;
@@ -411,7 +417,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // The one place route advice is given while singing (no snackbars).
   String? get _routeTip => switch (_output) {
         AudioOutput.speaker => '이어폰을 연결하면 하울링 없이 더 크게 들을 수 있어요',
-        AudioOutput.bluetooth => '블루투스는 목소리가 조금 늦게 들려요. 유선 이어폰이 가장 또렷해요',
+        AudioOutput.bluetooth => '블루투스 때문에 목소리가 늦게 들려요. 유선 이어폰이나 LE 오디오는 지연이 더 짧아요',
         _ => null,
       };
 
@@ -988,7 +994,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             // outside the scroll view, so it stays visible for the whole session.
             if (_running)
               _LiveStage(
-                  recording: _recording, status: _status, level: _rmsLevel),
+                  recording: _recording,
+                  status: _status,
+                  latency: _latency.label(_output, _latencyMs),
+                  level: _rmsLevel),
             Expanded(
               child: SingleChildScrollView(
                 padding: const EdgeInsets.only(bottom: 16),
@@ -1159,16 +1168,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             const EdgeInsets.fromLTRB(16, 0, 16, 8),
                         maintainState: true,
                         children: [
-                          if (_running && _latencyMs != null)
-                            Align(
-                              alignment: Alignment.centerLeft,
-                              child: Padding(
-                                padding: const EdgeInsets.only(bottom: 4),
-                                child: Text('지연 약 ${_latencyMs!.round()}ms',
-                                    style: tt.bodySmall
-                                        ?.copyWith(color: cs.onSurfaceVariant)),
-                              ),
-                            ),
                           SwitchListTile(
                             title: const Text('증폭'),
                             subtitle: Text(_boostEnabled
@@ -1984,11 +1983,13 @@ class _LiveStage extends StatelessWidget {
   const _LiveStage({
     required this.recording,
     required this.status,
+    required this.latency,
     required this.level,
   });
 
   final bool recording;
   final String status;
+  final String? latency;
   final ValueListenable<double> level;
 
   @override
@@ -2016,6 +2017,14 @@ class _LiveStage extends StatelessWidget {
                       .titleMedium
                       ?.copyWith(fontWeight: FontWeight.w600),
                 ),
+                if (latency != null)
+                  Text(
+                    latency!,
+                    key: const Key('latencyChip'),
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant),
+                  ),
                 const SizedBox(height: 8),
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 8),
