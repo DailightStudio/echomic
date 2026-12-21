@@ -29,7 +29,15 @@ Plan: `.agent_handoff/plan_iap_pitch.md` (A4 = store setup). Pull first.
 Text already updated: `docs/privacy.html`, `store/listing.json` (ad-removal line), `docs/store_listing.md`.
 
 ## Added 12-20 (boss approved)
-7. **1.0.6 rejected again**: ASC reviewSubmission 19814b3d (submitted 12-17) is UNRESOLVED_ISSUES,
+7. **1.0.6 rejected again** — reason read 12-21: Guideline 2.3.10, iOS screenshots show the Android status bar (raw captures are Android). Fix = step 7a.
+   Original note:: ASC reviewSubmission 19814b3d (submitted 12-17) is UNRESOLVED_ISSUES,
    version 1.0.6 REJECTED. Previous reason was 2.3.6 age rating advertising (memory b955faea).
    Read the new reason in App Store Connect (vault Chrome 9222, Resolution Center), fix it, and
    carry the fix into the 1.0.7 submission (build 123 is VALID). Tell the boss the reason in one line.
+
+7a. **Screenshot fix (D bot, Windows — needs Malgun fonts)**: in `tools/store_shots.py` add `STATUS_H = 120`
+   and crop raw captures from `(0, STATUS_H, 1080, CROP_H)` instead of `(0, 0, ...)`; use `CROP_H - STATUS_H`
+   as the source height wherever the aspect is computed (`w = ...`, `h = ...`). Raw 1080x2400: Android status bar
+   (clock, wifi, battery) is y 0-~110, app bar starts ~150. Re-run the tool, commit tool + regenerated
+   `assets/screenshots/ios69_*.png` and `assets/play/phone_*_v104.png`, push. Sub then uploads iOS screenshots
+   (`asc.py screenshots`) and attaches them to 1.0.7.
