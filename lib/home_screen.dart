@@ -17,6 +17,7 @@ import 'echo_session.dart';
 import 'engagement.dart';
 import 'pitch.dart';
 import 'pitch_panel.dart';
+import 'pitch_score.dart';
 import 'purchases.dart';
 import 'recordings_screen.dart';
 import 'remove_ads_sheet.dart';
@@ -67,6 +68,7 @@ const String _kSpeakerHint = '스피커로 쓰면 스피커 모드가 자동으�
 
 const String _kGuideShownKey = 'guideShown';
 const String _kPitchViewKey = 'pitchView';
+const String _kPitchBestKey = 'pitchBest';
 
 // EQ bands, low to high: 100 Hz, 400 Hz, 1 kHz, 3 kHz, 8 kHz (native order).
 const List<String> _kEqBands = ['저음', '중저음', '중음', '중고음', '고음'];
@@ -137,6 +139,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // monitor is on; only the panel listens.
   final PitchSmoother _pitchSmoother = PitchSmoother();
   final PitchHistory _pitchHistory = PitchHistory(100); // ~5 s at 50 ms
+  final PitchScorer _pitchScorer = PitchScorer(); // one session, see _toggle
   final ValueNotifier<double?> _pitch = ValueNotifier(null);
   final ValueNotifier<int> _pitchTick = ValueNotifier(0);
   bool _pitchView = true;
@@ -171,6 +174,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   m != null || _pitchHistory.values.any((v) => v != null);
               _pitch.value = m;
               _pitchHistory.add(m);
+              if (_running) _pitchScorer.add(m);
               if (changed) _pitchTick.value++;
             }
             final recStart = _recStart;
@@ -217,6 +221,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             if (running && !_running) {
               WakelockPlus.enable();
               _session ??= EchoSession(DateTime.now(), _output, _speakerAec);
+              _pitchScorer.reset();
               setState(() {
                 _running = true;
                 _status = _runningStatus();
@@ -279,6 +284,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       Purchases.init();
       if (_running && _pitchView) {
         _clearPitch();
+        _pitchScorer.add(null); // the pause is not part of a held note
         _setPitchMonitor(true);
       }
     } else if (state == AppLifecycleState.paused ||
@@ -619,9 +625,34 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
   }
 
-  Future<void> _afterUserStop(Duration played) async {
+  Future<void> _showPitchScore(PitchScore score) async {
+    final p = await SharedPreferences.getInstance();
+    final previous = p.getInt(_kPitchBestKey);
+    final isBest = previous == null || score.total > previous;
+    if (isBest) await p.setInt(_kPitchBestKey, score.total);
+    Analytics.pitchScore(score.total, best: isBest);
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      useSafeArea: true,
+      builder: (_) => PitchScoreSheet(
+        score: score,
+        best: isBest ? score.total : previous,
+        isNewBest: isBest,
+      ),
+    );
+  }
+
+  Future<void> _afterUserStop(Duration played, PitchScore? score) async {
     final endedAt = DateTime.now();
-    final adShown = await StopInterstitial.maybeShow(played);
+    // The score sheet is the natural break: no interstitial on top of it.
+    final bool adShown;
+    if (score != null) {
+      await _showPitchScore(score);
+      adShown = false;
+    } else {
+      adShown = await StopInterstitial.maybeShow(played);
+    }
     if (played < const Duration(seconds: 60)) return;
     await Engagement.realSessionEnded();
     await Reminder.maybeScheduleAfterSession(endedAt: endedAt, adShown: adShown);
@@ -641,6 +672,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         await _engine.stop();
         _cancelLatencySample();
         WakelockPlus.disable();
+        final pitchScore = _pitchScorer.result();
         _resetLiveState();
         setState(() {
           _running = false;
@@ -659,7 +691,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           session?.speakerAec ?? false,
           freqShift: _freqShiftEnabled,
         );
-        if (played != null) _afterUserStop(played);
+        if (played != null) _afterUserStop(played, pitchScore);
       } else {
         final PermissionStatus mic = await Permission.microphone.request();
         if (!mic.isGranted) {
@@ -716,6 +748,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         if (ok) {
           WakelockPlus.enable();
           _session = EchoSession(DateTime.now(), _output, _speakerAec);
+          _pitchScorer.reset();
           await _refreshRoute();
           final session = _session;
           if (!mounted || session == null) return;
@@ -1836,6 +1869,73 @@ class _MicLiveBannerState extends State<_MicLiveBanner>
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// Shown after the user stops a session with enough singing to score.
+class PitchScoreSheet extends StatelessWidget {
+  const PitchScoreSheet({
+    super.key,
+    required this.score,
+    required this.best,
+    required this.isNewBest,
+  });
+
+  final PitchScore score;
+
+  /// Best total including this session.
+  final int? best;
+  final bool isNewBest;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final secs = score.voicedSeconds.round();
+    Widget row(String label, String value) => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(label),
+              Text(value, style: theme.textTheme.titleMedium),
+            ],
+          ),
+        );
+    return SingleChildScrollView(
+      key: const Key('pitchScoreSheet'),
+      padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text('이번 노래 점수',
+              textAlign: TextAlign.center, style: theme.textTheme.titleMedium),
+          Text('${score.total}',
+              key: const Key('pitchScoreTotal'),
+              textAlign: TextAlign.center,
+              style: theme.textTheme.displayMedium),
+          if (isNewBest)
+            Text('최고 기록이에요!',
+                key: const Key('pitchScoreNewBest'),
+                textAlign: TextAlign.center,
+                style: TextStyle(color: theme.colorScheme.primary))
+          else if (best != null)
+            Text('최고 점수 $best',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodyMedium),
+          const SizedBox(height: 12),
+          row('음정', '${score.accuracy}'),
+          row('흔들림', '${score.steadiness}'),
+          row('음역', '${score.low.display} ~ ${score.high.display}'),
+          row('노래한 시간', '${secs ~/ 60}분 ${secs % 60}초'),
+          const SizedBox(height: 12),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('확인'),
+          ),
+        ],
       ),
     );
   }

@@ -168,4 +168,16 @@ class Analytics {
 
   static void autotuneHold(int holdMs) =>
       _log('autotune_hold', {'hold_ms': holdMs});
+
+  static String pitchScoreBucket(int score) => score < 50
+      ? '0-49'
+      : score < 70
+          ? '50-69'
+          : score < 85
+              ? '70-84'
+              : '85-100';
+
+  /// [best]: this score is the new personal best.
+  static void pitchScore(int score, {required bool best}) => _log('pitch_score',
+      {'score_bucket': pitchScoreBucket(score), 'best': best ? 1 : 0});
 }
