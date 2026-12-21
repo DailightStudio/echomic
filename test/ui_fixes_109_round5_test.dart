@@ -1,5 +1,3 @@
-import 'dart:math';
-
 import 'package:echomic/ads.dart';
 import 'package:echomic/home_screen.dart';
 import 'package:echomic/main.dart';
@@ -430,9 +428,9 @@ void main() {
     // 2: unpinned, the chrome was drawn by plan 0 (the system scale without a
     // cap), so at large text the deck grew and Stop jumped when a card came.
     // (Round 6: the plan draws what is above the buttons, not the buttons.)
-    // Round 7: the chrome is still drawn as it was while pinned, but for the
-    // plan at the system scale without a cap, which never draws chrome that
-    // scrolls: past the cap the text above the buttons comes down to it.
+    // Round 8: the chrome is drawn as it was while pinned, by the plan at the
+    // system scale without a cap too: neither the text nor the sliders change
+    // as the card comes.
     for (final name in ['S23 360x780', 'iPhone SE 375x667']) {
       for (final scale in scales) {
         testWidgets('$name at ${scale}x: a saved take, then dismissed',
@@ -442,19 +440,23 @@ void main() {
           await pumpHome(tester, _Show.live);
           expect(pinned(tester), isTrue);
           final before = tester.getRect(stop());
+          final mix = tester.getRect(find.byKey(const Key('pinnedMix')));
           final drawn = textScale(tester, find.byKey(const Key('pinnedMix')));
+          // The iPhone SE pins the live chrome at 2.0x as the system asks.
+          if (name == 'iPhone SE 375x667' && scale == 2.0) expect(drawn, 2.0);
           await saveTake(tester);
           expect(pinned(tester), isFalse);
           expect(tester.getRect(stop()), before);
+          expect(tester.getRect(find.byKey(const Key('pinnedMix'))), mix);
           for (final chrome in ['liveStage', 'savedCard', 'pinnedMix']) {
-            expect(textScale(tester, find.byKey(Key(chrome))),
-                min(drawn, kPinnedTextScaleMax),
+            expect(textScale(tester, find.byKey(Key(chrome))), drawn,
                 reason: chrome);
           }
           await tester.tap(find.byTooltip('닫기'));
           await tester.pump();
           expect(pinned(tester), isTrue);
           expect(tester.getRect(stop()), before);
+          expect(tester.getRect(find.byKey(const Key('pinnedMix'))), mix);
           expect(caught(tester), isEmpty);
         });
       }
@@ -480,6 +482,11 @@ void main() {
                       of: find.byKey(_settings), matching: find.byType(Text))
                   .first),
           3.1);
+      // A card does not change that: no plan pins this chrome without it.
+      await saveTake(tester);
+      for (final chrome in ['liveStage', 'savedCard', 'pinnedMix']) {
+        expect(textScale(tester, find.byKey(Key(chrome))), 1.0, reason: chrome);
+      }
     });
 
     testWidgets('a plan is not carried over to another window', (tester) async {

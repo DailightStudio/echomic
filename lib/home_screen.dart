@@ -151,8 +151,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // (`homeScroll`) are the route's primary scroll view: the iOS status-bar tap
   // scrolls the primary one to the top, and the page is reversed (0 = bottom).
   final ScrollController _pageScroll = ScrollController();
-  // The status-bar tap's scroll of the page while it runs: the page's top
-  // (max extent) when it started, and which tap it is.
+  // The status-bar tap's scroll of the page while it runs: the top of the page
+  // (max extent) it is going to, and which drive it is.
   double? _pageDriveTop;
   int _pageDrives = 0;
   // This screen's route, from [_RouteProbe]: the tap is for the screen in front.
@@ -457,14 +457,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // iOS status-bar tap. The Scaffold sends the primary scroll view (the
   // settings) to its top. Unpinned they cannot scroll and the page does:
   // reversed, its top is its max extent. Pinned that is 0, where it is.
-  // Not during a session: the top of an unpinned page is a screen away from
-  // Stop, which has to stay within reach while the mic is live.
+  // Not during a session, nor while one is starting or stopping ([_busy]):
+  // the top of an unpinned page is a screen away from Stop, which has to stay
+  // within reach while the mic is live.
   @override
   void handleStatusBarTap() {
     super.handleStatusBarTap();
-    if (_running || !_pageScroll.hasClients || _route?.isCurrent == false) {
+    if (_running ||
+        _busy ||
+        !_pageScroll.hasClients ||
+        _route?.isCurrent == false) {
       return;
     }
+    _drivePageToTop();
+  }
+
+  // Scrolls the page to the top it has now.
+  void _drivePageToTop() {
     final position = _pageScroll.position;
     final top = position.maxScrollExtent;
     final drive = ++_pageDrives;
@@ -478,37 +487,41 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
   }
 
-  // The drive is for the page it started on. Its target is a fixed offset, so
-  // when the page changes under it (a card comes or goes, the window is
-  // resized, the chrome is pinned again) it would run on past the new top and
-  // take the buttons off screen with it.
+  // The drive's target is a fixed offset: the top of the page it started on.
+  // When the page changes under it (the banner is sized, a card comes or goes,
+  // the window is resized) it would stop short of the new top or run on past
+  // it. It goes on to the top there is now. A page with no top left to reach
+  // (the chrome is pinned again: its top is 0) is put inside its extent.
   void _guardPageDrive() {
-    if (_pageDriveTop != null &&
-        _pageScroll.position.maxScrollExtent != _pageDriveTop) {
-      _stopPageDrive();
+    if (_pageDriveTop == null) return;
+    final position = _pageScroll.position;
+    final top = position.maxScrollExtent;
+    if (top == _pageDriveTop) return;
+    if (!_running && position.pixels < top) {
+      _drivePageToTop();
+    } else {
+      _pageDriveTop = null;
+      position
+          .jumpTo(clampDouble(position.pixels, position.minScrollExtent, top));
     }
   }
 
-  // Ends the status-bar tap's scroll where the page is now, or back at the
-  // buttons when a session has just started: Stop stays within reach.
-  void _stopPageDrive() {
-    if (_pageDriveTop == null) return;
+  // A session has started: the page is back at the buttons (0), wherever a
+  // status-bar tap's scroll, running or finished, or the user had left it.
+  // Stop has to be on screen while the mic is live.
+  void _pageToButtons() {
     _pageDriveTop = null;
     if (!_pageScroll.hasClients) return;
     final position = _pageScroll.position;
-    position.jumpTo(_running
-        ? 0
-        : clampDouble(position.pixels, position.minScrollExtent,
-            position.maxScrollExtent));
+    if (position.hasPixels) position.jumpTo(0);
   }
 
-  // [_running] only changes in here. The status-bar tap's scroll does not
-  // outlive the state it started in: Start does not move on under the thumb.
+  // [_running] only changes in here.
   @override
   void setState(VoidCallback fn) {
     final was = _running;
     super.setState(fn);
-    if (_running != was) _stopPageDrive();
+    if (_running && !was) _pageToButtons();
   }
 
   @override
@@ -1646,7 +1659,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     reverse: true,
                     child: _FirstFit(
                       count: plans.length,
-                      scrollFrom: PinnedPlan.scrollFrom(scale),
                       builder: (context, i) {
                         final plan = plans[i];
                         return _PinnedBody(
@@ -1768,8 +1780,8 @@ class PinnedPlan {
   /// 1.0. Plans that would draw the same thing as an earlier one are left out.
   /// Which one is used is decided by laying each out for real ([_FirstFit]):
   /// the first whose chrome leaves [kMinScrollArea]. When none does the chrome
-  /// scrolls, drawn as it is pinned without the saved take's card (from
-  /// [scrollFrom] on), else by the last (most compact) plan.
+  /// scrolls, drawn as it is pinned without the saved take's card in the page
+  /// there is now, else by the last (most compact) plan.
   static List<PinnedPlan> ladder(double scale) {
     final capped = min(scale, kPinnedTextScaleMax);
     final seen = <(double, bool)>{};
@@ -1785,12 +1797,6 @@ class PinnedPlan {
     ];
   }
 
-  /// The first plan of [ladder] that may draw chrome that scrolls. Past
-  /// [kPinnedTextScaleMax] the one before it follows the system text size
-  /// without a cap, and chrome a screen tall takes the page with it. Up to
-  /// the cap every plan is within it.
-  static int scrollFrom(double scale) => scale > kPinnedTextScaleMax ? 1 : 0;
-
   /// [child] under this plan's text scale. Always the same widget type, so
   /// moving between plans updates the chrome instead of rebuilding its State.
   Widget scaled(Widget child) => MediaQuery.withClampedTextScaling(
@@ -1802,38 +1808,33 @@ class PinnedPlan {
 /// Builds its child during layout: `builder(0)`, `builder(1)`, ... until the
 /// [_PinnedBody] it returns comes out pinned, so the choice is made from the
 /// sizes the widgets really take. When none does the chrome scrolls. It is then
-/// drawn by the first option, from [scrollFrom] on, that is pinned without the
-/// card: the one that drew it before the card came, so the sliders do not move
-/// under a thumb when a card appears and unpins them. Else by the last option
-/// (the most compact one).
+/// drawn by the first option that is pinned without the card in the page there
+/// is now: the one that drew it before the card came (the system text size
+/// included), so neither the text nor the sliders change under a thumb when a
+/// card appears and unpins them. An option that does not pin without the card
+/// is never picked for that: when there is none, the chrome that scrolls is
+/// drawn by the last option (the most compact one).
 ///
 /// Nothing is remembered from one layout to the next. The option is what the
 /// window, the text size and the state on screen give, however they came about:
 /// an option that was pinned before the banner or the window changed says
 /// nothing about the page there is now.
 class _FirstFit extends RenderObjectWidget {
-  const _FirstFit(
-      {required this.count, required this.scrollFrom, required this.builder});
+  const _FirstFit({required this.count, required this.builder});
 
   final int count;
-
-  /// The first option that may draw chrome that scrolls.
-  final int scrollFrom;
   final Widget Function(BuildContext context, int option) builder;
 
   @override
   RenderObjectElement createElement() => _FirstFitElement(this);
 
   @override
-  RenderObject createRenderObject(BuildContext context) => _RenderFirstFit()
-    ..count = count
-    ..scrollFrom = scrollFrom;
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderFirstFit()..count = count;
 
   @override
   void updateRenderObject(BuildContext context, _RenderFirstFit renderObject) =>
-      renderObject
-        ..count = count
-        ..scrollFrom = scrollFrom;
+      renderObject.count = count;
 }
 
 // The single-child, build-in-layout element of LayoutBuilder, with the option
@@ -1914,7 +1915,6 @@ class _FirstFitElement extends RenderObjectElement {
 class _RenderFirstFit extends RenderProxyBox
     with RenderObjectWithLayoutCallbackMixin {
   int count = 1;
-  int scrollFrom = 0;
   void Function(int option)? build;
   int _option = 0;
   bool _mayUnpin = false;
@@ -1947,11 +1947,7 @@ class _RenderFirstFit extends RenderProxyBox
       // The last one, when no other is to draw the chrome that scrolls, is
       // laid out either way.
       pinned = _layoutOption(i, mayUnpin: i == last && bare == null);
-      if (bare == null &&
-          i >= scrollFrom &&
-          (child! as _RenderPinnedBody).pinnedBare) {
-        bare = i;
-      }
+      if (bare == null && (child! as _RenderPinnedBody).pinnedBare) bare = i;
     }
     if (!pinned && bare != null && bare != last) {
       _layoutOption(bare, mayUnpin: true);
@@ -2362,15 +2358,20 @@ class _ControlDeck extends StatelessWidget {
       );
     }
 
+    final decoration = BoxDecoration(
+      color: cs.surfaceContainerHigh,
+      borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+      // Flutter only paints a radius with a uniform border; the bottom edge
+      // is hidden by the divider below anyway.
+      border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
+    );
+    // What the Container keeps clear around its child: its padding and the
+    // decoration's (the border).
+    final inset =
+        _padding.add(decoration.padding).resolve(Directionality.of(context));
     return Container(
       padding: _padding,
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerHigh,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
-        // Flutter only paints a radius with a uniform border; the bottom edge
-        // is hidden by the divider below anyway.
-        border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
-      ),
+      decoration: decoration,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -2416,9 +2417,10 @@ class _ControlDeck extends StatelessWidget {
                 // The page shows its bottom [viewport] dp, and the buttons
                 // are above the captions: in a window too short for both, it
                 // is the captions that give way (smaller, then fewer, then
-                // none), not the top of the Stop button.
+                // none), not the top of the Stop button. Under the captions
+                // is the deck's whole bottom inset, border included.
                 _CaptionFit(
-                  maxHeight: viewport - _slot - _padding.bottom,
+                  maxHeight: viewport - _slot - inset.bottom,
                   children: [
                     captionRow(
                         maxScale: kPinnedTextScaleMax, lines: 2, subs: true),

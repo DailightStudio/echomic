@@ -278,7 +278,8 @@ void main() {
     ].join('\n');
   }
 
-  /// Chrome that scrolls with the page is never drawn above the cap.
+  /// Chrome that scrolls with the page is never drawn above the cap, but for
+  /// the chrome a saved take's card unpinned (round 8, [drawn]).
   void expectCapped(WidgetTester tester, String when) {
     if (pinned(tester)) return;
     for (final key in parts) {
@@ -288,6 +289,18 @@ void main() {
           reason: '$key $when');
     }
   }
+
+  /// What a saved take's card leaves alone when it unpins the chrome: the text
+  /// scale of what is above the buttons, and where the sliders and the buttons
+  /// are on screen.
+  String drawn(WidgetTester tester) => [
+        for (final key in ['liveStage', 'pinnedMix'])
+          '$key at ${textScale(tester, find.byKey(Key(key))).toStringAsFixed(2)}x '
+              '${tester.getSize(find.byKey(Key(key)))}',
+        'mix ${tester.getRect(find.byKey(const Key('pinnedMix')))}',
+        'deck ${tester.getRect(find.byKey(_deck))}',
+        'Start/Stop ${tester.getCenter(startStop())}',
+      ].join('\n');
 
   /// The whole 84 dp Start/Stop disc is inside the page's viewport.
   void expectDiscVisible(WidgetTester tester, String when) {
@@ -417,24 +430,41 @@ void main() {
       });
     }
 
+    // (window, bars, the text scales past the cap at which the card unpins
+    // chrome that was pinned at the system scale).
     const sizes = [
-      (Size(360, 640), 24.0, 48.0),
-      (Size(360, 720), 24.0, 48.0),
-      (Size(360, 800), 24.0, 48.0),
-      (Size(375, 667), 20.0, 0.0),
-      (Size(411, 914), 24.0, 48.0),
+      (Size(360, 640), 24.0, 48.0, <double>[]),
+      (Size(360, 720), 24.0, 48.0, <double>[]),
+      (Size(360, 800), 24.0, 48.0, [1.4, 2.0]),
+      (Size(375, 667), 20.0, 0.0, [1.4, 2.0]),
+      (Size(411, 914), 24.0, 48.0, <double>[]),
     ];
-    for (final (size, top, bottom) in sizes) {
+    for (final (size, top, bottom, kept) in sizes) {
       testWidgets(
           '${size.width.round()}x${size.height.round()}: a take saved '
           'during this session or before it', (tester) async {
+        final past = <double>[];
         for (final scale in [1.0, 1.2, 1.3, 1.4, 2.0, 3.1]) {
           window(tester, size, scale, top: top, bottom: bottom);
           Ads.resetForTesting();
           await pumpHome(tester);
           await start(tester);
+          final bare = pinned(tester) ? drawn(tester) : null;
           await saveTake(tester);
-          expectCapped(tester, 'at ${scale}x');
+          if (bare != null && !pinned(tester)) {
+            // Round 8: the card unpinned the chrome. It is drawn as it was
+            // pinned, at the system scale too, and nothing moves.
+            expect(drawn(tester), bare, reason: 'at ${scale}x');
+            final mix = textScale(tester, find.byKey(const Key('pinnedMix')));
+            expect(textScale(tester, find.byKey(const Key('savedCard'))), mix,
+                reason: 'at ${scale}x');
+            if (mix > kPinnedTextScaleMax) {
+              expect(mix, scale);
+              past.add(scale);
+            }
+          } else {
+            expectCapped(tester, 'at ${scale}x');
+          }
           final during = chrome(tester);
           await relaunch(tester);
           await start(tester);
@@ -453,6 +483,7 @@ void main() {
           expect(caught(tester), isEmpty);
           await tester.pumpWidget(const SizedBox());
         }
+        expect(past, kept);
       });
     }
   });
