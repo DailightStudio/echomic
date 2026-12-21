@@ -6,19 +6,23 @@
 // Gates (exit code != 0 if any fails):
 //  1. Finite output and peak <= limiter ceiling (0.98) on a 2 s tone burst (mono 48k), a speech-like
 //     noise file (stereo 44.1k) and a worst case (full-scale noise, fb 0.9, reverb 1).
-//  2. Tail length: within [0, 4 s]; feedback 0 + reverb 0 -> 0; a 0.95 / 500 ms echo is capped at
-//     exactly 4 s and ends on silence (fade); for uncapped settings everything after tailFrames()
-//     is below -60 dB (checked on an unfaded run 2 s past the end).
+//  2. Measured tail: feedback 0 + reverb 0 -> 0 frames. For every uncapped case (presets, a speech
+//     file, and SUSTAINED full-scale input: 1 kHz sine fitting whole cycles in a 50 ms / fb 0.8 delay,
+//     a 20-40 Hz sine into reverb 1.0) a 20 s unfaded reference run shows (a) nothing after the tail
+//     end is above -60 dB, (b) the tail is no more than 0.2 s past the true last -60 dB sample (no
+//     long silence; karaoke preset included), (c) before the fade the tail equals the reference
+//     bitwise. A capped case (500 ms / fb 0.8 sustained, fb 0.95) is exactly 8 s, ends on silence and
+//     fades over a length scaled to the level left (>= 300 ms when it was loud).
 //  3. Deterministic: two renders to WAV are byte-identical; the WAV header is consistent.
 //  4. Feedback 0 + reverb 0 equals the input (amp 0.5 is below the limiter threshold: exact; amp 1.0:
 //     within the limiter ceiling).
 //  5. Output does not depend on the chunk size (1, 37, 4096 frames: bitwise equal), tail included.
 //  6. Parameters reach the chain: tone 1 differs from tone 0, reverb differs from none, and the
 //     echo repeat shows up at the delay.
-//  7. Bad input: NaN/inf samples give finite output; invalid sr/channels are rejected; non-finite
-//     parameters do not break prepare().
+//  7. Bad input: NaN/inf samples give finite output; invalid sr and channel counts (0, 3, 8, 9) are
+//     rejected; non-finite parameters do not break prepare().
 //  8. WavWriter: round trip within 1 LSB of the float render; a write to a full disk (/dev/full)
-//     and to a missing directory report failure instead of a good file.
+//     and to a missing directory report failure instead of a good file; 0 and 3 channels rejected.
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -87,7 +91,6 @@ static std::vector<float> render(const std::vector<float>& in, const Cfg& c, int
         tw += n;
     }
     if (tailOut) *tailOut = tw;
-    if (tw != fx.tailFrames()) { printf("tail frames written %d != tailFrames %d\n", tw, fx.tailFrames()); ++g_fail; }
     return out;
 }
 static float peakOf(const std::vector<float>& v, size_t from = 0) {
@@ -137,35 +140,90 @@ int main(int argc, char** argv) {
     // 2
     {
         const int sr = 48000;
-        OfflineFx fx;
-        bool ok = true; char msg[256]; msg[0] = 0;
-        fx.prepare(sr, 1, 200.f, 0.f, 0.f, 0.f); int tNone = fx.tailFrames();
-        fx.prepare(sr, 1, 5.f, 0.9f, 0.f, 0.f); int tShort = fx.tailFrames();  // < 20 ms: echo bypassed
-        fx.prepare(sr, 1, 500.f, 0.95f, 0.f, 0.f); int tCap = fx.tailFrames();
-        fx.prepare(sr, 1, 200.f, 0.f, 0.f, 0.5f); int tRev = fx.tailFrames();
-        ok = ok && tNone == 0 && tShort == 0 && tCap == 4 * sr && tRev > 0 && tRev <= 4 * sr;
-        snprintf(msg, sizeof msg, "none %d short %d cap %d rev %d", tNone, tShort, tCap, tRev);
-        // capped tail ends silent (fade)
-        int tw; auto capped = render(burst, Cfg{sr, 1, 500.f, 0.95f, 0.f, 0.f}, 480, &tw);
-        float last = std::fabs(capped.back());
-        ok = ok && last < 1e-3f;
-        // uncapped: after tailFrames() the unfaded chain stays below -60 dB, 2 s further
-        const Cfg cfgs[] = {{48000, 1, 200.f, 0.3f, 0.f, 0.f}, {48000, 1, 120.f, 0.5f, 0.5f, 0.3f},
-                            {44100, 2, 80.f, 0.6f, 0.f, 1.0f}, {48000, 1, 300.f, 0.4f, 1.f, 0.f},
-                            {48000, 1, 250.f, 0.0f, 0.f, 1.0f}};
-        float worst = 0;
-        for (const Cfg& c : cfgs) {
+        const float thr = OfflineFx::kTailThreshold;
+        bool ok = true;
+        // the burst without its 1.5 s of trailing silence: the file ends while the sound is still loud
+        const auto burstFs = toneBurst(sr, 1, 1.0f);
+        const std::vector<float> burstEnd(burstFs.begin(), burstFs.begin() + sr / 2);
+        // no effect -> no tail; echo under 20 ms is bypassed -> no tail
+        int tNone, tShort, tRev;
+        render(burst, Cfg{sr, 1, 200.f, 0.f, 0.f, 0.f}, 480, &tNone);
+        render(burst, Cfg{sr, 1, 5.f, 0.9f, 0.f, 0.f}, 480, &tShort);
+        auto rv = render(burstEnd, Cfg{sr, 1, 200.f, 0.f, 0.f, 0.5f}, 480, &tRev);
+        ok = ok && tNone == 0 && tShort == 0 && tRev > 0 && tRev <= 4 * sr && std::fabs(rv.back()) < 1e-3f;
+        printf("  none %d short %d reverb-only %d\n", tNone, tShort, tRev);
+
+        // sustained inputs (3 s, full scale)
+        auto sine = [&](int srate, float hz, float seconds) {
+            std::vector<float> v((size_t)(srate * seconds));
+            for (size_t i = 0; i < v.size(); ++i) v[i] = std::sin(6.2831853f * hz * (float)(i % (size_t)srate) / srate);
+            return v;
+        };
+        auto speechFs = speech;
+        for (auto& x : speechFs) x = std::min(1.f, std::max(-1.f, x * 1.12f));
+        struct Case { const char* name; Cfg c; std::vector<float> in; };
+        const std::vector<Case> cases = {
+            {"karaoke burst", {48000, 1, 120.f, 0.35f, 0.f, 0.25f}, burstEnd},
+            {"hall burst", {48000, 1, 120.f, 0.5f, 0.5f, 0.3f}, burstEnd},
+            {"rev1 speech", {44100, 2, 80.f, 0.6f, 0.f, 1.0f}, speechFs},
+            {"dark burst", {48000, 1, 300.f, 0.4f, 1.f, 0.f}, burstEnd},
+            {"rev-only burst", {48000, 1, 250.f, 0.f, 0.f, 1.0f}, burstEnd},
+            {"1k sine d50 fb.8", {48000, 1, 50.f, 0.8f, 0.f, 0.f}, sine(48000, 1000.f, 3.f)},
+            {"1k sine d50 fb.8 rev.3", {48000, 1, 50.f, 0.8f, 0.f, 0.3f}, sine(48000, 1000.f, 3.f)},
+            {"20Hz rev1", {48000, 1, 200.f, 0.f, 0.f, 1.0f}, sine(48000, 20.f, 3.f)},
+            {"40Hz rev1 fb.4", {48000, 1, 120.f, 0.4f, 0.f, 1.0f}, sine(48000, 40.f, 3.f)},
+        };
+        for (const Case& k : cases) {
+            const Cfg& c = k.c;
+            int tw; auto out = render(k.in, c, 480, &tw);
+            // 20 s unfaded reference through the same chain
+            std::vector<float> ref = k.in; ref.resize(k.in.size() + (size_t)20 * c.sr * c.ch, 0.f);
             OfflineFx f2; f2.prepare(c.sr, c.ch, c.delay, c.fb, c.tone, c.rev);
-            auto in = (c.ch == 1) ? toneBurst(c.sr, 1, 1.0f) : speech;
-            // full-scale input
-            if (c.ch == 2) for (auto& x : in) x = std::min(1.f, std::max(-1.f, x * 1.12f));
-            const int T = f2.tailFrames();
-            std::vector<float> all = in; all.resize(in.size() + (size_t)(T + 2 * c.sr) * c.ch, 0.f);
-            f2.process(all.data(), (int)(all.size() / c.ch));
-            worst = std::max(worst, peakOf(all, in.size() + (size_t)T * c.ch));
+            f2.process(ref.data(), (int)(ref.size() / c.ch));
+            const size_t in0 = k.in.size();
+            size_t trueEnd = 0;  // frames of tail up to and including the last sample above -60 dB
+            for (size_t i = in0; i < ref.size(); ++i) if (std::fabs(ref[i]) > thr) trueEnd = (i - in0) / c.ch + 1;
+            const float after = peakOf(ref, in0 + (size_t)tw * c.ch);  // everything after the tail end
+            const double excess = ((double)tw - (double)trueEnd) / c.sr;
+            double maxd = 0;  // bitwise equal to the reference up to the last audible sample
+            for (size_t i = 0; i < trueEnd * c.ch; ++i) maxd = std::max(maxd, (double)std::fabs(out[in0 + i] - ref[in0 + i]));
+            const bool good = trueEnd > 0 && after <= thr && excess >= 0 && excess <= 0.2 && maxd == 0.0;
+            printf("  %-24s tail %.3f s, true -60 dB end %.3f s, excess %.0f ms, max after end %.1f dBFS, diff %.1e %s\n",
+                   k.name, (double)tw / c.sr, (double)trueEnd / c.sr, excess * 1000.0,
+                   after > 0 ? 20.0 * std::log10(after) : -999.0, maxd, good ? "ok" : "BAD");
+            ok = ok && good;
         }
-        ok = ok && worst <= 0.001f;
-        gate(2, "tail bounds", ok, "%s; capped last %.2e; max after tail %.2e (limit 1e-3)", msg, last, worst);
+
+        // capped: exactly 8 s, ends on silence, fade scaled to the level left
+        {
+            const float capS = OfflineFx::kMaxTailSeconds;
+            struct Cap { Cfg c; std::vector<float> in; bool loud; };
+            const std::vector<Cap> caps = {
+                {{48000, 1, 500.f, 0.95f, 0.f, 0.f}, toneBurst(48000, 1, 1.0f), false},
+                {{48000, 1, 500.f, 0.8f, 0.f, 0.f}, sine(48000, 1000.f, 3.f), true},
+            };
+            for (const Cap& k : caps) {
+                int tw; auto out = render(k.in, k.c, 480, &tw);
+                std::vector<float> ref = k.in; ref.resize(k.in.size() + (size_t)(tw + 100) * k.c.ch, 0.f);
+                OfflineFx f2; f2.prepare(k.c.sr, 1, k.c.delay, k.c.fb, k.c.tone, k.c.rev);
+                f2.process(ref.data(), (int)ref.size());
+                const size_t cut = k.in.size() + (size_t)tw;
+                const float lvl = peakOf(std::vector<float>(ref.begin() + cut - 4800, ref.begin() + cut));
+                // fade length: first sample (from the end) where out reaches 90% of the unfaded value
+                int fadeFrames = 0;
+                for (int f = 1; f < tw; ++f) {
+                    float u = ref[cut - f];
+                    if (std::fabs(u) > 0.05f && std::fabs(out[cut - f]) > 0.9f * std::fabs(u)) { fadeFrames = f; break; }
+                }
+                const float last = std::fabs(out.back());
+                const bool good = tw == (int)(capS * k.c.sr) && last < 1e-3f && (!k.loud || (lvl > 0.1f && fadeFrames >= (int)(0.3f * k.c.sr)));
+                printf("  capped d%.0f fb%.2f: tail %.3f s, level at cut %.1f dBFS, fade ~%.0f ms, last sample %.1e %s\n",
+                       k.c.delay, k.c.fb, (double)tw / k.c.sr, lvl > 0 ? 20.0 * std::log10(lvl) : -999.0,
+                       1000.0 * fadeFrames / k.c.sr, last, good ? "ok" : "BAD");
+                ok = ok && good;
+            }
+        }
+        gate(2, "measured tail", ok, "see per-case lines");
     }
 
     // 3
@@ -227,6 +285,7 @@ int main(int argc, char** argv) {
     {
         OfflineFx fx;
         bool rej = !fx.prepare(7999, 1, 100, .3f, 0, 0) && !fx.prepare(48000, 0, 100, .3f, 0, 0) &&
+                   !fx.prepare(48000, 3, 100, .3f, 0, 0) && !fx.prepare(48000, 8, 100, .3f, 0, 0) &&
                    !fx.prepare(48000, 9, 100, .3f, 0, 0) && !fx.prepare(192001, 2, 100, .3f, 0, 0);
         std::vector<float> in = toneBurst(48000, 1, 0.5f);
         in[100] = NAN; in[200] = INFINITY; in[300] = -INFINITY; in[400] = 50.f;
@@ -257,10 +316,11 @@ int main(int argc, char** argv) {
             fullFailed = !full.close();
         } else fullFailed = true;  // not openable at all also counts as reported failure
         WavWriter missing; bool missFailed = !missing.open((dir + "/no_such_dir/x.wav").c_str(), 44100, 2);
+        WavWriter w3, w0; bool chRej = !w3.open((dir + "/ofx_ch.wav").c_str(), 44100, 3) && !w0.open((dir + "/ofx_ch.wav").c_str(), 44100, 0);
         WavWriter dbl; dbl.open(pc.c_str(), 44100, 1); bool reopenRej = !dbl.open(pc.c_str(), 44100, 1); dbl.close();
-        gate(8, "wav writer", w && sizeOk && maxLsb == 0 && fullFailed && missFailed && reopenRej,
-             "size ok %d, max LSB err %d, /dev/full reported %d, missing dir reported %d, reopen rejected %d",
-             (int)sizeOk, maxLsb, (int)fullFailed, (int)missFailed, (int)reopenRej);
+        gate(8, "wav writer", w && sizeOk && maxLsb == 0 && fullFailed && missFailed && reopenRej && chRej,
+             "size ok %d, max LSB err %d, /dev/full reported %d, missing dir reported %d, reopen rejected %d, 3/0 channels rejected %d",
+             (int)sizeOk, maxLsb, (int)fullFailed, (int)missFailed, (int)reopenRej, (int)chRej);
     }
 
     remove(pa.c_str()); remove(pb.c_str()); remove(pc.c_str());

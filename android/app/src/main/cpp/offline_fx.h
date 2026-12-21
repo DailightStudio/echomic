@@ -21,26 +21,38 @@
  * instead; accepted).
  *
  * Usage (control thread, any chunk size, interleaved float PCM at the file's
- * own sample rate, already downmixed to 1..kMaxChannels channels):
+ * own sample rate, already downmixed to 1..kMaxChannels channels by the caller):
  *   fx.prepare(sr, ch, delayMs, feedback, tone, reverbMix);
  *   while (decode(buf, n)) { fx.process(buf, n); wav.write(buf, n); }
  *   for (int n; (n = fx.processTail(buf, chunk)) > 0;) wav.write(buf, n);
- * Output does not depend on the chunk size.
+ * Output does not depend on the chunk size. process() must not be called after the
+ * first processTail().
+ *
+ * The tail is measured, not estimated: the first processTail() keeps rendering zero
+ * input until the output has stayed below -60 dBFS for a hold window, then trims to
+ * kTailFadeMs after the last audible sample. Sustained in-phase input builds the echo
+ * up to 1/(1-fb) and the reverb combs up to ~6x, so a bound computed from a single
+ * impulse would cut the tail while it is still loud.
  */
 class OfflineFx {
 public:
-    static constexpr int kMaxChannels = 8;
+    static constexpr int kMaxChannels = 2;
     static constexpr int kMinSampleRate = 8000;
     static constexpr int kMaxSampleRate = 192000;
-    static constexpr float kMaxTailSeconds = 4.0f;
+    static constexpr float kMaxTailSeconds = 8.0f;
     static constexpr float kTailFadeMs = 50.0f;
+    // When the cap ends the tail the fade scales with the level left: from kTailFadeMs
+    // (at -60 dBFS) up to kCapFadeMaxMs (at kCapFadeFullLevel or louder).
+    static constexpr float kCapFadeMaxMs = 500.0f;
+    static constexpr float kCapFadeFullLevel = 0.1f;
+    static constexpr float kTailThreshold = 1e-3f;  // -60 dBFS
+    static constexpr float kTailMinHoldMs = 300.0f;
     // Input is clamped to [-1, 1] (a decoded file cannot legitimately exceed it).
-    // The tail bound below relies on that peak.
     static constexpr float kInputLimit = 1.0f;
 
     // Returns false (and leaves the object unusable) on an invalid sample rate or
-    // channel count. Non-finite parameters count as 0; the rest are clamped by
-    // EchoEffect / ReverbEffect exactly as in the live engine.
+    // channel count (1..kMaxChannels; callers downmix). Non-finite parameters count
+    // as 0; the rest are clamped by EchoEffect / ReverbEffect exactly as in the live engine.
     bool prepare(int sampleRate, int channels, float delayMs, float feedback,
                  float tone, float reverbMix) {
         ready_ = false;
@@ -64,7 +76,11 @@ public:
         comp_.prepare(sampleRate);
         comp_.reset();
 
-        tail_ = computeTail(delayMs, feedback, reverbMix);
+        holdFrames_ = static_cast<int>(
+            std::max(std::min(std::max(delayMs, 0.0f), EchoEffect::kMaxDelayMs), kTailMinHoldMs) *
+            0.001f * static_cast<float>(sampleRate));
+        tail_.clear();
+        tailBuilt_ = false;
         tailPos_ = 0;
         ready_ = true;
         return true;
@@ -84,26 +100,19 @@ public:
         comp_.limit(buf, n);
     }
 
-    // Frames of echo/reverb tail to render after the last input frame: until the
-    // repeats of a full-scale input fall below -60 dB, at most kMaxTailSeconds.
-    // Valid after a successful prepare().
-    int tailFrames() const { return tail_; }
-
-    // Renders up to maxFrames of the remaining tail into buf (zero input), returns
-    // the frames written, 0 when the tail is done. When the tail was cut at the
-    // cap the last kTailFadeMs fade to silence, so the file does not end on a click.
+    // Writes up to maxFrames of the echo/reverb tail (what rings on after the last input
+    // frame) into buf, returns the frames written, 0 when the tail is done. The first call
+    // renders the whole tail (at most kMaxTailSeconds, kept in memory). It ends
+    // kTailFadeMs after the output last exceeded -60 dBFS, with a fade to silence; if
+    // the cap ended it while still loud the fade is longer (see kCapFadeMaxMs).
     int processTail(float* buf, int maxFrames) {
-        if (!ready_ || maxFrames <= 0 || tailPos_ >= tail_) return 0;
-        const int n = std::min(maxFrames, tail_ - tailPos_);
-        std::fill(buf, buf + static_cast<size_t>(n) * channels_, 0.0f);
-        process(buf, n);
-        const int fade = std::min(tail_, static_cast<int>(kTailFadeMs * 0.001f * sampleRate_));
-        for (int f = 0; f < n; ++f) {
-            const int left = tail_ - (tailPos_ + f);  // >= 1
-            if (left >= fade) continue;
-            const float g = static_cast<float>(left) / static_cast<float>(fade);
-            for (int c = 0; c < channels_; ++c) buf[static_cast<size_t>(f) * channels_ + c] *= g;
-        }
+        if (!ready_ || maxFrames <= 0) return 0;
+        if (!tailBuilt_) buildTail();
+        const int left = static_cast<int>(tail_.size() / channels_) - tailPos_;
+        const int n = std::min(maxFrames, left);
+        if (n <= 0) return 0;
+        std::copy(tail_.begin() + static_cast<size_t>(tailPos_) * channels_,
+                  tail_.begin() + static_cast<size_t>(tailPos_ + n) * channels_, buf);
         tailPos_ += n;
         return n;
     }
@@ -111,21 +120,44 @@ public:
 private:
     static float finiteOr0(float v) { return std::isfinite(v) ? v : 0.0f; }
 
-    // Echo: repeat k has level fb^k; the last audible one is n = ceil(ln(1e-3)/ln(fb))
-    // at n * delay. Reverb (Freeverb combs, loop gain 0.84, longest loop ~31 ms): -60 dB
-    // after ~40 loops, ~1.3 s, runs on the echo train so it is added on top. Both
-    // ignore the tone filter (it only lowers the level, so the bound stays safe).
-    int computeTail(float delayMs, float feedback, float reverbMix) const {
-        const float d = std::min(std::max(delayMs, 0.0f), EchoEffect::kMaxDelayMs);
-        const float fb = std::min(std::max(feedback, 0.0f), 0.95f);
-        float seconds = 0.0f;
-        if (d >= EchoEffect::kMinAudibleDelayMs && fb > 0.0f) {
-            const float repeats = std::ceil(std::log(0.001f) / std::log(fb));
-            seconds += repeats * d * 0.001f;
+    void buildTail() {
+        tailBuilt_ = true;
+        const int cap = static_cast<int>(kMaxTailSeconds * static_cast<float>(sampleRate_));
+        const size_t ch = static_cast<size_t>(channels_);
+        constexpr int kChunk = 4096;
+        int frames = 0;
+        int quietFrom = 0;  // first frame after the last one above the threshold
+        while (frames < cap && frames - quietFrom < holdFrames_) {
+            const int n = std::min(kChunk, cap - frames);
+            tail_.resize(static_cast<size_t>(frames + n) * ch, 0.0f);
+            float* p = tail_.data() + static_cast<size_t>(frames) * ch;
+            process(p, n);
+            for (int f = 0; f < n; ++f)
+                for (size_t c = 0; c < ch; ++c)
+                    if (std::fabs(p[f * ch + c]) > kTailThreshold) quietFrom = frames + f + 1;
+            frames += n;
         }
-        if (std::min(std::max(reverbMix, 0.0f), 1.0f) >= 1e-4f) seconds += 1.3f;
-        seconds = std::min(seconds, kMaxTailSeconds);
-        return static_cast<int>(seconds * static_cast<float>(sampleRate_));
+        const bool capped = frames - quietFrom < holdFrames_;
+        const float sr = static_cast<float>(sampleRate_);
+        int end, fadeMs;
+        if (capped) {
+            end = frames;
+            float level = 0.0f;  // peak over the last 100 ms before the cut
+            for (int f = std::max(0, end - static_cast<int>(0.1f * sr)); f < end; ++f)
+                for (size_t c = 0; c < ch; ++c) level = std::max(level, std::fabs(tail_[f * ch + c]));
+            fadeMs = static_cast<int>(std::min(std::max(kCapFadeMaxMs * level / kCapFadeFullLevel,
+                                                        kTailFadeMs), kCapFadeMaxMs));
+        } else {
+            // Nothing audible at all (quietFrom == 0) -> no tail.
+            end = quietFrom == 0 ? 0 : std::min(frames, quietFrom + static_cast<int>(kTailFadeMs * 0.001f * sr));
+            fadeMs = static_cast<int>(kTailFadeMs);
+        }
+        tail_.resize(static_cast<size_t>(end) * ch);
+        const int fade = std::min(end, static_cast<int>(static_cast<float>(fadeMs) * 0.001f * sr));
+        for (int f = end - fade; f < end; ++f) {
+            const float g = static_cast<float>(end - f) / static_cast<float>(fade + 1);
+            for (size_t c = 0; c < ch; ++c) tail_[f * ch + c] *= g;
+        }
     }
 
     EchoEffect echo_;
@@ -133,14 +165,16 @@ private:
     Compressor comp_;
     int sampleRate_ = 48000;
     int channels_ = 1;
-    int tail_ = 0;
+    int holdFrames_ = 0;
+    std::vector<float> tail_;  // interleaved, built on the first processTail()
+    bool tailBuilt_ = false;
     int tailPos_ = 0;
     bool ready_ = false;
 };
 
 /**
- * Minimal 16-bit PCM WAV writer. Not realtime, no threads: the caller (a render
- * worker) owns it. Writes to exactly the path given; callers pass a temporary
+ * Minimal 16-bit PCM WAV writer, 1..OfflineFx::kMaxChannels channels. Not realtime,
+ * no threads: the caller (a render worker) owns it. Writes to exactly the path given; callers pass a temporary
  * path outside the recordings directory and move the file only after close()
  * returned true. Any I/O error (disk full, bad path) is sticky and reported by
  * write()/close() returning false; the caller then deletes the file.
@@ -155,7 +189,7 @@ public:
     ~WavWriter() { if (fp_) std::fclose(fp_); }
 
     bool open(const char* path, int sampleRate, int channels) {
-        if (fp_ || !path || sampleRate < 1 || channels < 1 || channels > 0xFFFF) return false;
+        if (fp_ || !path || sampleRate < 1 || channels < 1 || channels > OfflineFx::kMaxChannels) return false;
         fp_ = std::fopen(path, "wb");
         if (!fp_) return false;
         sampleRate_ = sampleRate;
