@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -18,6 +19,8 @@ import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import io.flutter.plugin.common.MethodChannel.Result
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -63,6 +66,13 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
     // the VoiceCommunication (platform AEC) input whenever the output is the
     // built-in speaker. Native owns the actual mode switch.
     private var speakerAecPolicyAuto = true
+
+    // MR state as the poll loop last saw it (state 4 = loaded but unusable at the stream rate -> one
+    // {type: mr, error: unsupportedRate} event per entry), and the 1 s tick that refreshes the
+    // recording delay from the live stream latencies.
+    private var lastMrState = 0
+    private var pollTick = 0
+    private var debugToneThread: Thread? = null
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         appContext = binding.applicationContext
@@ -213,6 +223,17 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
                 nativeStopRecording()
                 result.success(null)
             }
+            // Debug builds only: 10 s of 440 Hz at 44.1 kHz through the MR path, to check the mix and
+            // the latency-aligned recording before the decoder (M4) exists.
+            "mrDebugTone" -> {
+                if ((appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+                    result.notImplemented()
+                } else if (!nativeIsRunning()) {
+                    result.error("not_running", "engine is not running", null)
+                } else {
+                    result.success(startDebugTone())
+                }
+            }
             else -> result.notImplemented()
         }
     }
@@ -220,6 +241,8 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
     private fun startPolling() {
         stopPolling()  // ensure a single polling loop even on repeated onListen
         lastSpeakerAecActive = false
+        lastMrState = 0
+        pollTick = 0
         pollingHandler = android.os.Handler(android.os.Looper.getMainLooper())
         val runnable = object : Runnable {
             override fun run() {
@@ -239,16 +262,25 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
                     emitRoute()
                 }
                 // 레벨 이벤트
+                val mrState = nativeMrState()
                 if (running) {
                     val rms = nativeGetRmsLevel()
-                    sink.success(
-                        mapOf(
-                            "type" to "level",
-                            "rms" to rms.toDouble(),
-                            "hz" to nativeGetPitchHz().toDouble(),
-                        )
+                    val level = mutableMapOf<String, Any>(
+                        "type" to "level",
+                        "rms" to rms.toDouble(),
+                        "hz" to nativeGetPitchHz().toDouble(),
                     )
+                    if (mrState != 0) {
+                        level["mrPos"] = nativeMrPositionMs()
+                        level["mrState"] = mrState
+                    }
+                    sink.success(level)
+                    if (++pollTick % 20 == 0) nativeMrUpdateDelay()  // ~1 s
                 }
+                if (mrState == 4 && lastMrState != 4) {
+                    sink.success(mapOf("type" to "mr", "error" to "unsupportedRate"))
+                }
+                lastMrState = mrState
                 // 녹음 상태 변화: native stops it on its own (cap, engine stop)
                 val recording = nativeIsRecording()
                 if (recording != lastRecording) {
@@ -268,6 +300,41 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
             }
         }
         pollingHandler?.post(runnable)
+    }
+
+    private fun startDebugTone(): Boolean {
+        if (debugToneThread?.isAlive == true) return false
+        val rate = 44100
+        val total = rate * 10
+        if (nativeMrLoad(rate, 10000L) != 0) return false
+        nativeMrSetVolume(1f)
+        // The ring holds under 3 s, so a producer thread feeds it as space frees up (the M4
+        // decoder thread does the same). The only producer: refused above while one is alive.
+        val t = Thread({
+            val bb = ByteBuffer.allocateDirect(4096 * 4).order(ByteOrder.nativeOrder())
+            val fb = bb.asFloatBuffer()
+            var n = 0
+            var started = false
+            while (n < total && !Thread.currentThread().isInterrupted && nativeIsRunning()) {
+                if (nativeMrFreeFrames() < 4096) {
+                    try { Thread.sleep(20) } catch (e: InterruptedException) { break }
+                    continue
+                }
+                val k = minOf(4096, total - n)
+                for (i in 0 until k) {
+                    fb.put(i, (0.3 * Math.sin(2.0 * Math.PI * 440.0 * (n + i) / rate)).toFloat())
+                }
+                n += nativeMrPush(bb, k, 1)
+                if (!started) {
+                    nativeMrSetPlaying(true)
+                    started = true
+                }
+            }
+            if (n >= total) nativeMrMarkEnd()
+        }, "mr-debug-tone")
+        debugToneThread = t
+        t.start()
+        return true
     }
 
     private fun recordingsDir(): File =
@@ -423,6 +490,20 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
     private external fun nativeIsRecording(): Boolean
     private external fun nativeRecordingDurationMs(): Long
     private external fun nativeRecordingStopReason(): String
+
+    // MR (accompaniment) transport, see mr_player.h. nativeMrLoad: 0 ok, 1 file rate above 2x the
+    // stream rate, 2 bad arguments. nativeMrPush takes a direct ByteBuffer in native byte order.
+    private external fun nativeMrLoad(fileRate: Int, durationMs: Long): Int
+    private external fun nativeMrUnload()
+    private external fun nativeMrSetPlaying(on: Boolean)
+    private external fun nativeMrSetVolume(v: Float)
+    private external fun nativeMrBeginSeek(ms: Long)
+    private external fun nativeMrFreeFrames(): Int
+    private external fun nativeMrPush(buf: ByteBuffer, frames: Int, ch: Int): Int
+    private external fun nativeMrMarkEnd()
+    private external fun nativeMrPositionMs(): Long
+    private external fun nativeMrState(): Int
+    private external fun nativeMrUpdateDelay()
 
     companion object {
         private const val CHANNEL = "com.dailightstudio.echomic/audio"

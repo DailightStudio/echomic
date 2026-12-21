@@ -19,6 +19,7 @@
 #include "feedback_suppressor.h"
 #include "recorder.h"
 #include "pitch_corrector.h"
+#include "mr_player.h"
 
 /**
  * Full-duplex low-latency engine built on Oboe's FullDuplexStream helper.
@@ -67,6 +68,21 @@ public:
     bool isRecording() const              { return recorder_.isRecording(); }
     int64_t recordingDurationMs() const   { return recorder_.durationMs(); }
     std::string recordingStopReason()     { return recorder_.lastReason(); }
+    // ---- MR (accompaniment) transport; see mr_player.h for the thread contract. ----
+    // mrLoad: MrPlayer::kLoadOk, kLoadUnsupportedRate (file above 2x the stream rate, left
+    // unloaded) or kLoadBadArgs. mrUnload/mrLoad run with the decoder (producer) stopped.
+    int mrLoad(int fileRate, int64_t durationMs);
+    void mrUnload()                       { mr_.unload(); mrFileRate_.store(0); }
+    void mrSetPlaying(bool on)            { mr_.setPlaying(on); }
+    void mrSetVolume(float v)             { mr_.setVolume(v); }
+    void mrBeginSeek(int64_t ms)          { mr_.beginSeek(ms * mrFileRate_.load() / 1000); }
+    int mrFreeFrames() const              { return mr_.freeFrames(); }
+    int mrPush(const float *data, int frames, int ch) { return mr_.pushInterleaved(data, frames, ch); }
+    void mrMarkEnd()                      { mr_.markEnd(); }
+    int64_t mrPositionMs() const          { return mr_.positionMs(); }
+    int mrState() const                   { return mr_.state(); }
+    // Re-reads the stream latencies and moves the recording delay when they changed by >= 10 ms.
+    void updateMrRecordDelay();
     // Speaker mode: VoiceCommunication input preset (platform AEC) plus
     // gain caps. Live-switches the streams if the engine is running.
     void setSpeakerAecDesired(bool on);
@@ -109,6 +125,8 @@ private:
     };
 
     bool openStreams();
+    // force: apply even when within 10 ms of the current value (new streams). lifecycleLock_ held.
+    void updateMrRecordDelayLocked(bool force);
     void closeStreams();
     void runDsp(float *buf, int numFrames);
     oboe::DataCallbackResult processBothStreamsReady(const void *inputData,
@@ -133,6 +151,14 @@ private:
     FeedbackSuppressor suppressor_;
     PitchCorrector tuner_;
     Recorder recorder_;
+    // MR mix (plan_grow_109 M3). mrLive_ / recMix_ are sized like scratch_ in openStreams();
+    // renderFrames_ is the stream clock the MR history is indexed by (audio thread only,
+    // reset to 0 with every openStreams()).
+    MrPlayer mr_;
+    std::vector<float> mrLive_, recMix_;
+    int64_t renderFrames_ = 0;
+    std::atomic<int> mrFileRate_{0};
+    double mrDelayMs_ = -1.0e9;  // last applied recording delay (lifecycleLock_)
     std::atomic<float> masterGain_{1.0f};
     std::atomic<float> rmsLevel_{0.0f};
     std::atomic<float> gain_{1.0f};
@@ -169,6 +195,8 @@ private:
     std::atomic<bool> modeSwitchPending_{false};
 
     static constexpr float kMaxGain = 4.0f;
+    // Added to the reported round trip when delaying the MR in the recording; set from the D loopback check.
+    static constexpr double kMrSyncTrimMs = 0.0;
     // Speaker mode: the AEC cannot cancel clipped output, so keep headroom.
     static constexpr float kSpeakerMaxGain = 2.0f;
     static constexpr float kSpeakerMasterCap = 0.7f;

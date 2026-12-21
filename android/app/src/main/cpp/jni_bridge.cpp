@@ -1,5 +1,6 @@
 #include <jni.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -203,6 +204,82 @@ JNIEXPORT jboolean JNICALL
 Java_com_dailightstudio_echomic_MainActivity_nativeIsRunning(JNIEnv * /*env*/,
                                                                jobject /*thiz*/) {
     return (gEngine && gEngine->isRunning()) ? JNI_TRUE : JNI_FALSE;
+}
+
+// ---- MR (accompaniment) transport, plan_grow_109 M3/M4 ----------------------------------------
+// All of these run on Kotlin threads (main / mr-decode), never on the audio thread.
+// nativeMrLoad: 0 ok, 1 file rate above 2x the stream rate (left unloaded), 2 bad arguments.
+JNIEXPORT jint JNICALL
+Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeMrLoad(
+    JNIEnv * /*env*/, jobject /*thiz*/, jint fileRate, jlong durationMs) {
+    return gEngine ? static_cast<jint>(gEngine->mrLoad(static_cast<int>(fileRate),
+                                                       static_cast<int64_t>(durationMs)))
+                   : 2;
+}
+
+JNIEXPORT void JNICALL
+Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeMrUnload(JNIEnv * /*env*/, jobject /*thiz*/) {
+    if (gEngine) gEngine->mrUnload();
+}
+
+JNIEXPORT void JNICALL
+Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeMrSetPlaying(
+    JNIEnv * /*env*/, jobject /*thiz*/, jboolean on) {
+    if (gEngine) gEngine->mrSetPlaying(on == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeMrSetVolume(
+    JNIEnv * /*env*/, jobject /*thiz*/, jfloat v) {
+    if (gEngine) gEngine->mrSetVolume(static_cast<float>(v));
+}
+
+JNIEXPORT void JNICALL
+Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeMrBeginSeek(
+    JNIEnv * /*env*/, jobject /*thiz*/, jlong ms) {
+    if (gEngine) gEngine->mrBeginSeek(static_cast<int64_t>(ms));
+}
+
+JNIEXPORT jint JNICALL
+Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeMrFreeFrames(
+    JNIEnv * /*env*/, jobject /*thiz*/) {
+    return gEngine ? static_cast<jint>(gEngine->mrFreeFrames()) : 0;
+}
+
+// buf: direct ByteBuffer in native byte order holding `frames` interleaved float frames of `ch`
+// channels. Reads it in place (no copy); returns the frames taken (0 on any invalid argument).
+JNIEXPORT jint JNICALL
+Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeMrPush(
+    JNIEnv *env, jobject /*thiz*/, jobject buf, jint frames, jint ch) {
+    if (!gEngine || !buf || frames <= 0 || ch <= 0 || ch > 32) return 0;
+    void *addr = env->GetDirectBufferAddress(buf);
+    const jlong cap = env->GetDirectBufferCapacity(buf);
+    if (!addr || cap < 0 || (reinterpret_cast<uintptr_t>(addr) & 3u) != 0) return 0;
+    if (static_cast<int64_t>(frames) * ch * static_cast<int64_t>(sizeof(float)) > cap) return 0;
+    return static_cast<jint>(gEngine->mrPush(static_cast<const float *>(addr), frames, ch));
+}
+
+JNIEXPORT void JNICALL
+Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeMrMarkEnd(JNIEnv * /*env*/, jobject /*thiz*/) {
+    if (gEngine) gEngine->mrMarkEnd();
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeMrPositionMs(
+    JNIEnv * /*env*/, jobject /*thiz*/) {
+    return gEngine ? static_cast<jlong>(gEngine->mrPositionMs()) : 0;
+}
+
+// 0 none, 1 paused, 2 playing, 3 ended, 4 error (loaded but unplayable at the stream rate).
+JNIEXPORT jint JNICALL
+Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeMrState(JNIEnv * /*env*/, jobject /*thiz*/) {
+    return gEngine ? static_cast<jint>(gEngine->mrState()) : 0;
+}
+
+JNIEXPORT void JNICALL
+Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeMrUpdateDelay(
+    JNIEnv * /*env*/, jobject /*thiz*/) {
+    if (gEngine) gEngine->updateMrRecordDelay();
 }
 
 }  // extern "C"

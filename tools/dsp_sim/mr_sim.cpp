@@ -746,9 +746,76 @@ static void gate17() {
     gate("17", "end of A in flight during load + setPlaying(true): B keeps playing", ok, "freeFrames after load %d", fa);
 }
 
+// ---- gate 18 (M3): the engine mixes while loaded() || rendering() ------------------------------
+// runDsp keeps the MR branch until the fade/declick after unload() has played out, then drops to the
+// original no-MR path. Dropping it on !loaded() alone would cut the fade and click.
+static void gate18() {
+    bool ok = true;
+    // (a) a player that never loaded is idle, also after a rendered block
+    {
+        MrPlayer p; p.prepare(48000);
+        float b[192];
+        p.render(b, 192, 1, 0);
+        if (p.loaded() || p.rendering()) { ok = false; puts("   idle player not idle"); }
+    }
+    // (b)/(c): unload while sounding, with the stream running (b) and stopped before the fade (c)
+    for (int mode = 0; mode < 2; ++mode) {
+        Rig r(48000, 48000, sigA, 100000);
+        r.p->setPlaying(true);
+        std::vector<float> out;
+        for (int i = 0; i < 30; ++i) r.block(out, 192);
+        const float before = out.back();
+        r.p->unload();
+        if (mode == 1) r.p->prepare(48000);                 // stream stopped and restarted
+        std::vector<float> tail;
+        int activeBlocks = 0;
+        while ((r.p->loaded() || r.p->rendering()) && activeBlocks < 10) {
+            tail.resize(tail.size() + 192);
+            r.p->render(tail.data() + tail.size() - 192, 192, 1, r.t);
+            r.t += 192;
+            ++activeBlocks;
+        }
+        float worst = std::fabs(tail.empty() ? 1.0f : tail[0] - before);
+        for (size_t i = 1; i < tail.size(); ++i) worst = std::max(worst, std::fabs(tail[i] - tail[i - 1]));
+        std::vector<float> after(192);
+        r.p->render(after.data(), 192, 1, r.t);             // what a bypassed engine would no longer render
+        float mx = 0; for (float v : after) mx = std::max(mx, std::fabs(v));
+        const bool good = before > 0.2f && activeBlocks >= 1 && activeBlocks <= 3 && worst <= 0.01f &&
+                          tail.back() == 0.0f && mx == 0.0f && !r.p->rendering() && r.p->state() == MrPlayer::kStateNone;
+        printf("   %s: last %.3f, %d active block(s), max step %.5f, silent afterwards %d\n",
+               mode ? "stream restarted" : "running", before, activeBlocks, worst, (int)(mx == 0.0f));
+        if (!good) ok = false;
+    }
+    // (d) blocks skipped while idle: the history window restarts at the next render, the gap reads as zeros
+    {
+        Rig r(48000, 48000, sigA, 100000);
+        r.p->setPlaying(true);
+        std::vector<float> out;
+        for (int i = 0; i < 10; ++i) r.block(out, 192);
+        r.p->unload();
+        while (r.p->loaded() || r.p->rendering()) { r.p->render(out.data(), 192, 1, r.t); r.t += 192; }
+        const int64_t gapStart = r.t;
+        r.t += 20000;                                       // idle blocks: the engine never calls render
+        r.p->load(48000, 100000);
+        r.p->setPlaying(true);
+        r.next = 0;
+        std::vector<float> o2;
+        for (int i = 0; i < 10; ++i) r.block(o2, 192);
+        std::vector<float> gap(192, 1.0f);
+        r.p->readAt(gap.data(), 192, 1, gapStart + 5000);
+        float mg = 0; for (float v : gap) mg = std::max(mg, std::fabs(v));
+        std::vector<float> live(192, 0.0f);
+        r.p->readAt(live.data(), 192, 1, r.t - 192);
+        bool same = true;
+        for (int i = 0; i < 192; ++i) if (live[i] != o2[o2.size() - 192 + i]) same = false;
+        if (mg != 0.0f || !same) { ok = false; printf("   gap max %.3f, history matches render %d\n", mg, (int)same); }
+    }
+    gate("18", "engine branch loaded()||rendering(): unload fade plays out, then idle; idle gaps read as zeros", ok);
+}
+
 int main() {
     gate1(); gate2(); gate3(); gate4(); gate5(); gate6(); gate7(); gate8(); gate9();
-    gate10_11(); gate12(); gate13(); gate14(); gate15(); gate16(); gate17();
+    gate10_11(); gate12(); gate13(); gate14(); gate15(); gate16(); gate17(); gate18();
     printf(g_fail ? "FAILED: %d gate(s)\n" : "ALL PASS\n", g_fail);
     return g_fail ? 1 : 0;
 }

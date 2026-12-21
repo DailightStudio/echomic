@@ -63,6 +63,7 @@ void AudioEngine::stop() {
     // closeStreams() is about to tear down.
     generation_.fetch_add(1, std::memory_order_relaxed);
     running_.store(false);
+    mr_.setPlaying(false);  // the MR pauses at its position; Play again after the next Start
     closeStreams();
 }
 
@@ -160,6 +161,13 @@ bool AudioEngine::openStreams() {
     eq_.prepare(static_cast<float>(sampleRate_));
     suppressor_.prepare(static_cast<float>(sampleRate_), channelCount_);
     tuner_.prepare(static_cast<float>(sampleRate_), channelCount_);  // also resets
+    // MR: re-plans the resampler for this stream rate and clears its history (the stream restart
+    // marker). A false return means the loaded file is above 2x the rate: mr_.state() is now 4 and
+    // the plugin reports it from its poll loop; the MR stays silent until a usable prepare/load.
+    if (!mr_.prepare(sampleRate_)) {
+        LOGE("MR unusable at stream rate %d (state %d)", sampleRate_, mr_.state());
+    }
+    renderFrames_ = 0;
 
     // Scratch buffer the DSP chain processes in place, sized to the same
     // bound FullDuplexStream uses for its own internal input buffer so a
@@ -168,6 +176,8 @@ bool AudioEngine::openStreams() {
     // start), never resized on the audio thread.
     const int scratchCapacityFrames = outputStream_->getBufferCapacityInFrames();
     scratch_.assign(static_cast<size_t>(scratchCapacityFrames) * channelCount_, 0.0f);
+    mrLive_.assign(scratch_.size(), 0.0f);
+    recMix_.assign(scratch_.size(), 0.0f);
 
     // Tighten the output buffer towards the burst size for minimal latency.
     outputStream_->setBufferSizeInFrames(outputStream_->getFramesPerBurst() * 2);
@@ -187,6 +197,7 @@ bool AudioEngine::openStreams() {
     }
 
     speakerAecActive_.store(aec);
+    updateMrRecordDelayLocked(/*force=*/true);  // lifecycleLock_ is already held by our callers
     LOGI("Streams started: rate=%d ch=%d burst=%d aec=%d", sampleRate_, channelCount_,
          outputStream_->getFramesPerBurst(), aec ? 1 : 0);
     return true;
@@ -213,6 +224,35 @@ double AudioEngine::getLatencyMs() {
     if (out) total += out.value();
     if (!in && !out) return -1.0;
     return total;
+}
+
+void AudioEngine::updateMrRecordDelay() {
+    std::lock_guard<std::mutex> lock(lifecycleLock_);
+    updateMrRecordDelayLocked(false);
+}
+
+void AudioEngine::updateMrRecordDelayLocked(bool force) {
+    // Same latencies as getLatencyMs(), but without its running_ check: openStreams() calls this
+    // before start() has set running_.
+    if (!inputStream_ || !outputStream_) return;
+    double total = 0.0;
+    auto in = inputStream_->calculateLatencyMillis();
+    auto out = outputStream_->calculateLatencyMillis();
+    if (in) total += in.value();
+    if (out) total += out.value();
+    if (!in && !out) return;  // not measurable yet: keep the current delay
+    const double ms = std::min(std::max(total + kMrSyncTrimMs, 0.0), 500.0);
+    if (!force && std::fabs(ms - mrDelayMs_) < 10.0) return;
+    mrDelayMs_ = ms;
+    mr_.setRecordDelayFrames(static_cast<int>(ms * sampleRate_ / 1000.0 + 0.5));
+}
+
+int AudioEngine::mrLoad(int fileRate, int64_t durationMs) {
+    if (fileRate <= 0 || durationMs < 0) return MrPlayer::kLoadBadArgs;
+    const int64_t frames = durationMs * fileRate / 1000;
+    const int r = mr_.load(fileRate, frames);
+    if (r != MrPlayer::kLoadBadArgs) mrFileRate_.store(r == MrPlayer::kLoadOk ? fileRate : 0);
+    return r;
 }
 
 void AudioEngine::closeStreams() {
@@ -278,16 +318,39 @@ void AudioEngine::runDsp(float *buf, int numFrames) {
         for (int i = 0; i < sampleCount; ++i) buf[i] *= master;
     }
 
-    // Limiter: always-on safety ceiling, independent of boost.
-    comp_.limit(buf, sampleCount);
-    recorder_.push(buf, sampleCount);
+    // MR idle (never loaded, or its fade/declick after unload() has finished): the original path,
+    // bit-exact. loaded() alone is not enough: right after unload() the player still renders its
+    // 5 ms fade-out, and dropping it here would click.
+    if (!mr_.loaded() && !mr_.rendering()) {
+        // Limiter: always-on safety ceiling, independent of boost.
+        comp_.limit(buf, sampleCount);
+        recorder_.push(buf, sampleCount);
 
-    // RMS 계산 (UI 폴링용) -- reflects the final, post-limiter signal.
+        // RMS 계산 (UI 폴링용) -- reflects the final, post-limiter signal.
+        if (sampleCount > 0) {
+            float sumSq = 0.0f;
+            for (int i = 0; i < sampleCount; ++i) sumSq += buf[i] * buf[i];
+            rmsLevel_.store(std::sqrt(sumSq / static_cast<float>(sampleCount)));
+        }
+        renderFrames_ += numFrames;
+        return;
+    }
+
+    // MR mix. The meter shows the voice only (pre-limiter, before the MR is added). The speaker gets
+    // voice + live MR; the recording gets voice + the MR delayed by the round trip D (the MR the
+    // singer actually heard while singing this block), each through its own limiter.
     if (sampleCount > 0) {
         float sumSq = 0.0f;
         for (int i = 0; i < sampleCount; ++i) sumSq += buf[i] * buf[i];
         rmsLevel_.store(std::sqrt(sumSq / static_cast<float>(sampleCount)));
     }
+    mr_.render(mrLive_.data(), numFrames, channels, renderFrames_);
+    std::copy(buf, buf + sampleCount, recMix_.data());
+    mr_.mixRecord(recMix_.data(), numFrames, channels, renderFrames_);
+    recorder_.push(recMix_.data(), sampleCount);
+    for (int i = 0; i < sampleCount; ++i) buf[i] += mrLive_[i];
+    comp_.limit(buf, sampleCount);
+    renderFrames_ += numFrames;
 }
 
 oboe::DataCallbackResult AudioEngine::processBothStreamsReady(const void *inputData,
@@ -354,6 +417,7 @@ void AudioEngine::onErrorAfterClose(oboe::AudioStream * /*stream*/,
             // Not a routing change we can recover from transparently: stop
             // for real so the UI's 'state' running:false event fires.
             running_.store(false);
+            mr_.setPlaying(false);
         }
     }
     if (!shouldRestart) return;
@@ -374,6 +438,7 @@ void AudioEngine::onErrorAfterClose(oboe::AudioStream * /*stream*/,
             LOGE("Restart after disconnect failed");
             closeStreams();
             running_.store(false);
+            mr_.setPlaying(false);
         } else {
             generation_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -408,6 +473,7 @@ void AudioEngine::handleInputReadFailure() {
             LOGE("Restart after input read failure failed");
             closeStreams();
             running_.store(false);
+            mr_.setPlaying(false);
         } else {
             generation_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -440,6 +506,7 @@ void AudioEngine::scheduleModeSwitch() {
             LOGE("Reopen after speaker mode switch failed");
             closeStreams();
             running_.store(false);
+            mr_.setPlaying(false);
         } else {
             generation_.fetch_add(1, std::memory_order_relaxed);
         }

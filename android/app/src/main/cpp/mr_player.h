@@ -1,7 +1,7 @@
 #ifndef ECHOMIC_MR_PLAYER_H
 #define ECHOMIC_MR_PLAYER_H
 
-// In-engine MR (accompaniment) player. Not wired into the engine yet (plan_grow_109 step M1).
+// In-engine MR (accompaniment) player (plan_grow_109 steps M1/M3; the Android engine mixes it in runDsp).
 //
 // Threads:
 //   control   prepare / load / unload / setPlaying / setVolume / setRecordDelayFrames (any one thread
@@ -214,6 +214,10 @@ public:
 
     // ---- any thread -------------------------------------------------------------------------
     bool loaded() const { return loaded_.load(std::memory_order_relaxed); }
+    // True while render() can still produce a nonzero sample: a file is loaded, or a fade/declick
+    // after unload()/stream restart has not finished. The engine mixes the MR whenever
+    // loaded() || rendering(), so unload() never cuts a sounding MR off with a click.
+    bool rendering() const { return rendering_.load(std::memory_order_relaxed); }
     int64_t positionMs() const { return posMs_.load(std::memory_order_relaxed); }
     int64_t positionFrames() const { return posFrames_.load(std::memory_order_relaxed); }
     int64_t durationMs() const { return durationMs_.load(std::memory_order_relaxed); }
@@ -504,6 +508,7 @@ private:
         }
         if (under) underruns_.fetch_add(1, std::memory_order_relaxed);
         histHi_.store(t + n, std::memory_order_release);
+        rendering_.store(cLoaded_ || declick_ > 0 || g_ > 0.0f || lastOut_ != 0.0f, std::memory_order_relaxed);
         tail_.store(rp_ - kTailKeep, std::memory_order_release);
         if (cLoaded_ && cFr_ > 0) {
             const int64_t pf = posBase_ + (rp_ - idxBase_);
@@ -545,7 +550,7 @@ private:
     std::atomic<int> recDelay_{0};
 
     // consumer -> everyone
-    std::atomic<bool> loaded_{false}, ended_{false}, unsupp_{false};
+    std::atomic<bool> loaded_{false}, ended_{false}, unsupp_{false}, rendering_{false};
     std::atomic<int64_t> posFrames_{0}, posMs_{0}, durationFrames_{0}, durationMs_{0};
     std::atomic<int> fileRate_{0};
     std::atomic<uint32_t> underruns_{0};
