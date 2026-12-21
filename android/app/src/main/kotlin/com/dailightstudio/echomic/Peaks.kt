@@ -40,14 +40,20 @@ internal class PeakAccumulator(initialBlockFrames: Int = 256, private val cap: I
     /** [buf] holds [frames] whole interleaved frames. */
     fun add(buf: FloatArray, frames: Int, channels: Int) {
         var i = 0
-        for (f in 0 until frames) {
+        var left = frames
+        while (left > 0) {
+            // One block at a time: a flat loop over its samples, the block bookkeeping once per block.
+            val n = minOf(left, blockFrames - curFill)
+            val end = i + n * channels
             var m = curMax
-            for (c in 0 until channels) {
+            while (i < end) {
                 val a = Math.abs(buf[i++])
                 if (a > m) m = a  // NaN never wins
             }
             curMax = m
-            if (++curFill == blockFrames) push()
+            curFill += n
+            left -= n
+            if (curFill == blockFrames) push()
         }
     }
 
@@ -142,6 +148,12 @@ internal object PeaksCache {
     private const val VERSION = 1
     private const val TMP = ".tmp"
 
+    /** What a cache entry is valid for: the source's size and mtime. */
+    data class Stamp(val size: Long, val mtime: Long)
+
+    /** Null when [src] does not exist. Take it BEFORE decoding and hand it to [write]. */
+    fun stamp(src: File): Stamp? = if (src.isFile) Stamp(src.length(), src.lastModified()) else null
+
     fun file(dir: File, path: String): File {
         val sha = MessageDigest.getInstance("SHA-1").digest(path.toByteArray(Charsets.UTF_8))
         return File(dir, sha.joinToString("") { "%02x".format(it) } + ".pk")
@@ -154,7 +166,8 @@ internal object PeaksCache {
             if (!f.isFile) return null
             DataInputStream(f.inputStream().buffered()).use { d ->
                 if (d.readInt() != MAGIC || d.readInt() != VERSION) return null
-                if (d.readLong() != src.length() || d.readLong() != src.lastModified()) return null
+                val st = stamp(src) ?: return null
+                if (d.readLong() != st.size || d.readLong() != st.mtime) return null
                 val durationMs = d.readLong()
                 if (d.readInt() != count) return null
                 val peaks = ByteArray(count)
@@ -166,10 +179,14 @@ internal object PeaksCache {
         }
     }
 
-    /** False when skipped (cancelled job, vanished source) or on an I/O error; the cache is best effort. */
+    /**
+     * False when skipped (cancelled job, vanished source, or [stamp] no longer the source's: it changed while it was
+     * decoded, so these peaks belong to the old bytes) or on an I/O error; the cache is best effort. [stamp] is the
+     * one taken before the decode, and is what the entry is stamped with.
+     */
     @Synchronized
-    fun write(dir: File, src: File, peaks: ByteArray, durationMs: Long, job: PeaksJob): Boolean {
-        if (job.isCancelled || !src.exists()) return false
+    fun write(dir: File, src: File, stamp: Stamp, peaks: ByteArray, durationMs: Long, job: PeaksJob): Boolean {
+        if (job.isCancelled || stamp(src) != stamp) return false
         var tmp: File? = null
         return try {
             if (!dir.isDirectory && !dir.mkdirs()) return false
@@ -179,8 +196,8 @@ internal object PeaksCache {
             DataOutputStream(t.outputStream().buffered()).use { d ->
                 d.writeInt(MAGIC)
                 d.writeInt(VERSION)
-                d.writeLong(src.length())
-                d.writeLong(src.lastModified())
+                d.writeLong(stamp.size)
+                d.writeLong(stamp.mtime)
                 d.writeLong(durationMs)
                 d.writeInt(peaks.size)
                 d.write(peaks)
@@ -193,6 +210,17 @@ internal object PeaksCache {
         }
     }
 
+    /**
+     * Removes the MR file and its cache entry as one step under the lock [write] holds across its check and its
+     * move: a decode finishing at the same time either wrote before (the drop removes it) or finds the file gone
+     * (its stamp check fails), so no orphan stays. [src] is canonical (what [read] and [write] hash).
+     */
+    @Synchronized
+    fun deleteSource(dir: File, src: File): Boolean {
+        drop(dir, src.path)
+        return src.delete()
+    }
+
     /** [path] is the canonical path of the MR file (what [read] and [write] hash). */
     @Synchronized
     fun drop(dir: File, path: String) {
@@ -200,4 +228,18 @@ internal object PeaksCache {
         f.delete()
         File(dir, f.name + TMP).delete()
     }
+}
+
+/**
+ * MR files whose analysis ran out of its time budget, by size + mtime: asking again would burn the budget again on
+ * the same bytes, a replaced file has another stamp and gets a fresh try. Process memory only; at most [cap] entries.
+ */
+internal class PeaksNegatives(private val cap: Int = 32) {
+    private val map = object : LinkedHashMap<String, PeaksCache.Stamp>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PeaksCache.Stamp>) = size > cap
+    }
+
+    @Synchronized fun mark(key: String, stamp: PeaksCache.Stamp) { map[key] = stamp }
+
+    @Synchronized fun has(key: String, stamp: PeaksCache.Stamp): Boolean = map[key] == stamp
 }

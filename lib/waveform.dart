@@ -37,8 +37,8 @@ class PeaksClient {
   /// An MR file inside the app's MR folder (cached on disk by native).
   Future<Peaks?> forFile(String path) => _get(path, {'path': path});
 
-  /// A file echo pick (`content://` or a temp `file://` copy); never cached on disk.
-  Future<Peaks?> forUri(String uri) => _get(uri, {'uri': uri});
+  /// A file echo pick (`content://` or a temp `file://` copy); never cached on disk or in memory.
+  Future<Peaks?> forUri(String uri) => _get(uri, {'uri': uri}, remember: false);
 
   /// Stops the request for [key] (the path or uri it was made with) and drops it from the shared requests.
   Future<void> cancel(String key) async {
@@ -56,8 +56,9 @@ class PeaksClient {
     _inFlight.remove(key);
   }
 
-  Future<Peaks?> _get(String key, Map<String, Object> args) {
-    final hit = _memory.remove(key);
+  Future<Peaks?> _get(String key, Map<String, Object> args,
+      {bool remember = true}) {
+    final hit = remember ? _memory.remove(key) : null;
     if (hit != null) {
       _memory[key] = hit;
       return Future.value(hit);
@@ -69,7 +70,7 @@ class PeaksClient {
       // forget / cancel while this ran: the answer is stale
       if (identical(_inFlight[key], f)) {
         _inFlight.remove(key);
-        if (p != null) {
+        if (p != null && remember) {
           _memory[key] = p;
           while (_memory.length > _kPeaksMemory) {
             _memory.remove(_memory.keys.first);
@@ -95,6 +96,15 @@ class PeaksClient {
       return null;
     }
   }
+}
+
+/// The share of a track [trackMs] long that audio of [peaksMs] fills (1.0 when the lengths agree within 1%, or
+/// either is unknown). The player's position is real decoded time, so a VBR file whose container estimate
+/// ([trackMs]) differs from the decoded length ([peaksMs]) needs its bars scaled, or the playhead drifts.
+double peaksSpan(int trackMs, int peaksMs) {
+  if (trackMs <= 0 || peaksMs <= 0) return 1;
+  final s = peaksMs / trackMs;
+  return (s - 1).abs() < 0.01 ? 1 : s.clamp(0.05, 1.0);
 }
 
 /// Smallest bar height (of 1.0): a silent stretch still shows a dot.
@@ -123,7 +133,8 @@ List<double> barsFor(Uint8List peaks, int bars) {
 }
 
 /// Draws [peaks] as rounded vertical bars centred on the middle line. Bars left of [progress] (0..1) take the
-/// [played] gradient, the rest [unplayed]; a full-height [playhead] line sits at [progress].
+/// [played] gradient, the rest [unplayed]; a full-height [playhead] line sits at [progress]. The bars cover the
+/// first [span] (0..1) of the width: the share of the track the audio the peaks were taken from fills.
 class WaveformPainter extends CustomPainter {
   const WaveformPainter({
     required this.peaks,
@@ -133,6 +144,7 @@ class WaveformPainter extends CustomPainter {
     this.played = kNeonGradient,
     this.barWidth = 3,
     this.gap = 2,
+    this.span = 1,
   });
 
   final Uint8List peaks;
@@ -142,18 +154,21 @@ class WaveformPainter extends CustomPainter {
   final Color playhead;
   final double barWidth;
   final double gap;
+  final double span;
 
   @override
   void paint(Canvas canvas, Size size) {
     final w = size.width;
     final h = size.height;
-    final count = ((w + gap) / (barWidth + gap)).floor();
+    final sp = span.isNaN ? 1.0 : span.clamp(0.05, 1.0);
+    final bw = w * sp;
+    final count = ((bw + gap) / (barWidth + gap)).floor();
     if (count <= 0 || h <= 0) return;
     final p = progress.isNaN ? 0.0 : progress.clamp(0.0, 1.0);
     final x = p * w;
     final bars = barsFor(peaks, count);
     // the bars may not fill the width exactly: centre them
-    final left = (w - (count * barWidth + (count - 1) * gap)) / 2;
+    final left = (bw - (count * barWidth + (count - 1) * gap)) / 2;
     final playedPaint = Paint()
       ..shader = LinearGradient(colors: played)
           .createShader(Rect.fromLTWH(0, 0, x < 1 ? 1 : x, h));
@@ -183,5 +198,6 @@ class WaveformPainter extends CustomPainter {
       old.playhead != playhead ||
       !listEquals(old.played, played) ||
       old.barWidth != barWidth ||
-      old.gap != gap;
+      old.gap != gap ||
+      old.span != span;
 }

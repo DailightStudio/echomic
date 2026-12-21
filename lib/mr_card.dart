@@ -230,6 +230,7 @@ class _MrCardState extends State<_MrCard> {
                         painter: WaveformPainter(
                           peaks: peaks,
                           progress: pos / max,
+                          span: peaksSpan(dur, _c.peaksDurationMs),
                           unplayed: kTrackEdge,
                           playhead: Colors.white,
                         ),

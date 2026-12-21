@@ -548,6 +548,9 @@ class _FileEchoSheetState extends State<FileEchoSheet> {
 
 const _lavender = Color(0xFFC9A8FF);
 
+/// Side padding of the range bar's waveform; the lit tint is measured from the same inset.
+const double _waveInset = 8;
+
 /// The file as a bar with the part that gets echo lit. With [peaks] the bar is the waveform and the lit part
 /// is a tint with the playhead at its end; without, a plain gradient.
 class _RangeBar extends StatelessWidget {
@@ -571,17 +574,27 @@ class _RangeBar extends StatelessWidget {
                     fit: StackFit.expand,
                     children: [
                       const ColoredBox(color: kTrackOff),
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        child: FractionallySizedBox(
-                          widthFactor: fraction,
-                          heightFactor: 1,
-                          child:
-                              ColoredBox(color: kNeonA.withValues(alpha: 0.18)),
+                      // The waveform sits inside _waveInset on both sides and its playhead is at
+                      // `inset + fraction * (width - 2 * inset)`; the tint ends at that same x.
+                      LayoutBuilder(
+                        builder: (context, box) => Align(
+                          alignment: Alignment.centerLeft,
+                          child: SizedBox(
+                            key: const Key('rangeTint'),
+                            width: fraction <= 0
+                                ? 0
+                                : _waveInset +
+                                    fraction.clamp(0.0, 1.0) *
+                                        (box.maxWidth - 2 * _waveInset),
+                            height: double.infinity,
+                            child: ColoredBox(
+                                color: kNeonA.withValues(alpha: 0.18)),
+                          ),
                         ),
                       ),
                       Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        padding:
+                            const EdgeInsets.symmetric(horizontal: _waveInset),
                         child: CustomPaint(
                           painter: WaveformPainter(
                             peaks: peaks,

@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import CommonCrypto
 import Flutter
@@ -1145,10 +1146,9 @@ final class MrImportPlugin: NSObject {
         let f = URL(fileURLWithPath: path).resolvingSymlinksInPath()
         guard f.deletingLastPathComponent().path == dir.resolvingSymlinksInPath().path,
               isMedia(f) else { return false }
-        PeaksCache.drop(path: f.path)
         try? FileManager.default.removeItem(
             at: dir.appendingPathComponent(f.deletingPathExtension().lastPathComponent + ".json"))
-        return (try? FileManager.default.removeItem(at: f)) != nil
+        return PeaksCache.deleteSource(f)  // the cache entry goes with the file under one lock
     }
 
     private func topViewController() -> UIViewController? {
@@ -1614,17 +1614,31 @@ struct PeakAccumulator {
     /// [buf] holds [frames] whole interleaved frames of [channels] channels.
     mutating func add(_ buf: UnsafePointer<Float>, frames: Int, channels: Int) {
         var i = 0
-        for _ in 0..<frames {
-            var m = curMax
-            for _ in 0..<channels {
-                let a = abs(buf[i])
-                i += 1
-                if a > m { m = a }  // NaN never wins
-            }
-            curMax = m
-            curFill += 1
+        var left = frames
+        while left > 0 {
+            // One block at a time: a vectorised max-abs over its samples (a Swift loop per sample takes ~0.5 us
+            // in a Debug build, which made a 4 minute WAV take 11 s), the block bookkeeping once per block.
+            let n = min(left, blockFrames - curFill)
+            let samples = n * channels
+            var m: Float = 0
+            vDSP_maxmgv(buf + i, 1, &m, vDSP_Length(samples))
+            if m.isNaN { m = Self.scalarMax(buf + i, samples) }
+            if m > curMax { curMax = m }
+            i += samples
+            curFill += n
+            left -= n
             if curFill == blockFrames { push() }
         }
+    }
+
+    /// Max-abs where a NaN never wins (vDSP does not promise that).
+    private static func scalarMax(_ p: UnsafePointer<Float>, _ n: Int) -> Float {
+        var m: Float = 0
+        for k in 0..<n {
+            let a = abs(p[k])
+            if a > m { m = a }
+        }
+        return m
     }
 
     private mutating func push() {
@@ -1705,10 +1719,17 @@ enum PeaksCache {
         return dir.appendingPathComponent(digest.map { String(format: "%02x", $0) }.joined() + ".pk")
     }
 
-    private static func stamp(_ src: URL) -> (size: Int64, mtimeMs: Int64)? {
+    /// What a cache entry is valid for: the source's size and mtime (ms).
+    struct Stamp: Equatable {
+        var size: Int64
+        var mtimeMs: Int64
+    }
+
+    /// Nil when [src] is gone. Take it BEFORE decoding and hand it to [write].
+    static func stamp(_ src: URL) -> Stamp? {
         guard let rv = try? src.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
               let size = rv.fileSize, let mod = rv.contentModificationDate else { return nil }
-        return (Int64(size), Int64((mod.timeIntervalSince1970 * 1000).rounded(.down)))
+        return Stamp(size: Int64(size), mtimeMs: Int64((mod.timeIntervalSince1970 * 1000).rounded(.down)))
     }
 
     private static func put<T: FixedWidthInteger>(_ d: inout Data, _ v: T) {
@@ -1735,13 +1756,14 @@ enum PeaksCache {
         return ([UInt8](data.dropFirst(headerBytes)), duration)
     }
 
-    /// False when skipped (cancelled job, vanished source) or on an I/O error; the cache is best effort.
+    /// False when skipped (cancelled job, vanished source, or [stamp] no longer the source's: it changed while it was
+    /// decoded, so these peaks belong to the old bytes) or on an I/O error; the cache is best effort. [stamp] is the
+    /// one taken before the decode and is what the entry is stamped with.
     @discardableResult
-    static func write(src: URL, peaks: [UInt8], durationMs: Int64, job: PeaksJob) -> Bool {
+    static func write(src: URL, stamp st: Stamp, peaks: [UInt8], durationMs: Int64, job: PeaksJob) -> Bool {
         lock.lock(); defer { lock.unlock() }
         let fm = FileManager.default
-        guard !job.isCancelled, fm.fileExists(atPath: src.path), let st = stamp(src),
-              let dir = cacheDir(create: true) else { return false }
+        guard !job.isCancelled, stamp(src) == st, let dir = cacheDir(create: true) else { return false }
         let dst = file(dir, src.path)
         let tmp = dir.appendingPathComponent(dst.lastPathComponent + ".tmp")
         var d = Data()
@@ -1763,12 +1785,41 @@ enum PeaksCache {
         }
     }
 
-    static func drop(path: String) {
+    /// Removes the MR file and its cache entry as one step under the lock [write] holds across its check and its
+    /// move: a decode finishing at the same time either wrote before (the drop removes it) or finds the file gone
+    /// (its stamp check fails), so no orphan stays. [src] is the resolved MR file URL.
+    static func deleteSource(_ src: URL) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard let dir = cacheDir(create: false) else { return }
-        let f = file(dir, path)
-        try? FileManager.default.removeItem(at: f)
-        try? FileManager.default.removeItem(at: dir.appendingPathComponent(f.lastPathComponent + ".tmp"))
+        if let dir = cacheDir(create: false) {
+            let f = file(dir, src.path)
+            try? FileManager.default.removeItem(at: f)
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(f.lastPathComponent + ".tmp"))
+        }
+        return (try? FileManager.default.removeItem(at: src)) != nil
+    }
+}
+
+/// MR files whose analysis ran out of its time budget, by size + mtime: asking again would burn the budget again on
+/// the same bytes, a replaced file has another stamp and gets a fresh try. Process memory only, at most `cap`.
+final class PeaksNegatives {
+    private let lock = NSLock()
+    private let cap: Int
+    private var order: [String] = []
+    private var marks: [String: PeaksCache.Stamp] = [:]
+
+    init(cap: Int = 32) { self.cap = cap }
+
+    func mark(_ key: String, _ stamp: PeaksCache.Stamp) {
+        lock.lock(); defer { lock.unlock() }
+        order.removeAll { $0 == key }
+        order.append(key)
+        marks[key] = stamp
+        while order.count > cap { marks[order.removeFirst()] = nil }
+    }
+
+    func has(_ key: String, _ stamp: PeaksCache.Stamp) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return marks[key] == stamp
     }
 }
 
@@ -1788,10 +1839,13 @@ final class PeaksPlugin: NSObject {
     private static let defaultCount = 160
     private static let minCount = 16
     private static let maxCount = 512
-    private static let chunkFrames = 4096
+    private static let chunkFrames = 32768
     private static let budgetSeconds: TimeInterval = 20
 
-    private let queue = DispatchQueue(label: "peaks", qos: .utility)
+    // MR files and file echo picks get a queue each: a slow pick (20 s budget) must not hold up the MR card.
+    private let mrQueue = DispatchQueue(label: "peaks-mr", qos: .utility)
+    private let uriQueue = DispatchQueue(label: "peaks-uri", qos: .utility)
+    private let negatives = PeaksNegatives()
     private let lock = NSLock()
     private var jobs: [String: PeaksJob] = [:]
 
@@ -1847,7 +1901,7 @@ final class PeaksPlugin: NSObject {
         lock.lock()
         jobs[key] = job
         lock.unlock()
-        queue.async { [self] in
+        (useCache ? mrQueue : uriQueue).async { [self] in
             let out = work(job: job, src: src, useCache: useCache, count: count)
             lock.lock()
             if jobs[key] === job { jobs[key] = nil }
@@ -1873,15 +1927,23 @@ final class PeaksPlugin: NSObject {
         if job.isCancelled { return ["error": "cancelled"] }
         let t0 = Date()
         func ms() -> Int { Int(Date().timeIntervalSince(t0) * 1000) }
-        if useCache, let hit = PeaksCache.read(src: src, count: count) {
-            NSLog("peaks %d ms cached=%d", ms(), 1)
-            return ["peaks": FlutterStandardTypedData(bytes: Data(hit.peaks)),
-                    "durationMs": NSNumber(value: hit.durationMs), "cached": true]
+        // Taken before the decode: a file replaced while it runs must not get these peaks stamped as its own.
+        var stamp: PeaksCache.Stamp?
+        if useCache {
+            guard let st = PeaksCache.stamp(src) else { return ["error": "unreadable"] }
+            stamp = st
+            if let hit = PeaksCache.read(src: src, count: count) {
+                NSLog("peaks %d ms cached=%d", ms(), 1)
+                return ["peaks": FlutterStandardTypedData(bytes: Data(hit.peaks)),
+                        "durationMs": NSNumber(value: hit.durationMs), "cached": true]
+            }
+            if negatives.has(src.path, st) { return ["error": "timeout"] }
         }
         let o = Self.compute(url: src, count: count, job: job)
         NSLog("peaks %d ms cached=%d code=%@", ms(), 0, o.code ?? "ok")
+        if o.code == "timeout", let st = stamp { negatives.mark(src.path, st) }
         guard o.code == nil, let peaks = o.peaks else { return ["error": o.code ?? "unreadable"] }
-        if useCache { PeaksCache.write(src: src, peaks: peaks, durationMs: o.durationMs, job: job) }
+        if let st = stamp { PeaksCache.write(src: src, stamp: st, peaks: peaks, durationMs: o.durationMs, job: job) }
         return ["peaks": FlutterStandardTypedData(bytes: Data(peaks)),
                 "durationMs": NSNumber(value: o.durationMs), "cached": false]
     }
@@ -1912,8 +1974,9 @@ final class PeaksPlugin: NSObject {
             do {
                 try file.read(into: buffer, frameCount: AVAudioFrameCount(chunkFrames))
             } catch {
-                // Some streams report no length and throw at their end: keep what was read.
-                if frames > 0 && fileFrames <= 0 { break }
+                // Some streams report no length and throw at their end, and a file can be cut short of its
+                // header's length: keep what was read.
+                if frames > 0 { break }
                 return PeaksOutcome(code: "unreadable")
             }
             let got = Int(buffer.frameLength)

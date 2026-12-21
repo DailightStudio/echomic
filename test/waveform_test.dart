@@ -95,6 +95,23 @@ void main() {
           {'uri': 'content://x', 'count': kPeakCount});
     });
 
+    test('a uri is asked again every time (its file can change)', () async {
+      final c = PeaksClient(channel: _ch);
+      await c.forUri('file:///inbox/pick.m4a');
+      await c.forUri('file:///inbox/pick.m4a');
+      expect(peaksCalls(), hasLength(2));
+    });
+
+    test('peaksSpan: 1 when the lengths agree or are unknown, else the share',
+        () {
+      expect(peaksSpan(90000, 90000), 1);
+      expect(peaksSpan(90000, 89500), 1);
+      expect(peaksSpan(90000, 72000), closeTo(0.8, 1e-9));
+      expect(peaksSpan(90000, 95000), 1);
+      expect(peaksSpan(0, 72000), 1);
+      expect(peaksSpan(90000, 0), 1);
+    });
+
     test('concurrent calls share one native call', () async {
       final c = PeaksClient(channel: _ch);
       final r = await Future.wait([c.forFile('/m'), c.forFile('/m')]);

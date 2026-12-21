@@ -443,6 +443,34 @@ void main() {
         c.dispose();
       });
 
+      test('a load refused while recording keeps the old song and its peaks',
+          () async {
+        peaksReply = (_) async => reply(9);
+        final c = MrController(peaks: PeaksClient())..onMessage = (_) {};
+        await c.init();
+        expect(await c.load(_item('a.mp3')), isTrue);
+        await settle();
+        expect(c.peaks, isNotNull);
+        mrLoadReply = () async => {'error': 'recording'};
+        expect(await c.load(_item('b.mp3')), isFalse);
+        expect(c.loaded!.file, '/mr/a.mp3');
+        expect(c.peaks, isNotNull, reason: 'a.mp3 is still loaded');
+        expect(sent('cancel'), isEmpty);
+        c.dispose();
+      });
+
+      test('peaks keep the decoded length for the waveform scale', () async {
+        peaksReply = (_) async => {...reply(), 'durationMs': 85000};
+        final c = MrController(peaks: PeaksClient())..onMessage = (_) {};
+        await c.init();
+        await c.load(_item('a.mp3'));
+        await settle();
+        expect(c.peaksDurationMs, 85000);
+        await c.close();
+        expect(c.peaksDurationMs, 0);
+        c.dispose();
+      });
+
       test('a committed delete forgets the memory copy', () async {
         peaksReply = (_) async => reply();
         nativeFiles = [_file('a.mp3'), _file('b.mp3', title: 'Other')];
@@ -1480,6 +1508,21 @@ void main() {
         final seek = audioCalls.lastWhere((c) => c.method == 'mrSeek');
         final ms = (seek.arguments as Map)['ms'] as int;
         expect(ms, closeTo(90000 * 0.75, 90000 * 0.03));
+      });
+
+      testWidgets('bars are scaled when the decoded length is shorter',
+          (tester) async {
+        peaksReply = (_) async => {
+              'peaks': Uint8List.fromList(List.filled(kPeakCount, 100)),
+              'durationMs': 72000, // the card's song is 90000 ms
+              'cached': false,
+            };
+        nativeFiles = [_file('a.mp3')];
+        await pumpHome(tester);
+        await loadFromRecent(tester);
+        final p =
+            tester.widget<CustomPaint>(painter()).painter! as WaveformPainter;
+        expect(p.span, closeTo(0.8, 1e-9));
       });
 
       testWidgets('while the peaks are pending the plain slider shows',

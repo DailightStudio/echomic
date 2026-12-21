@@ -630,9 +630,9 @@ class MrImportPlugin :
         val f = File(path).canonicalFile
         val dir = mrDir().canonicalFile
         if (f.parentFile != dir || !isMedia(f)) return false
-        PeaksCache.drop(peaksCacheDir(appContext), f.path)  // f is canonical: the string PeaksCache hashes
         File(dir, f.nameWithoutExtension + ".json").delete()
-        return f.delete()
+        // f is canonical: the string PeaksCache hashes. The cache entry goes with the file under one lock.
+        return PeaksCache.deleteSource(peaksCacheDir(appContext), f)
     }
 
     companion object {

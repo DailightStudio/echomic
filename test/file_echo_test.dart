@@ -465,6 +465,21 @@ void main() {
       expect(calls.first.arguments['uri'], 'content://x');
     });
 
+    testWidgets('the tint ends exactly at the playhead of the bars', (t) async {
+      for (final premium in [false, true]) {
+        Ads.removed.value = premium;
+        await t.pumpWidget(sheet(uri: 'content://x'));
+        await t.pump();
+        final wave = t.getRect(find.byWidgetPredicate(
+            (w) => w is CustomPaint && w.painter is WaveformPainter));
+        final tint = t.getRect(find.byKey(const Key('rangeTint')));
+        final f = progress(t)!;
+        expect(tint.right, closeTo(wave.left + f * wave.width, 0.01),
+            reason: 'premium=$premium');
+        await t.pumpWidget(const SizedBox());
+      }
+    });
+
     testWidgets('premium: the whole file is lit', (t) async {
       Ads.removed.value = true;
       await t.pumpWidget(sheet(uri: 'content://x'));

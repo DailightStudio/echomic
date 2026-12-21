@@ -563,8 +563,11 @@ void main() {
       final f = put('peaks240.wav');
       final sw = Stopwatch()..start();
       final r = await ask({'path': f.path, 'count': 160});
-      print('RESULT peaks cold ${sw.elapsedMilliseconds}');
+      final coldMs = sw.elapsedMilliseconds;
+      print('RESULT peaks cold $coldMs');
       expect(r['error'], isNull, reason: '$r');
+      // Was 11491 ms with a Swift loop per sample in the Debug simulator build.
+      expect(coldMs, lessThan(3000), reason: 'a 4 minute WAV must not take seconds');
       final p = r['peaks'] as Uint8List;
       expect(p.length, 160);
       expect((r['durationMs'] as int) - 240000, inInclusiveRange(-50, 50));
@@ -584,6 +587,21 @@ void main() {
 
       expect(await mrImport.invokeMethod<bool>('delete', {'file': f.path}), isTrue);
       expect(pk(), isEmpty, reason: 'delete must drop the peaks cache file');
+    }, timeout: _long);
+
+    test('a WAV cut short of its header length still gives the peaks read', () async {
+      _mrDir.createSync(recursive: true);
+      final f = File('${_mrDir.path}/peaks_cut.wav');
+      files.add(f);
+      // the header promises 60 s, the file holds 10 s of tone
+      f.writeAsBytesSync([
+        ...wavHeader(44100, 2, 60 * 44100 * 4),
+        for (var s = 0; s < 10; s++) ...sineSecond(44100, 2),
+      ]);
+      final r = await ask({'path': f.path, 'count': 160});
+      print('RESULT peaks cut: ${r['error'] ?? r['durationMs']}');
+      expect(r['error'], isNull, reason: '$r');
+      expect((r['peaks'] as Uint8List).reduce(math.max), 255);
     }, timeout: _long);
 
     test('a path outside mr/ is bad_args', () async {

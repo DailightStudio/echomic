@@ -43,6 +43,8 @@ class PeaksTest {
 
     private fun unsigned(b: Byte) = b.toInt() and 0xFF
 
+    private fun st(f: File) = PeaksCache.stamp(f)!!
+
     @Test fun spikeLandsInExpectedBucketAndBlocksStayBounded() {
         val total = 10_600_000
         val spike = 7_000_000
@@ -120,7 +122,7 @@ class PeaksTest {
         val dir = folder.newFolder("peaks")
         val src = folder.newFile("song.mp3").also { it.writeText("audio bytes") }
         val peaks = ByteArray(160) { it.toByte() }
-        assertTrue(PeaksCache.write(dir, src, peaks, 123_456L, PeaksJob()))
+        assertTrue(PeaksCache.write(dir, src, st(src), peaks, 123_456L, PeaksJob()))
         assertEquals(1, dir.listFiles()!!.size)  // no leftover .tmp
         val hit = PeaksCache.read(dir, src, 160)!!
         assertTrue(peaks.contentEquals(hit.first))
@@ -138,7 +140,7 @@ class PeaksTest {
         assertTrue(src.setLastModified(mtime))
         assertNull(PeaksCache.read(dir, src, 160))  // size changed
 
-        assertTrue(PeaksCache.write(dir, src, peaks, 1L, PeaksJob()))  // re-analysis overwrites the one entry
+        assertTrue(PeaksCache.write(dir, src, st(src), peaks, 1L, PeaksJob()))  // re-analysis overwrites the one entry
         assertEquals(1, dir.listFiles()!!.size)
         assertEquals(1L, PeaksCache.read(dir, src, 160)!!.second)
     }
@@ -147,20 +149,96 @@ class PeaksTest {
         val dir = folder.newFolder("peaks")
         val src = folder.newFile("song.mp3").also { it.writeText("x") }
         val cancelled = PeaksJob().also { it.cancel() }
-        assertFalse(PeaksCache.write(dir, src, ByteArray(160), 1L, cancelled))
+        assertFalse(PeaksCache.write(dir, src, st(src), ByteArray(160), 1L, cancelled))
+        val stamp = st(src)
         assertTrue(src.delete())
-        assertFalse(PeaksCache.write(dir, src, ByteArray(160), 1L, PeaksJob()))
+        assertFalse(PeaksCache.write(dir, src, stamp, ByteArray(160), 1L, PeaksJob()))
         assertEquals(0, dir.listFiles()!!.size)
     }
 
     @Test fun dropRemovesTheFile() {
         val dir = folder.newFolder("peaks")
         val src = folder.newFile("song.mp3").also { it.writeText("x") }
-        assertTrue(PeaksCache.write(dir, src, ByteArray(160), 1L, PeaksJob()))
+        assertTrue(PeaksCache.write(dir, src, st(src), ByteArray(160), 1L, PeaksJob()))
         assertTrue(PeaksCache.file(dir, src.canonicalPath).exists())
         PeaksCache.drop(dir, src.canonicalPath)
         assertFalse(PeaksCache.file(dir, src.canonicalPath).exists())
         assertNull(PeaksCache.read(dir, src, 160))
         PeaksCache.drop(dir, src.canonicalPath)  // dropping twice is harmless
+    }
+
+    @Test fun writeRefusedWhenTheSourceChangedWhileDecoding() {
+        val dir = folder.newFolder("peaks")
+        val src = folder.newFile("song.mp3").also { it.writeText("old bytes") }
+        val before = st(src)  // taken before the decode
+        src.writeText("new, longer bytes")  // replaced while it ran
+        assertFalse(PeaksCache.write(dir, src, before, ByteArray(160), 1L, PeaksJob()))
+        assertEquals(0, dir.listFiles()!!.size)
+        // the entry is stamped with the pre-decode stamp, so a later read of the new file cannot hit it
+        assertTrue(PeaksCache.write(dir, src, st(src), ByteArray(160), 1L, PeaksJob()))
+        assertNotNull(PeaksCache.read(dir, src, 160))
+    }
+
+    @Test fun deleteSourceRemovesFileAndEntryAndBlocksALateWrite() {
+        val dir = folder.newFolder("peaks")
+        val src = folder.newFile("song.mp3").also { it.writeText("x") }
+        val stamp = st(src)
+        assertTrue(PeaksCache.write(dir, src, stamp, ByteArray(160), 1L, PeaksJob()))
+        assertTrue(PeaksCache.deleteSource(dir, src))
+        assertFalse(src.exists())
+        assertEquals(0, dir.listFiles()!!.size)
+        // a decode that finished just after the delete: no orphan
+        assertFalse(PeaksCache.write(dir, src, stamp, ByteArray(160), 1L, PeaksJob()))
+        assertEquals(0, dir.listFiles()!!.size)
+    }
+
+    @Test fun negativeMarkHoldsForTheSameStampOnly() {
+        val n = PeaksNegatives(cap = 2)
+        val a = PeaksCache.Stamp(100, 5)
+        assertFalse(n.has("/mr/a.mp3", a))
+        n.mark("/mr/a.mp3", a)
+        assertTrue(n.has("/mr/a.mp3", a))
+        assertFalse(n.has("/mr/a.mp3", PeaksCache.Stamp(100, 6)))  // replaced file: try again
+        assertFalse(n.has("/mr/b.mp3", a))
+        n.mark("/mr/b.mp3", a)
+        n.mark("/mr/c.mp3", a)  // cap 2: the least recently used goes
+        assertFalse(n.has("/mr/a.mp3", a))
+        assertTrue(n.has("/mr/c.mp3", a))
+    }
+
+    @Test fun accumulatorGivesTheSameBucketsForAnyChunking() {
+        val total = 300_007  // not a multiple of the block or chunk size
+        val signal = FloatArray(total * 2) { ((it * 7919) % 1000) / 1000f * (if (it % 3 == 0) -1f else 1f) }
+        fun peaksWith(chunk: Int): ByteArray {
+            val acc = PeakAccumulator()
+            var f = 0
+            while (f < total) {
+                val n = minOf(chunk, total - f)
+                acc.add(signal.copyOfRange(f * 2, (f + n) * 2), n, 2)
+                f += n
+            }
+            return acc.finish(160)!!
+        }
+        val whole = peaksWith(total)
+        for (chunk in listOf(1, 100, 255, 256, 257, 4096, 70_001)) {
+            assertTrue("chunk $chunk", whole.contentEquals(peaksWith(chunk)))
+        }
+        // reference: max-abs per frame range, straight from the signal at the final block size
+        val acc = PeakAccumulator().also { it.add(signal, total, 2) }
+        val bf = acc.blockFrames
+        val blocks = (total + bf - 1) / bf
+        val ref = FloatArray(blocks) { b ->
+            var m = 0f
+            for (i in b * bf * 2 until minOf((b + 1) * bf, total) * 2) m = maxOf(m, Math.abs(signal[i]))
+            m
+        }
+        val out = acc.finish(160)!!
+        for (i in 0 until 160) {
+            val from = (i.toLong() * blocks / 160).toInt()
+            val to = maxOf(((i + 1).toLong() * blocks / 160).toInt(), from + 1)
+            val m = (from until to).maxOf { ref[it] }
+            val top = ref.max()
+            assertEquals("bucket $i", Math.round(m / top * 255f), unsigned(out[i]))
+        }
     }
 }

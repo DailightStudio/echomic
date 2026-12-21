@@ -36,7 +36,10 @@ class PeaksPlugin :
     private lateinit var channel: MethodChannel
     private lateinit var appContext: Context
     private val main = Handler(Looper.getMainLooper())
-    private val exec: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "peaks") }
+    // MR files and file echo picks get a thread each: a slow pick (20 s budget) must not hold up the MR card.
+    private val mrExec: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "peaks-mr") }
+    private val uriExec: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "peaks-uri") }
+    private val negatives = PeaksNegatives()
     private val jobs = ConcurrentHashMap<String, PeaksJob>()
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -48,7 +51,8 @@ class PeaksPlugin :
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         channel.setMethodCallHandler(null)
         for (j in jobs.values) j.cancel()
-        exec.shutdownNow()
+        mrExec.shutdownNow()
+        uriExec.shutdownNow()
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -82,6 +86,7 @@ class PeaksPlugin :
             uri = u
         }
 
+        val exec = if (src != null) mrExec else uriExec
         if (exec.isShutdown) return result.success(mapOf("error" to "cancelled"))
         val job = PeaksJob()
         jobs[key] = job
@@ -112,11 +117,15 @@ class PeaksPlugin :
         if (job.isCancelled) return mapOf("error" to "cancelled")
         val t0 = SystemClock.elapsedRealtime()
         val cacheDir = peaksCacheDir(appContext)
+        // Taken before the decode: a file replaced while it runs must not get these peaks stamped as its own.
+        val stamp = src?.let { PeaksCache.stamp(it) }
         if (src != null) {
+            if (stamp == null) return mapOf("error" to "unreadable")
             PeaksCache.read(cacheDir, src, count)?.let { (peaks, durationMs) ->
                 Log.d(TAG, "peaks ${SystemClock.elapsedRealtime() - t0} ms cached=true")
                 return mapOf("peaks" to peaks, "durationMs" to durationMs, "cached" to true)
             }
+            if (negatives.has(src.path, stamp)) return mapOf("error" to "timeout")
         }
         val o = PeaksCompute.run(
             { if (src != null) PcmDecoder(src.path) else PcmDecoder(appContext, uri!!) },
@@ -125,8 +134,9 @@ class PeaksPlugin :
         )
         Log.d(TAG, "peaks ${SystemClock.elapsedRealtime() - t0} ms cached=false code=${o.code}")
         val peaks = o.peaks
+        if (o.code == "timeout" && src != null && stamp != null) negatives.mark(src.path, stamp)
         if (o.code != null || peaks == null) return mapOf("error" to (o.code ?: "unreadable"))
-        if (src != null) PeaksCache.write(cacheDir, src, peaks, o.durationMs, job)
+        if (src != null && stamp != null) PeaksCache.write(cacheDir, src, stamp, peaks, o.durationMs, job)
         return mapOf("peaks" to peaks, "durationMs" to o.durationMs, "cached" to false)
     }
 

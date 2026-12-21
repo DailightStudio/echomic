@@ -280,6 +280,9 @@ class MrController extends ChangeNotifier {
 
   /// The loudness outline of [loaded] ([kPeakCount] bytes), null while it computes or when it failed.
   Uint8List? peaks;
+
+  /// Length of the decoded audio [peaks] were taken from (a VBR file's container estimate can differ).
+  int peaksDurationMs = 0;
   MrPlayState state = MrPlayState.none;
   int positionMs = 0;
   int durationMs = 0;
@@ -436,6 +439,7 @@ class MrController extends ChangeNotifier {
     final l = loaded;
     if (l != null) unawaited(_peaks.cancel(l.file));
     peaks = null;
+    peaksDurationMs = 0;
     loaded = null;
     state = MrPlayState.none;
     positionMs = 0;
@@ -452,11 +456,6 @@ class MrController extends ChangeNotifier {
 
   /// [load] without the busy check (a user import loads its own result).
   Future<bool> _load(MrItem item) async {
-    final old = loaded;
-    if (old != null && old.file != item.file) {
-      unawaited(_peaks.cancel(old.file));
-      peaks = null;
-    }
     loading = true;
     notifyListeners();
     try {
@@ -467,6 +466,13 @@ class MrController extends ChangeNotifier {
         if (r.error != 'recording') _clearLoaded();
         _say(_loadMessage(r.error));
         return false;
+      }
+      // The old song (and its peaks) stays until the new one is in: a refused load keeps it playing.
+      final old = loaded;
+      if (old != null && old.file != item.file) {
+        unawaited(_peaks.cancel(old.file));
+        peaks = null;
+        peaksDurationMs = 0;
       }
       loaded = item;
       state = MrPlayState.paused;
@@ -488,6 +494,7 @@ class MrController extends ChangeNotifier {
     final p = await _peaks.forFile(item.file);
     if (p == null || _disposed || !identical(loaded, item)) return;
     peaks = p.values;
+    peaksDurationMs = p.durationMs;
     notifyListeners();
   }
 
