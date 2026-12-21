@@ -16,6 +16,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'consent_mock.dart';
+
 const _audio = MethodChannel('com.dailightstudio.echomic/audio');
 const _peaksCh = MethodChannel('com.dailightstudio.echomic/peaks');
 const _events = EventChannel('com.dailightstudio.echomic/events');
@@ -25,7 +27,6 @@ const _importEvents =
 const _permissions = MethodChannel('flutter.baseflow.com/permissions/methods');
 const _wakelock =
     'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle';
-const _ump = 'plugins.flutter.io/google_mobile_ads/ump';
 
 MrFile _file(String name,
         {String title = 'Song', int durationMs = 60000, int bytes = 10}) =>
@@ -229,11 +230,7 @@ void main() {
     });
     messenger.setMockMessageHandler(_wakelock,
         (_) async => const StandardMessageCodec().encodeMessage(<Object?>[]));
-    messenger.setMockMessageHandler(_ump, (data) async {
-      final method = const StandardMessageCodec().readValue(ReadBuffer(data!));
-      return const StandardMethodCodec().encodeSuccessEnvelope(
-          method == 'ConsentInformation#canRequestAds' ? false : null);
-    });
+    mockConsent();
     messenger.setMockStreamHandler(_events,
         MockStreamHandler.inline(onListen: (a, s) {
       engineSink = s;
@@ -250,7 +247,7 @@ void main() {
     messenger.setMockMethodCallHandler(_peaksCh, null);
     messenger.setMockMethodCallHandler(_permissions, null);
     messenger.setMockMessageHandler(_wakelock, null);
-    messenger.setMockMessageHandler(_ump, null);
+    unmockConsent();
     messenger.setMockStreamHandler(_events, null);
     messenger.setMockStreamHandler(_importEvents, null);
   }
@@ -870,6 +867,22 @@ void main() {
       expect(find.text('최근 MR'), findsOneWidget);
       expect(find.text('Other'), findsOneWidget);
 
+      // The recents section paints nothing of its own: the only background
+      // behind it is the sheet's (no darker band under the divider).
+      final painted = <Color>{};
+      for (final w in tester.widgetList(find.ancestor(
+          of: find.text('최근 MR'),
+          matching: find.byWidgetPredicate((_) => true)))) {
+        final Color? c = switch (w) {
+          ColoredBox() => w.color,
+          DecoratedBox(decoration: final BoxDecoration d) => d.color,
+          Material(type: MaterialType.canvas || MaterialType.card) => w.color,
+          _ => null,
+        };
+        if (c != null) painted.add(c);
+      }
+      expect(painted.length, lessThanOrEqualTo(1), reason: '$painted');
+
       // swipe to delete: gone from the list at once, the file waits for the sheet to close
       await tester.drag(find.text('Other'), const Offset(-600, 0));
       await tester.pumpAndSettle();
@@ -998,6 +1011,23 @@ void main() {
       IconButton play() =>
           tester.widget<IconButton>(find.byKey(const Key('mrPlay')));
       expect(play().onPressed, isNull);
+      // The disabled glyph must still read against its disabled fill (3:1).
+      final disabled = {WidgetState.disabled};
+      final style = play().style!;
+      final icon = style.foregroundColor!.resolve(disabled)!;
+      final fill = Color.alphaBlend(
+          style.backgroundColor!.resolve(disabled)!, const Color(0xFF211E2A));
+      double lum(Color c) {
+        double lin(double v) => v <= 0.03928
+            ? v / 12.92
+            : math.pow((v + 0.055) / 1.055, 2.4).toDouble();
+        return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+      }
+
+      final hi = math.max(lum(icon), lum(fill)),
+          lo = math.min(lum(icon), lum(fill));
+      expect((hi + 0.05) / (lo + 0.05), greaterThanOrEqualTo(3.0),
+          reason: 'disabled play icon $icon on $fill');
       expect(find.text('MR 볼륨'), findsOneWidget);
       expect(find.text('00:00'), findsOneWidget);
       expect(find.text('01:30'), findsOneWidget);

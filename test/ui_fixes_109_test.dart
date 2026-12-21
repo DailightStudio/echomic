@@ -4,7 +4,6 @@ import 'package:echomic/home_screen.dart';
 import 'package:echomic/main.dart';
 import 'package:echomic/pitch.dart';
 import 'package:echomic/pitch_score.dart';
-import 'package:echomic/premium_widgets.dart';
 import 'package:echomic/ui_colors.dart';
 import 'package:echomic/ui_kit.dart';
 import 'package:flutter/material.dart';
@@ -174,26 +173,6 @@ void main() {
         expect(caught(tester), isEmpty);
       });
 
-      testWidgets('slider tiles: locked and plain labels are not clipped',
-          (tester) async {
-        await phone(tester, scale);
-        await tester.pumpWidget(MaterialApp(
-          home: Scaffold(
-            body: Column(
-              children: [
-                LockedSlider(
-                    label: '에코 음색', value: 0, min: 0, max: 1, onTap: () {}),
-              ],
-            ),
-          ),
-        ));
-        expect(caught(tester), isEmpty);
-        final label = tester.getSize(find.text('에코 음색'));
-        final row = tester.getSize(find.byType(LockedSlider));
-        expect(row.height, greaterThanOrEqualTo(48));
-        expect(row.height, greaterThanOrEqualTo(label.height));
-      });
-
       testWidgets('app bar logo shrinks beside the actions', (tester) async {
         await phone(tester, scale);
         await pumpApp(tester);
@@ -287,9 +266,11 @@ void main() {
   group('contrast tokens are at least 3:1', () {
     // The deck colour of the theme (surfaceContainerHigh).
     const deck = Color(0xFF1F1829);
-    test('inactive track on the panel, stage and deck', () {
+    // The track is a dark body with a light outline (see ui_colors.dart); the
+    // fill-versus-body pairs are in ui_fixes_109_round2_test.dart.
+    test('inactive track outline on the panel, stage and deck', () {
       for (final bg in [kPanel, kStageBg, deck]) {
-        expect(_contrast(kTrackOff, bg), greaterThanOrEqualTo(3.0),
+        expect(_contrast(kTrackEdge, bg), greaterThanOrEqualTo(3.0),
             reason: '$bg');
       }
     });

@@ -1563,6 +1563,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           capNote: _capActive
                               ? '스피커에서는 에코 반복이 최대 ${(kSpeakerMaxFeedback * 100).round()}%예요'
                               : null,
+                          // Decided here, from the system text scale (the chrome
+                          // below may be capped on a short screen).
+                          stacked: MediaQuery.textScalerOf(context).scale(14) >
+                              14 * kPinnedStackScale,
                           onVolume: _onVolume,
                           onEcho: _onEchoFeedback,
                           onChangeEnd: () => _savePrefs(),
@@ -1603,12 +1607,26 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 /// content above keeps the full scale.
 const double kPinnedTextScaleMax = 1.3;
 
+/// Screens shorter than this (dp, minus the system bars) cap the pinned chrome's
+/// text; taller ones leave it at the system scale.
+const double kPinnedShortScreen = 760;
+
+/// From this text scale the pinned volume/echo sliders stack, one per row:
+/// side by side their tracks shrink below what a thumb can use.
+const double kPinnedStackScale = 1.1;
+
 Widget _pinnedChrome(Widget child, {Key? key}) => Builder(
       key: key,
-      builder: (context) => MediaQuery.withClampedTextScaling(
-        maxScaleFactor: kPinnedTextScaleMax,
-        child: child,
-      ),
+      builder: (context) {
+        final mq = MediaQuery.of(context);
+        final short = mq.size.height - mq.padding.vertical < kPinnedShortScreen;
+        return short
+            ? MediaQuery.withClampedTextScaling(
+                maxScaleFactor: kPinnedTextScaleMax,
+                child: child,
+              )
+            : child;
+      },
     );
 
 class _SliderTile extends StatelessWidget {
@@ -1764,7 +1782,7 @@ class _ControlDeck extends StatelessWidget {
         );
 
     return Container(
-      padding: const EdgeInsets.fromLTRB(20, 14, 20, 12),
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
       decoration: BoxDecoration(
         color: cs.surfaceContainerHigh,
         borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
@@ -2245,9 +2263,13 @@ class _LevelMeter extends StatelessWidget {
                   height: 10,
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(1.5),
+                    // Unlit: a hollow slot (dark body, outline), lit: solid neon.
                     color: i < lit
                         ? Color.lerp(kNeonA, kNeonB, i / (_segments - 1))
                         : kTrackOff,
+                    border: i < lit
+                        ? null
+                        : Border.all(color: kTrackEdge, width: 0.8),
                   ),
                 ),
             ],
@@ -2693,6 +2715,7 @@ class _PinnedMix extends StatelessWidget {
     required this.volume,
     required this.echo,
     required this.capNote,
+    required this.stacked,
     required this.onVolume,
     required this.onEcho,
     required this.onChangeEnd,
@@ -2701,6 +2724,9 @@ class _PinnedMix extends StatelessWidget {
   final double volume;
   final double echo;
   final String? capNote;
+
+  /// One slider per row (large text) instead of two side by side.
+  final bool stacked;
   final ValueChanged<double> onVolume;
   final ValueChanged<double> onEcho;
   final VoidCallback onChangeEnd;
@@ -2713,7 +2739,7 @@ class _PinnedMix extends StatelessWidget {
     return Row(
       children: [
         SizedBox(
-          width: scaledWidth(context, 36),
+          width: scaledWidth(context, 30),
           child: Text(label, style: tt.labelLarge, maxLines: 1),
         ),
         Expanded(
@@ -2733,7 +2759,7 @@ class _PinnedMix extends StatelessWidget {
           ),
         ),
         SizedBox(
-          width: scaledWidth(context, 44),
+          width: scaledWidth(context, 40),
           child: Text('${(value * 100).round()}%',
               textAlign: TextAlign.end,
               maxLines: 1,
@@ -2755,7 +2781,7 @@ class _PinnedMix extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           // Large text: one row per slider; side by side would leave tracks of a few dp.
-          if (MediaQuery.textScalerOf(context).scale(14) > 14 * 1.3) ...[
+          if (stacked) ...[
             _mini(context, '볼륨', volume, 1.0, onVolume),
             _mini(context, '에코', echo, 0.8, onEcho),
           ] else
@@ -2764,7 +2790,7 @@ class _PinnedMix extends StatelessWidget {
               child: Row(
                 children: [
                   Expanded(child: _mini(context, '볼륨', volume, 1.0, onVolume)),
-                  const SizedBox(width: 16),
+                  const SizedBox(width: 12),
                   Expanded(child: _mini(context, '에코', echo, 0.8, onEcho)),
                 ],
               ),
@@ -2832,12 +2858,14 @@ class PitchScoreSheet extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 6),
-              LinearProgressIndicator(
-                value: (value / 100).clamp(0.0, 1.0),
-                minHeight: 8,
-                borderRadius: BorderRadius.circular(4),
-                color: color,
-                backgroundColor: kTrackOff,
+              OutlinedTrack(
+                child: LinearProgressIndicator(
+                  value: (value / 100).clamp(0.0, 1.0),
+                  minHeight: 8,
+                  borderRadius: BorderRadius.circular(4),
+                  color: color,
+                  backgroundColor: kTrackOff,
+                ),
               ),
             ],
           ),
@@ -2951,12 +2979,21 @@ class _ScoreRingPainter extends CustomPainter {
     const stroke = 10.0;
     final rect = Offset.zero & size;
     final arc = rect.deflate(stroke / 2);
+    // Outline first, then the dark body 2 dp narrower on top.
     final track = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = stroke
       ..strokeCap = StrokeCap.round
-      ..color = kTrackOff;
+      ..color = kTrackEdge;
     canvas.drawArc(arc, _start, _span, false, track);
+    canvas.drawArc(
+        arc,
+        _start,
+        _span,
+        false,
+        track
+          ..strokeWidth = stroke - 2
+          ..color = kTrackOff);
     final sweep = _span * fraction.clamp(0.0, 1.0);
     if (sweep <= 0) return;
     final fill = Paint()

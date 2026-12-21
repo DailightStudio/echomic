@@ -7,6 +7,7 @@ import 'premium.dart';
 import 'purchases.dart';
 import 'reminder.dart';
 import 'ui_colors.dart';
+import 'ui_kit.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -98,6 +99,7 @@ class EchomicApp extends StatelessWidget {
         overlayShape: RoundSliderOverlayShape(overlayRadius: 24),
         activeTrackColor: kNeonA,
         inactiveTrackColor: kTrackOff,
+        trackShape: OutlinedSliderTrackShape(),
         thumbColor: Color(0xFFE6D6FF),
       ),
       chipTheme: ChipThemeData(

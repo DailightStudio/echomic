@@ -66,6 +66,10 @@ class PremiumChip extends StatelessWidget {
           const BoxConstraints.tightFor(width: 16, height: 16),
       visualDensity: VisualDensity.compact,
       padding: const EdgeInsets.symmetric(horizontal: 6),
+      // A 16 dp slot on each side is the whole inset (as wide as the slot on the
+      // left plus the default 8 dp label padding on both sides), so the label is
+      // centred and the chip is no wider than with the slot on the left alone.
+      labelPadding: EdgeInsets.zero,
       backgroundColor: premium ? kPremiumTint : null,
       side: locked
           ? const BorderSide(color: kPremium, width: 1.2)
@@ -135,7 +139,7 @@ class LockedSlider extends StatelessWidget {
                 // invisible on the stage.
                 child: SliderTheme(
                   data: SliderTheme.of(context).copyWith(
-                    disabledActiveTrackColor: kNeonA.withValues(alpha: 0.6),
+                    disabledActiveTrackColor: kLockedFill,
                     disabledInactiveTrackColor: kTrackOff,
                     disabledThumbColor: const Color(0xFFB7A8D6),
                   ),

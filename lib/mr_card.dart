@@ -191,6 +191,7 @@ class _MrCardState extends State<_MrCard> {
               backgroundColor: const Color(0xFFE6D6FF),
               foregroundColor: const Color(0xFF2A1E4A),
               disabledBackgroundColor: kMrPlayDisabled,
+              disabledForegroundColor: const Color(0xFF2A1E4A),
               minimumSize: const Size(48, 48),
             ),
             onPressed: _c.canPlay ? (playing ? _c.pause : _c.play) : null,
@@ -229,7 +230,7 @@ class _MrCardState extends State<_MrCard> {
                         painter: WaveformPainter(
                           peaks: peaks,
                           progress: pos / max,
-                          unplayed: kTrackOff,
+                          unplayed: kTrackEdge,
                           playhead: Colors.white,
                         ),
                       ),
@@ -241,6 +242,7 @@ class _MrCardState extends State<_MrCard> {
                   data: peaks != null
                       ? SliderTheme.of(context).copyWith(
                           trackHeight: 56,
+                          trackShape: const RoundedRectSliderTrackShape(),
                           activeTrackColor: Colors.transparent,
                           inactiveTrackColor: Colors.transparent,
                           thumbShape: SliderComponentShape.noThumb,

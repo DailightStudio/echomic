@@ -48,7 +48,8 @@ void main() {
     expect(prefs.getInt('adSessions'), 3);
   });
 
-  test('rewarded: no load, no show and no grant when ads are removed', () async {
+  test('rewarded: no load, no show and no grant when ads are removed',
+      () async {
     Ads.removed.value = true;
     await RewardedUnlock.preload();
     expect(RewardedUnlock.ready, isFalse);
@@ -80,12 +81,13 @@ void main() {
     expect(Premium.active.value, isTrue);
   });
 
-  test('rewarded: no earned callback after dismiss answers false after the wait',
+  test(
+      'rewarded: no earned callback after dismiss answers false after the wait',
       () async {
     final round = RewardedRound();
     final sw = Stopwatch()..start();
-    expect(await round.dismissed(wait: const Duration(milliseconds: 50)),
-        isFalse);
+    expect(
+        await round.dismissed(wait: const Duration(milliseconds: 50)), isFalse);
     expect(sw.elapsedMilliseconds, lessThan(400));
   });
 
@@ -153,7 +155,11 @@ void main() {
           return null;
         case 'MobileAds#initialize':
           return InitializationStatus({});
+        // What a phone reports: the large slot is about twice the height of the
+        // creative AdMob serves into it, a dead band around the ad.
         case 'AdSize#getLargeAnchoredAdaptiveBannerAdSize':
+          return 200;
+        case 'AdSize#getAnchoredAdaptiveBannerAdSize':
           return 100;
         case 'loadBannerAd':
           requestedIds.add(call.arguments['adId'] as int);

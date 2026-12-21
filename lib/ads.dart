@@ -168,7 +168,12 @@ class _AdBannerState extends State<AdBanner> {
     if (!mounted || !Ads.enabled) return;
     if (!await ConsentInformation.instance.canRequestAds()) return;
     if (!mounted || !Ads.enabled) return;
-    final size = await AdSize.getLargeAnchoredAdaptiveBannerAdSize(width);
+    // The standard anchored size, not the "large" one: a large slot is about twice as tall as the
+    // creative AdMob serves into it (128 dp slot, 64 dp ad on a 411 dp phone), and the ad sits in
+    // the middle, leaving a dead band above and below it.
+    final size =
+        // ignore: deprecated_member_use
+        await AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(width);
     if (!mounted || !Ads.enabled || size == null) return;
     setState(() => _size = size);
     _request(size);

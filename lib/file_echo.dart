@@ -560,52 +560,55 @@ class _RangeBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final peaks = this.peaks;
     return ExcludeSemantics(
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(12),
-        child: SizedBox(
-          height: 56,
-          child: peaks != null
-              ? Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    ColoredBox(color: kTrackOff.withValues(alpha: 0.35)),
-                    Align(
+      child: OutlinedTrack(
+        radius: 13,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(12),
+          child: SizedBox(
+            height: 56,
+            child: peaks != null
+                ? Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      const ColoredBox(color: kTrackOff),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: FractionallySizedBox(
+                          widthFactor: fraction,
+                          heightFactor: 1,
+                          child:
+                              ColoredBox(color: kNeonA.withValues(alpha: 0.18)),
+                        ),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        child: CustomPaint(
+                          painter: WaveformPainter(
+                            peaks: peaks,
+                            progress: fraction,
+                            unplayed: kTrackEdge,
+                            playhead: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                : ColoredBox(
+                    color: kTrackOff,
+                    child: Align(
                       alignment: Alignment.centerLeft,
                       child: FractionallySizedBox(
                         widthFactor: fraction,
                         heightFactor: 1,
-                        child:
-                            ColoredBox(color: kNeonA.withValues(alpha: 0.18)),
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      child: CustomPaint(
-                        painter: WaveformPainter(
-                          peaks: peaks,
-                          progress: fraction,
-                          unplayed: kTrackOff,
-                          playhead: Colors.white,
-                        ),
-                      ),
-                    ),
-                  ],
-                )
-              : ColoredBox(
-                  color: kTrackOff,
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: FractionallySizedBox(
-                      widthFactor: fraction,
-                      heightFactor: 1,
-                      child: const DecoratedBox(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(colors: kNeonGradient),
+                        child: const DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(colors: kNeonGradient),
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ),
+          ),
         ),
       ),
     );

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:echomic/ads.dart';
 import 'package:echomic/analytics.dart';
@@ -10,13 +11,18 @@ import 'package:echomic/premium.dart';
 import 'package:echomic/premium_sheet.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:google_mobile_ads/src/ump/user_messaging_codec.dart';
 import 'package:in_app_purchase/in_app_purchase.dart';
 import 'package:in_app_purchase_platform_interface/in_app_purchase_platform_interface.dart'
     show InAppPurchasePlatform;
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'consent_mock.dart';
+
+/// The trial note keeps its words whole with U+2060 between letters (see keepWords).
+String _plain(String s) => s.replaceAll('\u2060', '');
 
 final _product = ProductDetails(
   id: Purchases.productId,
@@ -272,12 +278,8 @@ void main() {
       'home opens the sheet, hides the action when paid and keeps it while live',
       (tester) async {
     final messenger = tester.binding.defaultBinaryMessenger;
-    final consent = MethodChannel('plugins.flutter.io/google_mobile_ads/ump',
-        StandardMethodCodec(UserMessagingCodec()));
-    messenger.setMockMethodCallHandler(
-        consent,
-        (call) async =>
-            call.method == 'ConsentInformation#canRequestAds' ? false : null);
+    mockConsent();
+    addTearDown(unmockConsent);
     late MockStreamHandlerEventSink audio;
     messenger.setMockStreamHandler(
       const EventChannel('com.dailightstudio.echomic/events'),
@@ -425,9 +427,12 @@ void main() {
     RewardedUnlock.available.value = true;
     await openSheet(tester);
     expect(find.byKey(const Key('trialNote')), findsOneWidget);
-    expect(find.textContaining('배너 광고는 그대로'), findsOneWidget);
+    expect(
+        _plain(tester.widget<Text>(find.byKey(const Key('trialNote'))).data!),
+        contains('배너 광고는 그대로'));
     // The note names exactly what the trial unlocks: the live styles and tone.
-    final note = tester.widget<Text>(find.byKey(const Key('trialNote'))).data!;
+    final note =
+        _plain(tester.widget<Text>(find.byKey(const Key('trialNote'))).data!);
     expect(note, contains('에코 스타일 3가지와 에코 음색 조절'));
     // Only perks that ship today are listed: no promises.
     for (final live in ['광고가 모두 사라져요', '에코 스타일 3가지 추가', '에코 음색 조절']) {
@@ -446,7 +451,8 @@ void main() {
     await openSheet(tester);
     expect(find.text('반주가 들어간 녹음 60초 넘게 저장'), findsOneWidget);
     expect(find.byKey(const Key('premiumPerk')), findsNWidgets(4));
-    final note = tester.widget<Text>(find.byKey(const Key('trialNote'))).data!;
+    final note =
+        _plain(tester.widget<Text>(find.byKey(const Key('trialNote'))).data!);
     expect(note, contains('긴 반주 녹음'));
   });
 
@@ -547,7 +553,7 @@ void main() {
       expect(button, findsOneWidget);
       expect(tester.widget<OutlinedButton>(button).onPressed, isNull);
       final note =
-          tester.widget<Text>(find.byKey(const Key('trialNote'))).data!;
+          _plain(tester.widget<Text>(find.byKey(const Key('trialNote'))).data!);
       expect(note, contains('노래를 끝낸 뒤'));
       expect(note, isNot(contains('\n')));
       await tester.tap(button, warnIfMissed: false);
@@ -653,5 +659,69 @@ void main() {
     await tester.pump();
     expect(find.byType(OutlinedButton), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('the restore button keeps 4.5:1 text while it is disabled',
+      (tester) async {
+    Purchases.state.value = StoreState.busy;
+    await tester.pumpWidget(MaterialApp(
+      theme: ThemeData(
+          colorScheme: ColorScheme.fromSeed(
+              seedColor: const Color(0xFF9B5CFF), brightness: Brightness.dark)),
+      home: const Scaffold(
+          backgroundColor: Color(0xFF1B1824), body: PremiumSheet()),
+    ));
+    final restore =
+        tester.widget<TextButton>(find.widgetWithText(TextButton, '구매 복원'));
+    expect(restore.onPressed, isNull);
+    final fg = restore.style!.foregroundColor!.resolve({WidgetState.disabled})!;
+    double lum(Color c) {
+      double lin(double v) => v <= 0.03928
+          ? v / 12.92
+          : math.pow((v + 0.055) / 1.055, 2.4).toDouble();
+      return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+    }
+
+    final bg = lum(const Color(0xFF1B1824)), f = lum(fg);
+    final ratio = (math.max(bg, f) + 0.05) / (math.min(bg, f) + 0.05);
+    expect(ratio, greaterThanOrEqualTo(4.5), reason: 'disabled restore $fg');
+  });
+
+  testWidgets('the trial note breaks lines only at spaces', (tester) async {
+    RewardedUnlock.available.value = true;
+    // 320 dp wide: the note wraps to several lines.
+    tester.view.physicalSize = const Size(320, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await openSheet(tester);
+    final render = tester.renderObject<RenderParagraph>(find.descendant(
+        of: find.byKey(const Key('trialNote')),
+        matching: find.byType(RichText)));
+    final text = render.text.toPlainText();
+    final painter = TextPainter(
+        text: render.text,
+        textDirection: TextDirection.ltr,
+        textScaler: render.textScaler)
+      ..layout(maxWidth: render.size.width);
+    var offset = 0, lines = 0;
+    while (offset < text.length) {
+      final end = painter.getLineBoundary(TextPosition(offset: offset)).end;
+      if (end <= offset) {
+        offset++; // a newline
+        continue;
+      }
+      lines++;
+      if (end < text.length) {
+        // A line ends right after a space (or a newline), never inside a word.
+        expect(
+            RegExp(r'[\s]').hasMatch(text[end - 1]) ||
+                RegExp(r'[\s]').hasMatch(text[end]),
+            isTrue,
+            reason:
+                'line $lines of "${_plain(text)}" breaks inside a word at $end');
+      }
+      offset = end;
+    }
+    expect(lines, greaterThan(1), reason: 'the test needs a wrapped note');
   });
 }

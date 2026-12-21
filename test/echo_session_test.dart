@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'consent_mock.dart';
+
 const _wakelockToggle =
     'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle';
 
@@ -42,15 +44,8 @@ void main() {
         sink = s;
       }),
     );
-    // Plugins the screen touches on start and stop. Consent is refused, so no
-    // ad is ever requested.
-    const std = StandardMethodCodec();
-    messenger.setMockMessageHandler('plugins.flutter.io/google_mobile_ads/ump',
-        (data) async {
-      final method = const StandardMessageCodec().readValue(ReadBuffer(data!));
-      return std.encodeSuccessEnvelope(
-          method == 'ConsentInformation#canRequestAds' ? false : null);
-    });
+    // Consent is refused, so no ad is ever requested.
+    mockConsent();
     messenger.setMockMessageHandler(_wakelockToggle,
         (_) async => const StandardMessageCodec().encodeMessage(<Object?>[]));
   });
@@ -59,8 +54,7 @@ void main() {
     Analytics.logTap = null;
     messenger.setMockMethodCallHandler(audio, null);
     messenger.setMockStreamHandler(events, null);
-    messenger.setMockMessageHandler(
-        'plugins.flutter.io/google_mobile_ads/ump', null);
+    unmockConsent();
     messenger.setMockMessageHandler(_wakelockToggle, null);
   });
 
@@ -68,8 +62,8 @@ void main() {
   // time pass before pumping the frame that handles them.
   Future<void> send(WidgetTester tester, Map<String, Object?> event) async {
     sink.success(event);
-    await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 20)));
+    await tester
+        .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
     await tester.pump(const Duration(milliseconds: 10));
   }
 
@@ -82,7 +76,8 @@ void main() {
     expect(find.text('끝내기'), findsWidgets);
   }
 
-  testWidgets('wired session stopped by unplug logs wired, not the speaker '
+  testWidgets(
+      'wired session stopped by unplug logs wired, not the speaker '
       'the route event already moved to', (tester) async {
     await openRunning(tester, route('wired'));
 
@@ -98,7 +93,8 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
   });
 
-  testWidgets('speaker session switched to wired logs wired when the user '
+  testWidgets(
+      'speaker session switched to wired logs wired when the user '
       'stops it', (tester) async {
     await openRunning(tester, route('speaker', aec: true));
 
@@ -117,7 +113,8 @@ void main() {
     expect(stops.single['mode'], 'raw');
   });
 
-  testWidgets('an unplug route event that lands while an earlier refresh is '
+  testWidgets(
+      'an unplug route event that lands while an earlier refresh is '
       'due does not move the session to the speaker', (tester) async {
     await openRunning(tester, route('speaker', aec: true));
     nativeRoute = route('wired');

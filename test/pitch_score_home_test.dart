@@ -11,13 +11,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'consent_mock.dart';
+
 const _audio = MethodChannel('com.dailightstudio.echomic/audio');
 const _events = EventChannel('com.dailightstudio.echomic/events');
 const _permissions = MethodChannel('flutter.baseflow.com/permissions/methods');
 const _wakelock =
     'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle';
-
-const _ump = 'plugins.flutter.io/google_mobile_ads/ump';
 
 double _hz(int midi) => 440 * math.pow(2, (midi - 69) / 12).toDouble();
 
@@ -46,11 +46,7 @@ void main() {
     messenger.setMockMessageHandler(_wakelock,
         (_) async => const StandardMessageCodec().encodeMessage(<Object?>[]));
     // Consent is refused, so no ad is ever requested.
-    messenger.setMockMessageHandler(_ump, (data) async {
-      final method = const StandardMessageCodec().readValue(ReadBuffer(data!));
-      return const StandardMethodCodec().encodeSuccessEnvelope(
-          method == 'ConsentInformation#canRequestAds' ? false : null);
-    });
+    mockConsent();
     messenger.setMockStreamHandler(
       _events,
       MockStreamHandler.inline(onListen: (args, events) {
@@ -69,7 +65,7 @@ void main() {
     messenger.setMockMethodCallHandler(_audio, null);
     messenger.setMockMethodCallHandler(_permissions, null);
     messenger.setMockMessageHandler(_wakelock, null);
-    messenger.setMockMessageHandler(_ump, null);
+    unmockConsent();
     messenger.setMockStreamHandler(_events, null);
   });
 

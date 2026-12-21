@@ -400,10 +400,10 @@ class _PremiumSheetState extends State<PremiumSheet> {
                       Padding(
                         padding: const EdgeInsets.only(top: 6),
                         child: Text(
-                          _micLive
+                          keepWords(_micLive
                               ? '노래를 끝낸 뒤에 광고를 볼 수 있어요. 광고 소리가 마이크로 들어가요.'
                               : '광고를 보면 15분 동안 ${_trialUnlocks()} 써 볼 수 있어요.\n'
-                                  '배너 광고는 그대로 보여요. 광고 제거는 구매하면 적용돼요.',
+                                  '배너 광고는 그대로 보여요. 광고 제거는 구매하면 적용돼요.'),
                           key: const Key('trialNote'),
                           textAlign: TextAlign.center,
                           style: theme.textTheme.bodySmall?.copyWith(
@@ -418,8 +418,10 @@ class _PremiumSheetState extends State<PremiumSheet> {
         TextButton(
           onPressed: ready || pending ? _restore : null,
           // Readable grey (the default disabled/low-emphasis colour was too faint).
+          // Also disabled (store unavailable): styleFrom's foregroundColor is ignored then.
           style: TextButton.styleFrom(
-              foregroundColor: theme.colorScheme.onSurfaceVariant),
+              foregroundColor: theme.colorScheme.onSurfaceVariant,
+              disabledForegroundColor: theme.colorScheme.onSurfaceVariant),
           child: const Text('구매 복원',
               style: TextStyle(decoration: TextDecoration.underline)),
         ),

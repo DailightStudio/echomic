@@ -214,3 +214,73 @@ Widget crownFallback(double size) => ExcludeSemantics(
             size: size * 0.55, color: kPremiumOn),
       ),
     );
+
+/// The slider track with a hairline around it: the dark inactive track is
+/// 3:1 against the neon fill, the outline ([kTrackEdge]) is 3:1 against the page.
+class OutlinedSliderTrackShape extends RoundedRectSliderTrackShape {
+  const OutlinedSliderTrackShape();
+
+  @override
+  void paint(
+    PaintingContext context,
+    Offset offset, {
+    required RenderBox parentBox,
+    required SliderThemeData sliderTheme,
+    required Animation<double> enableAnimation,
+    required Offset thumbCenter,
+    Offset? secondaryOffset,
+    bool isEnabled = false,
+    bool isDiscrete = false,
+    required TextDirection textDirection,
+    double additionalActiveTrackHeight = 2,
+  }) {
+    super.paint(context, offset,
+        parentBox: parentBox,
+        sliderTheme: sliderTheme,
+        enableAnimation: enableAnimation,
+        thumbCenter: thumbCenter,
+        secondaryOffset: secondaryOffset,
+        isEnabled: isEnabled,
+        isDiscrete: isDiscrete,
+        textDirection: textDirection,
+        additionalActiveTrackHeight: additionalActiveTrackHeight);
+    final rect = getPreferredRect(
+        parentBox: parentBox,
+        offset: offset,
+        sliderTheme: sliderTheme,
+        isEnabled: isEnabled,
+        isDiscrete: isDiscrete);
+    context.canvas.drawRRect(
+        RRect.fromRectAndRadius(rect, Radius.circular(rect.height / 2)),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1
+          ..color = kTrackEdge);
+  }
+}
+
+/// A [LinearProgressIndicator]-style bar needs its outline too: [child] inside a
+/// hairline [kTrackEdge] border.
+class OutlinedTrack extends StatelessWidget {
+  const OutlinedTrack({super.key, required this.child, this.radius = 5});
+
+  final Widget child;
+  final double radius;
+
+  @override
+  Widget build(BuildContext context) => DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(radius),
+          border: Border.all(color: kTrackEdge),
+        ),
+        child: Padding(padding: const EdgeInsets.all(1), child: child),
+      );
+}
+
+/// [text] with U+2060 (word joiner) between the letters of each word so a line
+/// breaks only at spaces: Korean text otherwise wraps between any two syllables
+/// ("녹/음을").
+String keepWords(String text) => text.splitMapJoin(
+      RegExp(r'[^\s\u2060]+'),
+      onMatch: (m) => m[0]!.split('').join('\u2060'),
+    );
