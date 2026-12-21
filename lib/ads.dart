@@ -55,11 +55,10 @@ class Ads {
   static const _testBannerIos = 'ca-app-pub-3940256099942544/2435281174';
   static const _testInterstitialAndroid = 'ca-app-pub-3940256099942544/1033173712';
   static const _testInterstitialIos = 'ca-app-pub-3940256099942544/4411468910';
-  // Rewarded units are not created in AdMob yet (console step O.2). Until the
-  // IDs are filled in, release builds have no rewarded ad: the unit id is empty
-  // and RewardedUnlock stays unavailable. Never ship a test id in release.
-  static const _rewardedAndroid = '';
-  static const _rewardedIos = '';
+  // AdMob rewarded units "echomic_rewarded_trial" (reward 15 minutes),
+  // created 2026-12-21. Never ship a test id in release.
+  static const _rewardedAndroid = 'ca-app-pub-3035772295627652/1142964657';
+  static const _rewardedIos = 'ca-app-pub-3035772295627652/7605943990';
   // Google's published rewarded test units (google_mobile_ads example app).
   static const _testRewardedAndroid = 'ca-app-pub-3940256099942544/5224354917';
   static const _testRewardedIos = 'ca-app-pub-3940256099942544/1712485313';
