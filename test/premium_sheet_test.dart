@@ -4,7 +4,8 @@ import 'package:echomic/ads.dart';
 import 'package:echomic/analytics.dart';
 import 'package:echomic/main.dart';
 import 'package:echomic/purchases.dart';
-import 'package:echomic/remove_ads_sheet.dart';
+import 'package:echomic/premium.dart';
+import 'package:echomic/premium_sheet.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -86,6 +87,8 @@ void main() {
   tearDown(() async {
     Analytics.logTap = null;
     Ads.removed.value = false;
+    Premium.reset();
+    RewardedUnlock.available.value = false;
     await Purchases.resetForTesting();
     await store.updates.close();
   });
@@ -95,7 +98,7 @@ void main() {
       home: Scaffold(
         body: Builder(
           builder: (context) => TextButton(
-            onPressed: () => showRemoveAdsSheet(context),
+            onPressed: () => showPremiumSheet(context),
             child: const Text('열기'),
           ),
         ),
@@ -107,7 +110,7 @@ void main() {
 
   void expectActions(WidgetTester tester,
       {required bool buy, required bool restore}) {
-    final sheet = find.byType(RemoveAdsSheet);
+    final sheet = find.byType(PremiumSheet);
     final primary =
         find.descendant(of: sheet, matching: find.byType(FilledButton));
     final secondary = find.widgetWithText(TextButton, '구매 복원');
@@ -117,11 +120,11 @@ void main() {
 
   testWidgets('sheet follows listing, pending and busy states', (tester) async {
     await tester
-        .pumpWidget(const MaterialApp(home: Scaffold(body: RemoveAdsSheet())));
-    expect(find.text('광고 제거'), findsOneWidget);
-    expect(find.textContaining('배너와 전면 광고가 모두 사라집니다.'), findsOneWidget);
-    expect(find.textContaining('한 번만 결제하면 계속 적용됩니다.'), findsOneWidget);
-    expect(find.text('₩4,400에 광고 제거'), findsOneWidget);
+        .pumpWidget(const MaterialApp(home: Scaffold(body: PremiumSheet())));
+    expect(find.text('프리미엄'), findsOneWidget);
+    expect(find.text('광고가 모두 사라져요'), findsOneWidget);
+    expect(find.textContaining('한 번만 결제하면 계속 쓸 수 있어요.'), findsOneWidget);
+    expect(find.text('₩4,400에 프리미엄 시작'), findsOneWidget);
     expectActions(tester, buy: true, restore: true);
 
     for (final state in [StoreState.busy, StoreState.loading]) {
@@ -158,8 +161,8 @@ void main() {
     await Purchases.handle(store.order(PurchaseStatus.purchased));
     await tester.pumpAndSettle();
     expect(events.last, 'iap_success');
-    expect(find.byType(RemoveAdsSheet), findsNothing);
-    expect(find.text('광고가 제거되었습니다.'), findsOneWidget);
+    expect(find.byType(PremiumSheet), findsNothing);
+    expect(find.text('프리미엄이 적용되었습니다.'), findsOneWidget);
   });
 
   testWidgets('empty Ask to Buy restore stays pending and can be retried',
@@ -183,8 +186,8 @@ void main() {
       await tester.tap(find.text('구매 복원'));
       await tester.pumpAndSettle();
       expect(store.restores, 2);
-      expect(find.byType(RemoveAdsSheet), findsNothing);
-      expect(find.text('광고 제거를 복원했습니다.'), findsOneWidget);
+      expect(find.byType(PremiumSheet), findsNothing);
+      expect(find.text('프리미엄을 복원했습니다.'), findsOneWidget);
     } finally {
       debugDefaultTargetPlatformOverride = null;
     }
@@ -194,7 +197,7 @@ void main() {
       (tester) async {
     await openSheet(tester);
     showDialog<void>(
-      context: tester.element(find.byType(RemoveAdsSheet)),
+      context: tester.element(find.byType(PremiumSheet)),
       builder: (context) => AlertDialog(
         title: const Text('이렇게 쓰세요'),
         actions: [
@@ -211,13 +214,13 @@ void main() {
     expect(find.byType(AlertDialog), findsOneWidget);
     await tester.tap(find.text('알겠어요'));
     await tester.pumpAndSettle();
-    expect(find.byType(RemoveAdsSheet), findsNothing);
+    expect(find.byType(PremiumSheet), findsNothing);
     expect(find.text('열기'), findsOneWidget);
-    expect(find.text('광고가 제거되었습니다.'), findsOneWidget);
+    expect(find.text('프리미엄이 적용되었습니다.'), findsOneWidget);
   });
 
   for (final (result, message) in [
-    ('restored', '광고 제거를 복원했습니다.'),
+    ('restored', '프리미엄을 복원했습니다.'),
     ('none', '복원할 구매가 없습니다.'),
     ('error', '스토어에 연결하지 못했습니다.'),
   ]) {
@@ -229,9 +232,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(events, ['iap_shown', 'iap_restore']);
       expect(store.restores, store.online ? 1 : 0);
-      expect(find.byType(RemoveAdsSheet), findsNothing);
+      expect(find.byType(PremiumSheet), findsNothing);
       expect(find.widgetWithText(SnackBar, message), findsOneWidget);
-      expect(find.text('광고가 제거되었습니다.'), findsNothing);
+      expect(find.text('프리미엄이 적용되었습니다.'), findsNothing);
     });
   }
 
@@ -240,7 +243,7 @@ void main() {
     Purchases.product = null;
     Purchases.state.value = StoreState.unavailable;
     await openSheet(tester);
-    expect(find.text('₩4,400에 광고 제거'), findsOneWidget);
+    expect(find.text('₩4,400에 프리미엄 시작'), findsOneWidget);
     expectActions(tester, buy: true, restore: true);
     await tester.tap(find.byTooltip('닫기'));
     await tester.pumpAndSettle();
@@ -285,25 +288,138 @@ void main() {
         (_) async => const StandardMessageCodec().encodeMessage([null]));
     await tester.pumpWidget(const EchomicApp());
     await tester.pumpAndSettle();
-    final action = find.byTooltip('광고 제거');
+    final action = find.byTooltip('프리미엄');
     expect(tester.getCenter(action).dx,
         lessThan(tester.getCenter(find.byTooltip('녹음 목록')).dx));
     await tester.tap(action);
     await tester.pumpAndSettle();
-    expect(find.byType(RemoveAdsSheet), findsOneWidget);
+    expect(find.byType(PremiumSheet), findsOneWidget);
     expect(events, ['iap_shown']);
     Ads.removed.value = true;
     await tester.pumpAndSettle();
     expect(action, findsNothing);
-    expect(find.text('광고가 제거되었습니다.'), findsOneWidget);
+    expect(find.text('프리미엄이 적용되었습니다.'), findsOneWidget);
     Ads.removed.value = false;
     audio.success({'type': 'state', 'running': true});
     await tester.pump();
     expect(
         tester
-            .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.block))
+            .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.workspace_premium_rounded))
             .onPressed,
         isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  Finder watchButton() => find.text('광고 보고 15분 써 보기');
+
+  Future<void> openWith(WidgetTester tester,
+      Future<void> Function(BuildContext) onTap) async {
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => onTap(context),
+            child: const Text('열기'),
+          ),
+        ),
+      ),
+    ));
+    await tester.tap(find.text('열기'));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('non-owner sees the rewarded button once an ad is loaded',
+      (tester) async {
+    await openSheet(tester);
+    expect(watchButton(), findsNothing);
+    RewardedUnlock.available.value = true;
+    await tester.pump();
+    expect(watchButton(), findsOneWidget);
+    expect(events, ['iap_shown', 'rewarded_offer']);
+  });
+
+  testWidgets('owner gets no sheet and never a rewarded offer', (tester) async {
+    Ads.removed.value = true;
+    RewardedUnlock.available.value = true;
+    await openSheet(tester);
+    expect(find.byType(PremiumSheet), findsNothing);
+    expect(events, isEmpty);
+    await tester.pumpWidget(const MaterialApp(
+        home: Scaffold(body: PremiumSheet(feature: 'style'))));
+    expect(watchButton(), findsNothing);
+    expect(events, isEmpty);
+  });
+
+  testWidgets('a running trial hides the rewarded button', (tester) async {
+    await Premium.grantTrial(const Duration(minutes: 5));
+    RewardedUnlock.available.value = true;
+    await openSheet(tester);
+    expect(watchButton(), findsNothing);
+    expect(events, ['iap_shown']);
+    Premium.reset();
+  });
+
+  testWidgets('earning the reward closes the sheet with a note', (tester) async {
+    RewardedUnlock.available.value = true;
+    await openWith(
+        tester,
+        (context) => showPremiumSheet(context, watchAd: () async {
+              await Premium.grantTrial(Premium.trialLength);
+              return true;
+            }));
+    await tester.tap(watchButton());
+    await tester.pumpAndSettle();
+    expect(find.byType(PremiumSheet), findsNothing);
+    expect(find.text('15분 동안 프리미엄을 쓸 수 있어요.'), findsOneWidget);
+    expect(Premium.active.value, isTrue);
+    Premium.reset();
+  });
+
+  testWidgets('closing the ad early keeps the sheet and grants nothing',
+      (tester) async {
+    RewardedUnlock.available.value = true;
+    await openWith(tester,
+        (context) => showPremiumSheet(context, watchAd: () async => false));
+    await tester.tap(watchButton());
+    await tester.pumpAndSettle();
+    expect(find.byType(PremiumSheet), findsOneWidget);
+    expect(Premium.active.value, isFalse);
+  });
+
+  testWidgets('requirePremium: denied after the sheet closes, then granted',
+      (tester) async {
+    final results = <bool>[];
+    await openWith(tester, (context) async {
+      results.add(await requirePremium(context, 'style'));
+    });
+    expect(find.byType(PremiumSheet), findsOneWidget);
+    expect(events, ['premium_gate', 'iap_shown']);
+    await tester.tap(find.byTooltip('닫기'));
+    await tester.pumpAndSettle();
+    expect(results, [false]);
+
+    await Premium.grantTrial(Premium.trialLength);
+    events.clear();
+    await tester.tap(find.text('열기'));
+    await tester.pumpAndSettle();
+    expect(find.byType(PremiumSheet), findsNothing);
+    expect(results, [false, true]);
+    expect(events, isEmpty);
+    Premium.reset();
+  });
+
+  testWidgets('app bar action shows minutes left during a trial and hides for owners',
+      (tester) async {
+    await tester.pumpWidget(const MaterialApp(
+        home: Scaffold(body: PremiumAction(enabled: true))));
+    await Premium.load();
+    expect(find.byTooltip('프리미엄'), findsOneWidget);
+    await Premium.grantTrial(Premium.trialLength);
+    await tester.pump();
+    expect(find.text('15분 남음'), findsOneWidget);
+    Ads.removed.value = true;
+    await tester.pump();
+    expect(find.byType(IconButton), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

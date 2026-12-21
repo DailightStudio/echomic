@@ -342,7 +342,12 @@ class RewardedUnlock {
   static void _discard() {
     _ad?.dispose();
     _ad = null;
+    available.value = false;
   }
+
+  /// True while a loaded ad waits for [show]; lets the Premium sheet reveal
+  /// its button when the load finishes.
+  static final ValueNotifier<bool> available = ValueNotifier(false);
 
   /// A loaded ad is ready for [show].
   static bool get ready => Ads.enabled && _ad != null;
@@ -373,6 +378,7 @@ class RewardedUnlock {
               return;
             }
             _ad = ad;
+            available.value = true;
           },
           onAdFailedToLoad: (err) {
             _loading = false;
@@ -398,6 +404,7 @@ class RewardedUnlock {
       return false;
     }
     _ad = null;
+    available.value = false;
     _showing = true;
     final round = RewardedRound();
     final done = Completer<bool>();

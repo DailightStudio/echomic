@@ -1,11 +1,30 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'ads.dart';
 import 'analytics.dart';
+import 'premium.dart';
 import 'purchases.dart';
 import 'ui_colors.dart';
 
-Future<void> showRemoveAdsSheet(BuildContext context) async {
+/// Gate for a premium-only feature. True when Premium is active (owned or a
+/// rewarded trial); otherwise logs the gate, opens the sheet, and answers with
+/// the entitlement after it closes. Denies when the sheet could not open.
+Future<bool> requirePremium(BuildContext context, String feature) async {
+  if (Premium.active.value) return true;
+  Analytics.premiumGate(feature);
+  await showPremiumSheet(context, feature: feature);
+  return Premium.active.value;
+}
+
+/// [feature] is what the user was reaching for ('menu' from the app bar).
+/// [watchAd] replaces the rewarded ad in tests.
+Future<void> showPremiumSheet(
+  BuildContext context, {
+  String feature = 'menu',
+  Future<bool> Function()? watchAd,
+}) async {
   if (Ads.removed.value || ModalRoute.isCurrentOf(context) == false) return;
   Analytics.iapShown();
   // A previous listing query may have run while the device was offline.
@@ -16,7 +35,7 @@ Future<void> showRemoveAdsSheet(BuildContext context) async {
     useSafeArea: true,
     backgroundColor: Theme.of(context).colorScheme.surfaceContainer,
     clipBehavior: Clip.antiAlias,
-    builder: (_) => const RemoveAdsSheet(),
+    builder: (_) => PremiumSheet(feature: feature, watchAd: watchAd),
   );
   if (message == null || !context.mounted) return;
   ScaffoldMessenger.of(context)
@@ -24,20 +43,31 @@ Future<void> showRemoveAdsSheet(BuildContext context) async {
     ..showSnackBar(SnackBar(content: Text(message)));
 }
 
-class RemoveAdsSheet extends StatefulWidget {
-  const RemoveAdsSheet({super.key});
+class PremiumSheet extends StatefulWidget {
+  const PremiumSheet({super.key, this.feature = 'menu', this.watchAd});
+
+  final String feature;
+  final Future<bool> Function()? watchAd;
 
   @override
-  State<RemoveAdsSheet> createState() => _RemoveAdsSheetState();
+  State<PremiumSheet> createState() => _PremiumSheetState();
 }
 
-class _RemoveAdsSheetState extends State<RemoveAdsSheet> {
+class _PremiumSheetState extends State<PremiumSheet> {
   bool _restoring = false;
+  bool _offered = false;
+  bool _watching = false;
+
+  bool get _canWatch =>
+      Ads.enabled && !Premium.active.value && RewardedUnlock.available.value;
 
   @override
   void initState() {
     super.initState();
     Ads.removed.addListener(_onEntitlement);
+    RewardedUnlock.available.addListener(_onAdAvailable);
+    RewardedUnlock.preload();
+    _onAdAvailable();
     // A launch restore can finish between opening the route and its first frame.
     if (Ads.removed.value) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _onEntitlement());
@@ -47,7 +77,24 @@ class _RemoveAdsSheetState extends State<RemoveAdsSheet> {
   @override
   void dispose() {
     Ads.removed.removeListener(_onEntitlement);
+    RewardedUnlock.available.removeListener(_onAdAvailable);
     super.dispose();
+  }
+
+  /// Log the offer once, when the rewarded button first becomes visible.
+  void _onAdAvailable() {
+    if (_offered || !_canWatch) return;
+    _offered = true;
+    Analytics.rewardedOffer(widget.feature);
+  }
+
+  Future<void> _watch() async {
+    if (_watching) return;
+    setState(() => _watching = true);
+    final earned = await (widget.watchAd ?? RewardedUnlock.show)();
+    if (!mounted) return;
+    setState(() => _watching = false);
+    if (earned) _finish('15분 동안 프리미엄을 쓸 수 있어요.');
   }
 
   void _finish(String message) {
@@ -64,7 +111,7 @@ class _RemoveAdsSheetState extends State<RemoveAdsSheet> {
 
   void _onEntitlement() {
     if (Ads.removed.value) {
-      _finish(_restoring ? '광고 제거를 복원했습니다.' : '광고가 제거되었습니다.');
+      _finish(_restoring ? '프리미엄을 복원했습니다.' : '프리미엄이 적용되었습니다.');
     }
   }
 
@@ -99,19 +146,21 @@ class _RemoveAdsSheetState extends State<RemoveAdsSheet> {
                   const SizedBox(height: 20),
                   Semantics(
                     header: true,
-                    child: Text('광고 제거',
+                    child: Text('프리미엄',
                         textAlign: TextAlign.center,
                         style: tt.headlineSmall
                             ?.copyWith(fontWeight: FontWeight.bold)),
                   ),
                   const SizedBox(height: 10),
                   Text(
-                    '배너와 전면 광고가 모두 사라집니다.\n한 번만 결제하면 계속 적용됩니다.',
+                    '한 번만 결제하면 계속 쓸 수 있어요.',
                     textAlign: TextAlign.center,
                     style: tt.bodyLarge
                         ?.copyWith(color: cs.onSurfaceVariant, height: 1.5),
                   ),
-                  const SizedBox(height: 26),
+                  const SizedBox(height: 18),
+                  for (final line in _perks) _Perk(line),
+                  const SizedBox(height: 22),
                   ValueListenableBuilder<StoreState>(
                     valueListenable: Purchases.state,
                     builder: (context, state, _) => _actions(context, state),
@@ -178,13 +227,131 @@ class _RemoveAdsSheetState extends State<RemoveAdsSheet> {
                         : '스토어 응답 대기 중',
                   ),
                 )
-              : Text(ready ? '${price}에 광고 제거' : '구매하기',
+              : Text(ready ? '${price}에 프리미엄 시작' : '구매하기',
                   textAlign: TextAlign.center),
         ),
         const SizedBox(height: 6),
         TextButton(
           onPressed: ready || pending ? _restore : null,
           child: const Text('구매 복원'),
+        ),
+        ValueListenableBuilder<bool>(
+          valueListenable: RewardedUnlock.available,
+          builder: (context, _, __) => !_canWatch
+              ? const SizedBox.shrink()
+              : Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: OutlinedButton.icon(
+                    onPressed: _watching ? null : _watch,
+                    icon: const Icon(Icons.play_circle_outline_rounded),
+                    label: const Text('광고 보고 15분 써 보기'),
+                    style: OutlinedButton.styleFrom(
+                        minimumSize: const Size.fromHeight(48)),
+                  ),
+                ),
+        ),
+      ],
+    );
+  }
+}
+
+const _perks = <String>[
+  '광고가 모두 사라져요',
+  '에코 스타일 3가지를 더 써요',
+  '에코 음색을 조절해요',
+  '긴 파일에도 에코를 넣어요 (최대 10분)',
+];
+
+class _Perk extends StatelessWidget {
+  const _Perk(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: [
+          Icon(Icons.check_circle_rounded, size: 20, color: cs.primary),
+          const SizedBox(width: 12),
+          Expanded(
+              child: Text(text, style: Theme.of(context).textTheme.bodyLarge)),
+        ],
+      ),
+    );
+  }
+}
+
+/// App bar entry to the Premium sheet: hidden for owners; while a rewarded
+/// trial runs it also shows the minutes left.
+class PremiumAction extends StatelessWidget {
+  const PremiumAction({super.key, required this.enabled});
+
+  final bool enabled;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: Ads.removed,
+      builder: (_, removed, __) => removed
+          ? const SizedBox.shrink()
+          : ValueListenableBuilder<bool>(
+              valueListenable: Premium.active,
+              builder: (_, trial, __) => trial
+                  ? _TrialAction(enabled: enabled)
+                  : _button(context, '프리미엄'),
+            ),
+    );
+  }
+
+  Widget _button(BuildContext context, String tooltip) => IconButton(
+        icon: const Icon(Icons.workspace_premium_rounded),
+        tooltip: tooltip,
+        onPressed: enabled ? () => showPremiumSheet(context) : null,
+      );
+}
+
+class _TrialAction extends StatefulWidget {
+  const _TrialAction({required this.enabled});
+
+  final bool enabled;
+
+  @override
+  State<_TrialAction> createState() => _TrialActionState();
+}
+
+class _TrialActionState extends State<_TrialAction> {
+  Timer? _tick;
+
+  @override
+  void initState() {
+    super.initState();
+    _tick = Timer.periodic(const Duration(seconds: 20), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final left = Premium.trialLeft;
+    final minutes = left == null ? 0 : (left.inSeconds + 59) ~/ 60;
+    final label = '$minutes분 남음';
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(label, style: Theme.of(context).textTheme.labelMedium),
+        IconButton(
+          icon: const Icon(Icons.workspace_premium_rounded),
+          tooltip: '프리미엄 · $label',
+          onPressed: widget.enabled ? () => showPremiumSheet(context) : null,
         ),
       ],
     );

@@ -157,6 +157,10 @@ class Analytics {
   static void rewardedFail(String code) =>
       _log('rewarded_fail', {'error_code': code});
 
+  /// [feature]: the locked feature that opened the Premium sheet.
+  static void premiumGate(String feature) =>
+      _log('premium_gate', {'feature': feature});
+
   static void iapShown() => _log('iap_shown', {});
   static void iapStart() => _log('iap_start', {});
   static void iapSuccess() => _log('iap_success', {});

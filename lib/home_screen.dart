@@ -18,9 +18,9 @@ import 'engagement.dart';
 import 'pitch.dart';
 import 'pitch_panel.dart';
 import 'pitch_score.dart';
+import 'premium_sheet.dart';
 import 'purchases.dart';
 import 'recordings_screen.dart';
-import 'remove_ads_sheet.dart';
 import 'reminder.dart';
 import 'ui_colors.dart';
 
@@ -157,6 +157,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     StopInterstitial.preload();
+    RewardedUnlock.preload();
     _loadPrefs();
     try {
       _eventSub = _engine.audioEvents.listen(
@@ -796,17 +797,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         title: const Text('에코마이크'),
         centerTitle: true,
         actions: [
-          ValueListenableBuilder<bool>(
-            valueListenable: Ads.removed,
-            builder: (_, removed, __) => removed
-                ? const SizedBox.shrink()
-                : IconButton(
-                    icon: const Icon(Icons.block),
-                    tooltip: '광고 제거',
-                    onPressed:
-                        _running ? null : () => showRemoveAdsSheet(context),
-                  ),
-          ),
+          PremiumAction(enabled: !_running),
           IconButton(
             icon: const Icon(Icons.library_music),
             tooltip: '녹음 목록',
