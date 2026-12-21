@@ -177,6 +177,16 @@ void main() {
     expect(contrast(kNeonA, kStageBg), greaterThanOrEqualTo(3));
   });
 
+  testWidgets('the style header says 직접 조절 once a slider leaves the preset',
+      (tester) async {
+    await pumpHome(tester);
+    expect(find.text('에코 스타일'), findsOneWidget);
+    expect(find.text('직접 조절'), findsNothing);
+    await tester.drag(find.byType(Slider).first, const Offset(120, 0));
+    await tester.pump();
+    expect(find.text('직접 조절'), findsOneWidget);
+  });
+
   group('reset to defaults', () {
     Future<void> openAdvanced(WidgetTester tester) async {
       await tester.tap(find.text('고급 설정'));
@@ -205,7 +215,7 @@ void main() {
       expect(p.getDouble('gain'), 2.0);
       expect(p.getDouble('eq0'), 0.0);
 
-      await tester.tap(find.widgetWithText(SnackBarAction, '되돌리기'));
+      await tester.tap(find.widgetWithText(SnackBarAction, '실행 취소'));
       await tester.pump();
       await settle(tester);
       expect(boostOn(tester), isTrue);
@@ -228,12 +238,12 @@ void main() {
       await tester.tap(find.text('기본값으로 되돌리기'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
-      expect(find.widgetWithText(SnackBarAction, '되돌리기'), findsOneWidget);
+      expect(find.widgetWithText(SnackBarAction, '실행 취소'), findsOneWidget);
 
       await tester.tap(find.widgetWithText(SwitchListTile, '증폭'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
-      expect(find.widgetWithText(SnackBarAction, '되돌리기'), findsNothing,
+      expect(find.widgetWithText(SnackBarAction, '실행 취소'), findsNothing,
           reason: 'it would overwrite the value just chosen');
       expect(boostOn(tester), isTrue); // the user's own choice stays
     });
@@ -261,7 +271,7 @@ void main() {
       expect(routeCalls(), greaterThan(n), reason: 'reset');
 
       n = routeCalls();
-      await tester.tap(find.widgetWithText(SnackBarAction, '되돌리기'));
+      await tester.tap(find.widgetWithText(SnackBarAction, '실행 취소'));
       await tester.pump(const Duration(milliseconds: 800));
       await settle(tester);
       expect(routeCalls(), greaterThan(n), reason: 'undo');

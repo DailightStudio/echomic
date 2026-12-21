@@ -724,7 +724,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final bar = messenger.showSnackBar(SnackBar(
       content: const Text('고급 설정을 기본값으로 되돌렸어요'),
       action: SnackBarAction(
-        label: '되돌리기',
+        label: '실행 취소',
         onPressed: () => _setAdvanced(
           boost: before.boost,
           gain: before.gain,
@@ -1258,257 +1258,274 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                     ? null
                                     : () => _openRecordings(addEcho: true))
                             : null),
-                    Card(
-                      margin: const EdgeInsets.symmetric(horizontal: 16),
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Text('효과', style: tt.titleMedium),
-                            const SizedBox(height: 10),
-                            // Presets as a single-select row; the active one stays
-                            // lit until a slider below moves off it.
-                            // Wrap, not a side-scroll: a chip cut at the edge
-                            // read as broken on 360 dp phones.
-                            Wrap(
-                              spacing: 6,
-                              runSpacing: 6,
-                              children: [
-                                for (final preset in _kPresets)
-                                  PremiumChip(
-                                    label: preset.name,
-                                    premium: preset.premium,
-                                    locked: preset.premium && !Premium.entitled,
-                                    selected: _isPresetActive(preset),
-                                    onSelected: () => _onPresetTap(preset),
-                                  ),
-                              ],
-                            ),
-                            const SizedBox(height: 4),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Text('에코 스타일',
+                                  style: tt.titleMedium
+                                      ?.copyWith(fontWeight: FontWeight.w700)),
+                              const Spacer(),
+                              if (!_kPresets.any(_isPresetActive))
+                                Text('직접 조절',
+                                    style: tt.bodySmall
+                                        ?.copyWith(color: cs.onSurfaceVariant)),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          // Presets as a single-select row; the active one stays
+                          // lit until a slider below moves off it.
+                          // Wrap, not a side-scroll: a chip cut at the edge
+                          // read as broken on 360 dp phones.
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              for (final preset in _kPresets)
+                                PremiumChip(
+                                  label: preset.name,
+                                  premium: preset.premium,
+                                  locked: preset.premium && !Premium.entitled,
+                                  selected: _isPresetActive(preset),
+                                  onSelected: () => _onPresetTap(preset),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          _SliderTile(
+                            label: '에코 길이',
+                            value: _echoDelayMs,
+                            min: 0.0,
+                            max: 500.0,
+                            valueLabel: '${_echoDelayMs.round()} ms',
+                            onChanged: (v) {
+                              setState(() => _echoDelayMs = v);
+                              _sendParam(
+                                  'echoDelay', () => _engine.setEchoDelay(v));
+                            },
+                            onChangeEnd: (_) => _savePrefs(),
+                          ),
+                          // While singing, 에코 반복 and 볼륨 live in the pinned
+                          // row above the deck instead.
+                          if (!_running)
                             _SliderTile(
-                              label: '에코 길이',
-                              value: _echoDelayMs,
+                              label: '에코 반복',
+                              value: _echoFeedback,
                               min: 0.0,
-                              max: 500.0,
-                              valueLabel: '${_echoDelayMs.round()} ms',
-                              onChanged: (v) {
-                                setState(() => _echoDelayMs = v);
-                                _sendParam(
-                                    'echoDelay', () => _engine.setEchoDelay(v));
-                              },
+                              max: 0.8,
+                              valueLabel: '${(_echoFeedback * 100).round()}%',
+                              onChanged: _onEchoFeedback,
                               onChangeEnd: (_) => _savePrefs(),
                             ),
-                            // While singing, 에코 반복 and 볼륨 live in the pinned
-                            // row above the deck instead.
-                            if (!_running)
-                              _SliderTile(
-                                label: '에코 반복',
-                                value: _echoFeedback,
-                                min: 0.0,
-                                max: 0.8,
-                                valueLabel: '${(_echoFeedback * 100).round()}%',
-                                onChanged: _onEchoFeedback,
-                                onChangeEnd: (_) => _savePrefs(),
-                              ),
+                          _SliderTile(
+                            label: '리버브',
+                            value: _reverbMix,
+                            min: 0.0,
+                            max: 1.0,
+                            valueLabel: '${(_reverbMix * 100).round()}%',
+                            onChanged: (v) {
+                              setState(() => _reverbMix = v);
+                              _sendParam(
+                                  'reverb', () => _engine.setReverbMix(v));
+                            },
+                            onChangeEnd: (_) => _savePrefs(),
+                          ),
+                          if (Premium.entitled)
                             _SliderTile(
-                              label: '리버브',
-                              value: _reverbMix,
+                              label: '에코 음색',
+                              value: _echoTone,
                               min: 0.0,
                               max: 1.0,
-                              valueLabel: '${(_reverbMix * 100).round()}%',
+                              valueLabel: _echoTone == 0
+                                  ? '밝게'
+                                  : '${(_echoTone * 100).round()}%',
                               onChanged: (v) {
-                                setState(() => _reverbMix = v);
+                                // The trial can end while the thumb is down.
+                                if (!Premium.entitled) {
+                                  setState(() {});
+                                  return;
+                                }
+                                setState(() => _echoTone = v);
                                 _sendParam(
-                                    'reverb', () => _engine.setReverbMix(v));
+                                    'echoTone', () => _engine.setEchoTone(v));
                               },
                               onChangeEnd: (_) => _savePrefs(),
+                            )
+                          else
+                            LockedSlider(
+                              label: '에코 음색',
+                              value: _echoTone,
+                              min: 0.0,
+                              max: 1.0,
+                              onTap: _onToneLockedTap,
                             ),
-                            if (Premium.entitled)
-                              _SliderTile(
-                                label: '에코 음색',
-                                value: _echoTone,
-                                min: 0.0,
-                                max: 1.0,
-                                valueLabel: _echoTone == 0
-                                    ? '밝게'
-                                    : '${(_echoTone * 100).round()}%',
-                                onChanged: (v) {
-                                  // The trial can end while the thumb is down.
-                                  if (!Premium.entitled) {
-                                    setState(() {});
-                                    return;
-                                  }
-                                  setState(() => _echoTone = v);
-                                  _sendParam(
-                                      'echoTone', () => _engine.setEchoTone(v));
-                                },
-                                onChangeEnd: (_) => _savePrefs(),
-                              )
-                            else
-                              LockedSlider(
-                                label: '에코 음색',
-                                value: _echoTone,
-                                min: 0.0,
-                                max: 1.0,
-                                onTap: _onToneLockedTap,
-                              ),
-                            if (!_running)
-                              _SliderTile(
-                                label: '볼륨',
-                                value: _masterVolume,
-                                min: 0.0,
-                                max: 1.0,
-                                valueLabel: '${(_masterVolume * 100).round()}%',
-                                onChanged: _onVolume,
-                                onChangeEnd: (_) => _savePrefs(),
-                              ),
-                          ],
-                        ),
+                          if (!_running)
+                            _SliderTile(
+                              label: '볼륨',
+                              value: _masterVolume,
+                              min: 0.0,
+                              max: 1.0,
+                              valueLabel: '${(_masterVolume * 100).round()}%',
+                              onChanged: _onVolume,
+                              onChangeEnd: (_) => _savePrefs(),
+                            ),
+                        ],
                       ),
                     ),
                     const SizedBox(height: 12),
                     // Fine-tuning most singers never need; kept out of the first screen.
-                    Card(
-                      margin: const EdgeInsets.symmetric(horizontal: 16),
-                      clipBehavior: Clip.antiAlias,
-                      child: ExpansionTile(
-                        leading: const Icon(Icons.tune),
-                        title: const Text('고급 설정'),
-                        shape: const Border(),
-                        collapsedShape: const Border(),
-                        tilePadding: const EdgeInsets.symmetric(horizontal: 16),
-                        childrenPadding:
-                            const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                        maintainState: true,
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      child: Column(
                         children: [
-                          SwitchListTile(
-                            title: const Text('증폭'),
-                            subtitle: Text(_boostEnabled
-                                ? '목소리를 키워서 내보냅니다'
-                                : '목소리를 원래 크기 그대로 내보냅니다'),
-                            value: _boostEnabled,
-                            onChanged: (v) {
-                              _dropResetUndo();
-                              setState(() => _boostEnabled = v);
-                              _engine.setBoost(v);
-                              _savePrefs();
-                            },
-                            contentPadding: EdgeInsets.zero,
-                            dense: true,
-                          ),
-                          _SliderTile(
-                            label: '증폭 크기',
-                            value: _gain,
-                            min: 1.0,
-                            max:
-                                4.0, // native caps gain at 4x (8x clipped through the limiter)
-                            valueLabel: _boostEnabled
-                                ? '${_gain.toStringAsFixed(1)}배'
-                                : '1.0배',
-                            // Native pins gain to 1.0 while boost is off.
-                            onChanged: _boostEnabled
-                                ? (v) {
+                          const Divider(indent: 12, endIndent: 12),
+                          ExpansionTile(
+                            leading: const Icon(Icons.tune),
+                            title: const Text('고급 설정'),
+                            shape: const Border(),
+                            collapsedShape: const Border(),
+                            tilePadding:
+                                const EdgeInsets.symmetric(horizontal: 16),
+                            childrenPadding:
+                                const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                            maintainState: true,
+                            children: [
+                              SwitchListTile(
+                                title: const Text('증폭'),
+                                subtitle: Text(_boostEnabled
+                                    ? '목소리를 키워서 내보냅니다'
+                                    : '목소리를 원래 크기 그대로 내보냅니다'),
+                                value: _boostEnabled,
+                                onChanged: (v) {
+                                  _dropResetUndo();
+                                  setState(() => _boostEnabled = v);
+                                  _engine.setBoost(v);
+                                  _savePrefs();
+                                },
+                                contentPadding: EdgeInsets.zero,
+                                dense: true,
+                              ),
+                              _SliderTile(
+                                label: '증폭 크기',
+                                value: _gain,
+                                min: 1.0,
+                                max:
+                                    4.0, // native caps gain at 4x (8x clipped through the limiter)
+                                valueLabel: _boostEnabled
+                                    ? '${_gain.toStringAsFixed(1)}배'
+                                    : '1.0배',
+                                // Native pins gain to 1.0 while boost is off.
+                                onChanged: _boostEnabled
+                                    ? (v) {
+                                        _dropResetUndo();
+                                        setState(() => _gain = v);
+                                        _sendParam(
+                                            'gain', () => _engine.setGain(v));
+                                      }
+                                    : null,
+                                onChangeEnd: (_) => _savePrefs(),
+                              ),
+                              _SliderTile(
+                                label: '노이즈 게이트',
+                                value: _gateThresholdDb,
+                                min: -60.0,
+                                max: -10.0,
+                                valueLabel: '${_gateThresholdDb.round()} dB',
+                                onChanged: (v) {
+                                  _dropResetUndo();
+                                  setState(() => _gateThresholdDb = v);
+                                  _sendParam('gate',
+                                      () => _engine.setGateThreshold(v));
+                                },
+                                onChangeEnd: (_) => _savePrefs(),
+                              ),
+                              // Horizontal like every other slider: vertical EQ sliders
+                              // grabbed the page's scroll drag and silently moved bands.
+                              for (int band = 0;
+                                  band < _kEqBands.length;
+                                  band++)
+                                _SliderTile(
+                                  label: 'EQ ${_kEqBands[band]}',
+                                  value: _eqGains[band],
+                                  min: -12,
+                                  max: 12,
+                                  valueLabel: _signedDb(_eqGains[band]),
+                                  onChanged: (v) {
                                     _dropResetUndo();
-                                    setState(() => _gain = v);
-                                    _sendParam(
-                                        'gain', () => _engine.setGain(v));
-                                  }
-                                : null,
-                            onChangeEnd: (_) => _savePrefs(),
-                          ),
-                          _SliderTile(
-                            label: '노이즈 게이트',
-                            value: _gateThresholdDb,
-                            min: -60.0,
-                            max: -10.0,
-                            valueLabel: '${_gateThresholdDb.round()} dB',
-                            onChanged: (v) {
-                              _dropResetUndo();
-                              setState(() => _gateThresholdDb = v);
-                              _sendParam(
-                                  'gate', () => _engine.setGateThreshold(v));
-                            },
-                            onChangeEnd: (_) => _savePrefs(),
-                          ),
-                          // Horizontal like every other slider: vertical EQ sliders
-                          // grabbed the page's scroll drag and silently moved bands.
-                          for (int band = 0; band < _kEqBands.length; band++)
-                            _SliderTile(
-                              label: 'EQ ${_kEqBands[band]}',
-                              value: _eqGains[band],
-                              min: -12,
-                              max: 12,
-                              valueLabel: _signedDb(_eqGains[band]),
-                              onChanged: (v) {
-                                _dropResetUndo();
-                                setState(() => _eqGains[band] = v);
-                                _sendParam('eq$band',
-                                    () => _engine.setEQBand(band, v));
-                              },
-                              onChangeEnd: (_) => _savePrefs(),
-                            ),
-                          SwitchListTile(
-                            title: const Text('하울링 억제'),
-                            subtitle: const Text('스피커에서 삐 소리가 나면 켜세요'),
-                            value: _freqShiftEnabled,
-                            onChanged: (v) {
-                              _dropResetUndo();
-                              setState(() => _freqShiftEnabled = v);
-                              _engine.setFrequencyShift(v);
-                              _savePrefs();
-                            },
-                            contentPadding: EdgeInsets.zero,
-                            dense: true,
-                          ),
-                          SwitchListTile(
-                            title: const Text('스피커 모드 자동'),
-                            subtitle: Text(_speakerAecAuto
-                                ? '스피커로 쓰면 에코 제거를 자동으로 켭니다'
-                                : '항상 끕니다 (하울링 주의)'),
-                            value: _speakerAecAuto,
-                            onChanged: (v) {
-                              _dropResetUndo();
-                              setState(() => _speakerAecAuto = v);
-                              _engine.setSpeakerAec(v);
-                              _savePrefs();
-                              _refreshRouteAfterSwitch();
-                            },
-                            contentPadding: EdgeInsets.zero,
-                            dense: true,
-                          ),
-                          SwitchListTile(
-                            title: const Text('음정 표시'),
-                            subtitle: const Text('노래하는 음과 최근 5초 음정 그래프를 보여줍니다'),
-                            value: _pitchView,
-                            onChanged: (v) {
-                              setState(() => _pitchView = v);
-                              _pitchScorer.add(null); // frames stop or restart
-                              if (_running) _setPitchMonitor(v);
-                              if (!v) _clearPitch();
-                              _savePrefs();
-                            },
-                            contentPadding: EdgeInsets.zero,
-                            dense: true,
-                          ),
-                          SwitchListTile(
-                            title: const Text('다음 날 알림'),
-                            subtitle: const Text('처음 쓴 다음 날 한 번만 알려드려요'),
-                            value: _reminderEnabled,
-                            onChanged: (v) {
-                              setState(() => _reminderEnabled = v);
-                              Reminder.setEnabled(v);
-                            },
-                            contentPadding: EdgeInsets.zero,
-                            dense: true,
-                          ),
-                          Align(
-                            alignment: Alignment.centerRight,
-                            child: TextButton.icon(
-                              onPressed: _resetAdvanced,
-                              icon: const Icon(Icons.restart_alt),
-                              label: const Text('기본값으로 되돌리기'),
-                            ),
+                                    setState(() => _eqGains[band] = v);
+                                    _sendParam('eq$band',
+                                        () => _engine.setEQBand(band, v));
+                                  },
+                                  onChangeEnd: (_) => _savePrefs(),
+                                ),
+                              SwitchListTile(
+                                title: const Text('하울링 억제'),
+                                subtitle: const Text('스피커에서 삐 소리가 나면 켜세요'),
+                                value: _freqShiftEnabled,
+                                onChanged: (v) {
+                                  _dropResetUndo();
+                                  setState(() => _freqShiftEnabled = v);
+                                  _engine.setFrequencyShift(v);
+                                  _savePrefs();
+                                },
+                                contentPadding: EdgeInsets.zero,
+                                dense: true,
+                              ),
+                              SwitchListTile(
+                                title: const Text('스피커 모드 자동'),
+                                subtitle: Text(_speakerAecAuto
+                                    ? '스피커로 쓰면 에코 제거를 자동으로 켭니다'
+                                    : '항상 끕니다 (하울링 주의)'),
+                                value: _speakerAecAuto,
+                                onChanged: (v) {
+                                  _dropResetUndo();
+                                  setState(() => _speakerAecAuto = v);
+                                  _engine.setSpeakerAec(v);
+                                  _savePrefs();
+                                  _refreshRouteAfterSwitch();
+                                },
+                                contentPadding: EdgeInsets.zero,
+                                dense: true,
+                              ),
+                              SwitchListTile(
+                                title: const Text('음정 표시'),
+                                subtitle:
+                                    const Text('노래하는 음과 최근 5초 음정 그래프를 보여줍니다'),
+                                value: _pitchView,
+                                onChanged: (v) {
+                                  setState(() => _pitchView = v);
+                                  _pitchScorer
+                                      .add(null); // frames stop or restart
+                                  if (_running) _setPitchMonitor(v);
+                                  if (!v) _clearPitch();
+                                  _savePrefs();
+                                },
+                                contentPadding: EdgeInsets.zero,
+                                dense: true,
+                              ),
+                              SwitchListTile(
+                                title: const Text('다음 날 알림'),
+                                subtitle: const Text('처음 쓴 다음 날 한 번만 알려드려요'),
+                                value: _reminderEnabled,
+                                onChanged: (v) {
+                                  setState(() => _reminderEnabled = v);
+                                  Reminder.setEnabled(v);
+                                },
+                                contentPadding: EdgeInsets.zero,
+                                dense: true,
+                              ),
+                              Align(
+                                alignment: Alignment.centerRight,
+                                child: TextButton.icon(
+                                  onPressed: _resetAdvanced,
+                                  icon: const Icon(Icons.restart_alt),
+                                  label: const Text('기본값으로 되돌리기'),
+                                ),
+                              ),
+                            ],
                           ),
                         ],
                       ),

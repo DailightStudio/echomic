@@ -809,7 +809,7 @@ void main() {
       await tester.tap(find.byKey(const Key('mrDeleteConfirm')));
       await tester.pumpAndSettle();
       expect(find.text('Other'), findsNothing);
-      expect(find.text('Other 지웠어요'), findsOneWidget);
+      expect(find.text("'Other' 삭제했어요"), findsOneWidget);
       await tester.tap(find.byKey(const Key('mrUndoDelete')));
       await tester.pumpAndSettle();
       expect(find.text('Other'), findsOneWidget);
@@ -839,7 +839,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
       expect(deletedFiles(), ['/mr/a.mp3']);
-      expect(find.text('Two 지웠어요'), findsOneWidget);
+      expect(find.text("'Two' 삭제했어요"), findsOneWidget);
     });
 
     testWidgets('going to the background makes a pending delete final',

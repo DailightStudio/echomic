@@ -332,18 +332,23 @@ class _MrSheetState extends State<_MrSheet> {
       liveRegion: true,
       child: Container(
         key: const Key('mrUndoBar'),
-        color: cs.surfaceContainerHighest,
+        margin: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(16),
+        ),
         padding: const EdgeInsets.fromLTRB(20, 4, 8, 4),
         child: Row(
           children: [
             Expanded(
-              child: Text('${it.title.isEmpty ? '제목 없음' : it.title} 지웠어요',
+              child: Text("'${it.title.isEmpty ? '제목 없음' : it.title}' 삭제했어요",
                   maxLines: 1, overflow: TextOverflow.ellipsis),
             ),
-            TextButton(
+            TextButton.icon(
               key: const Key('mrUndoDelete'),
+              icon: const Icon(Icons.undo_rounded, size: 18),
+              label: const Text('실행 취소'),
               onPressed: controller.undoDelete,
-              child: const Text('되돌리기'),
             ),
           ],
         ),
