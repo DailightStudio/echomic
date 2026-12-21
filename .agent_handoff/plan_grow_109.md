@@ -645,8 +645,17 @@ Files: new `android/app/src/main/cpp/mr_player.h`, new `tools/dsp_sim/mr_sim.cpp
   11. Same after A ended (the end must not stick to B).
   12. End of track: state Ended, position == length, zeros afterwards.
   13. `prepare` that makes the file unsupported (96 kHz file, 44.1 kHz stream): returns false, state 4,
-      silence; recovers when prepared with a usable rate.
+      silence from block 0 (only the 5 ms declick of the last output, position frozen, even when the stream
+      stopped before its fade-out rendered); recovers when prepared with a usable rate.
   14. Load (twice) right after an unapplied seek: the newest file plays from 0; a later seek applies.
+  15. Stream stopped before the fade-out rendered, then `prepare`: the first block is the declick of the
+      last output then zeros, position frozen (`prepare` is the stream restart marker: gain 0, no fetch).
+  16. Full ring, streams stopped, `beginSeek`: `freeFrames()` is the whole ring and `positionFrames()` is the
+      target at once (seek releases the ring like `load`).
+  17. A block in flight from before `load` reaches the end of A: the later `load` + `setPlaying(true)` survive
+      (end-of-track writes check the flush generation). Documented residual: `load`/`unload`/`beginSeek`
+      hand back the ring while a block that began earlier may still read it (one chunk can play garbled old
+      samples), and a few instructions remain between the generation check and the `playing_` store.
   Gate 3 is now exact (rational 32.32 step with remainder): consumed == 600·44100.
 - Acceptance: `SRC=mr_sim.cpp sh tools/dsp_sim/run.sh` ALL PASS. No app files change.
 

@@ -17,7 +17,14 @@
 // flags: any number of prepare()/load()/unload() calls between two audio blocks each take effect
 // (the audio thread applies the newest flush point once, and the history clear once).
 // Contract: prepare() runs while the streams are stopped; load()/unload() run with the producer
-// stopped. The resampler table is double buffered: while the audio thread is running, issue at most
+// stopped. A prepare() is the stream restart marker: the first block after it starts from silence
+// (gain 0, 5 ms ramp from the last output) whatever the fade state was when the stream stopped, so a
+// session that was stopped before its fade-out rendered never leaks MR into the next one.
+// load()/unload()/beginSeek() hand the whole ring back to the producer at once. A block that began
+// before that call may still be reading the ring while the producer overwrites it: that one chunk
+// (<= kHistGuard frames) can play garbled old-position samples, the next chunk applies the new state.
+// Likewise such a block that reaches the end of song A cannot clear playing_/ended_ of a newer load
+// (it checks the flush generation), except for the few instructions between that check and its store. The resampler table is double buffered: while the audio thread is running, issue at most
 // one publish that re-plans it (a load/prepare with a new rate pair) per audio block; with the
 // streams stopped any number is fine.
 //
@@ -33,6 +40,10 @@
 #include <mutex>
 
 #include "compressor.h"
+
+#ifndef MR_TEST_ON_END
+#define MR_TEST_ON_END(self) ((void)0)  // sim hook: runs inside render() when the end of track is reached
+#endif
 
 class MrPlayer {
 public:
@@ -74,6 +85,7 @@ public:
         if (fileRate < 8000 || fileRate > 384000 || durationFrames < 0) return kLoadBadArgs;
         std::lock_guard<std::mutex> lk(ctlMtx_);
         ctlFr_ = fileRate;
+        fileRate_.store(fileRate, std::memory_order_relaxed);
         ctlLoaded_ = !(ctlSr_ > 0 && fileRate > 2 * ctlSr_);
         durationFrames_.store(durationFrames, std::memory_order_relaxed);
         durationMs_.store(durationFrames * 1000 / fileRate, std::memory_order_relaxed);
@@ -97,6 +109,7 @@ public:
         posFrames_.store(0, std::memory_order_relaxed);
         posMs_.store(0, std::memory_order_relaxed);
         durationMs_.store(0, std::memory_order_relaxed);
+        fileRate_.store(0, std::memory_order_relaxed);
         publish(true, false);
         releaseRing();
     }
@@ -136,14 +149,22 @@ public:
     }
 
     // After this the producer pushes data for the new position. The consumer drops everything pushed
-    // before the call. Until the consumer's next block applies it, freeFrames() may be small.
+    // before the call, so the whole ring is free at once and positionFrames() reports the new position
+    // right away (also while the streams are stopped and no block runs); the next block applies it.
     void beginSeek(int64_t fileFrame) {
+        const int64_t target = fileFrame < 0 ? 0 : fileFrame;
         uint32_t g = gen_.load(std::memory_order_relaxed);
         gen_.store(g + 1, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_release);
         flushAt_.store(head_.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        seekPos_.store(fileFrame < 0 ? 0 : fileFrame, std::memory_order_relaxed);
+        seekPos_.store(target, std::memory_order_relaxed);
         gen_.store(g + 2, std::memory_order_release);
+        const int fr = fileRate_.load(std::memory_order_relaxed);
+        if (loaded_.load(std::memory_order_relaxed) && fr > 0) {
+            posFrames_.store(target, std::memory_order_relaxed);
+            posMs_.store(target * 1000 / fr, std::memory_order_relaxed);
+        }
+        releaseRing();
     }
 
     void markEnd() {
@@ -289,9 +310,9 @@ private:
         return ok;
     }
 
-    // load()/unload() (producer stopped): everything pushed so far is dead, so give the producer the
-    // whole ring now instead of when the next block runs. A block still in flight may store an older
-    // tail afterwards; that only makes freeFrames() smaller (safe).
+    // load()/unload()/beginSeek(): everything pushed so far is dead, so give the producer the whole
+    // ring now instead of when the next block runs. A block still in flight may store an older tail
+    // afterwards; that only makes freeFrames() smaller (safe).
     void releaseRing() {
         tail_.store(head_.load(std::memory_order_relaxed), std::memory_order_release);
     }
@@ -357,6 +378,7 @@ private:
         }
         if (histGen != seenHist_) {
             seenHist_ = histGen;
+            startDeclick();  // stream restart: gain 0 whatever the fade state was, no fetch until faded in
             histLo_.store(0, std::memory_order_relaxed);
             histHi_.store(0, std::memory_order_release);
         }
@@ -460,8 +482,12 @@ private:
                     } else if (r == kFetchEnd) {
                         s = 0.0f;
                         cEnded_ = true;
-                        ended_.store(true, std::memory_order_relaxed);
-                        playing_.store(false, std::memory_order_relaxed);
+                        MR_TEST_ON_END(this);
+                        // a load() published since this block started owns ended_/playing_ now
+                        if (cfFlushGen_.load(std::memory_order_relaxed) == seenFlush_) {
+                            ended_.store(true, std::memory_order_relaxed);
+                            playing_.store(false, std::memory_order_relaxed);
+                        }
                         startDeclick();
                     }
                 }
@@ -521,6 +547,7 @@ private:
     // consumer -> everyone
     std::atomic<bool> loaded_{false}, ended_{false}, unsupp_{false};
     std::atomic<int64_t> posFrames_{0}, posMs_{0}, durationFrames_{0}, durationMs_{0};
+    std::atomic<int> fileRate_{0};
     std::atomic<uint32_t> underruns_{0};
     std::atomic<int64_t> histLo_{0}, histHi_{0};
 

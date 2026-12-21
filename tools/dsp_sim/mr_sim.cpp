@@ -17,8 +17,15 @@
 //     ring right after load while stopped.
 // 11. same after A ENDED (the end must not stick to B).
 // 12. end of track: state Ended, position == length, zeros afterwards.
-// 13. prepare() that makes the file unsupported: returns false, state Error, silence; recovers on a good rate.
+// 13. prepare() that makes the file unsupported (96 kHz file playing, stopped before the fade-out rendered):
+//     returns false, state Error, from block 0 only the declick of the last output, then zeros, position
+//     frozen; recovers on a good rate.
 // 14. load (twice) right after a seek that the audio thread has not applied yet: the newest file plays from 0.
+// 15. playing, setPlaying(false) without a render, prepare(): the first block after the restart is the
+//     declick of the last output then zeros, position frozen (44.1->48 and 48->48), also across a rate change.
+// 16. full ring, streams stopped, beginSeek: freeFrames() > 0 (whole ring) and the position is the target
+//     at once; the producer refills and the next play starts at the target.
+// 17. a block in flight from before load() reaches the end of A: the user's load + setPlaying(true) survive.
 // Exit code != 0 if any gate fails.
 #include <algorithm>
 #include <atomic>
@@ -34,6 +41,9 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+class MrPlayer;
+static void (*g_endHook)(MrPlayer*) = nullptr;     // gate 17: runs inside render() at the end of track
+#define MR_TEST_ON_END(self) do { if (g_endHook) g_endHook(self); } while (0)
 #include "mr_player.h"
 
 static const double PI = 3.14159265358979323846;
@@ -556,6 +566,22 @@ static void gate12() {
     gate("12", "end of track: state Ended, position == length, silence", ok, "pos %lld (48k), %lld (44.1k) of 20000", p1, p2);
 }
 
+// The first block after a stream restart that was stopped before its fade-out rendered: the declick
+// of the last output (never above it, falling), then exact zeros. n = block size.
+static bool restartSilent(const std::vector<float>& out, size_t from, int fade, float lastOut, const char* label) {
+    bool ok = true;
+    float prev = lastOut;
+    for (size_t k = from; k < out.size(); ++k) {
+        const float y = out[k];
+        if (k - from < (size_t)fade) {
+            if (std::fabs(y) > std::fabs(lastOut) + 1e-6f || std::fabs(y) > std::fabs(prev) + 1e-7f) ok = false;
+            prev = y;
+        } else if (y != 0.0f) ok = false;
+    }
+    if (!ok) printf("   %s: not silent after the declick\n", label);
+    return ok;
+}
+
 static void gate13() {
     bool ok = true;
     Rig r(96000, 48000, signalF, 1000000);                  // exactly 2x: supported
@@ -563,23 +589,30 @@ static void gate13() {
     std::vector<float> out;
     for (int i = 0; i < 20; ++i) r.block(out, 192);
     if (r.p->state() != MrPlayer::kStatePlaying) ok = false;
-    r.p->setPlaying(false);
+    const float last = out.back();
+    const int64_t pos0 = r.p->positionFrames();
+    r.p->setPlaying(false);                                 // stopped before the fade-out rendered
     const bool prep = r.p->prepare(44100);                  // 96000 > 2 * 44100: unsupported
+    const int fade = (int)(0.005 * 44100 + 0.5);
+    const size_t from = out.size();
+    r.block(out, 192);                                      // block 0 after the restart
+    if (r.p->positionFrames() != pos0) { ok = false; puts("   position moved in block 0"); }
+    ok = restartSilent(out, from, fade, last, "paused") && ok;
     r.p->setPlaying(true);
-    out.clear();
-    for (int i = 0; i < 20; ++i) r.block(out, 192);
+    for (int i = 0; i < 19; ++i) r.block(out, 192);
     const int st = r.p->state();
     if (prep || st != MrPlayer::kStateError) ok = false;
-    for (size_t k = 10 * 192; k < out.size(); ++k) if (out[k] != 0.0f) ok = false;   // after the 5 ms fade-out
-    if (maxStep(out, 0, out.size()) > 0.01f) ok = false;
+    ok = restartSilent(out, from, fade, last, "play requested") && ok;
+    if (maxStep(out, from > 0 ? from - 1 : 0, out.size()) > 0.01f) ok = false;
     const int64_t pos = r.p->positionFrames();
+    if (pos != pos0) ok = false;
     r.p->prepare(48000);                                    // back to a usable rate: recovers
     const int st2 = r.p->state();
     out.clear();
     for (int i = 0; i < 20; ++i) r.block(out, 192);
     float peak = 0; for (float v : out) peak = std::max(peak, std::fabs(v));
     if (st2 != MrPlayer::kStatePlaying || peak < 0.05f || r.p->positionFrames() <= pos) ok = false;
-    gate("13", "prepare making file unsupported -> Error state, silence, recovers", ok,
+    gate("13", "prepare making file unsupported -> Error state, silence from block 0, frozen, recovers", ok,
          "prepare=%d state %d (Error=%d), after recovery state %d peak %.2f", (int)prep, st, MrPlayer::kStateError, st2, peak);
 }
 
@@ -613,9 +646,109 @@ static void gate14() {
     gate("14", "load after an unapplied seek / double load: newest file from 0, later seek still applies", ok && seekOk);
 }
 
+// Streams stopped before the fade-out rendered, then the next session starts (prepare): no MR leaks.
+static bool restartCase(int fr, int sr1, int sr2, bool wantPlay) {
+    Rig r(fr, sr1, signalF, 1000000);
+    r.p->setPlaying(true);
+    std::vector<float> out;
+    for (int i = 0; i < 20; ++i) r.block(out, 192);
+    const float last = out.back();
+    const int64_t pos0 = r.p->positionFrames();
+    r.p->setPlaying(false);                                 // no render: the fade-out never ran
+    r.p->prepare(sr2);
+    if (wantPlay) r.p->setPlaying(true);
+    const int fade = (int)(0.005 * sr2 + 0.5);
+    const size_t from = out.size();
+    bool ok = true;
+    for (int i = 0; i < 6; ++i) {
+        r.block(out, 192);
+        if (!wantPlay && r.p->positionFrames() != pos0) ok = false;
+    }
+    if (!wantPlay) ok = restartSilent(out, from, fade, last, "restart") && ok;
+    else {                                                  // still playing across the restart: ramp down, then up again
+        for (size_t k = from; k < from + fade; ++k) if (std::fabs(out[k]) > std::fabs(last) + 1e-6f) ok = false;
+        for (size_t k = from + fade; k < from + fade + 30; ++k) if (std::fabs(out[k]) > 0.2f) ok = false;
+        if (r.p->positionFrames() <= pos0) ok = false;
+    }
+    if (maxStep(out, from - 1, out.size()) > 0.01f) ok = false;
+    printf("   %d -> %d @%d->%d %s: ok=%d pos %lld (was %lld)\n", fr, fr, sr1, sr2, wantPlay ? "still playing" : "paused", ok,
+           (long long)r.p->positionFrames(), (long long)pos0);
+    return ok;
+}
+static void gate15() {
+    bool ok = true;
+    ok = restartCase(44100, 48000, 48000, false) && ok;
+    ok = restartCase(48000, 48000, 48000, false) && ok;
+    ok = restartCase(44100, 48000, 44100, false) && ok;
+    ok = restartCase(44100, 48000, 48000, true) && ok;
+    gate("15", "stream stopped before the fade-out rendered: no MR in the next session, position frozen", ok);
+}
+
+static void gate16() {
+    bool ok = true;
+    for (int fr : {48000, 44100}) {
+        Rig r(fr, 48000, signalF, 1000000);
+        r.fill();
+        if (r.p->freeFrames() != 0) ok = false;             // full ring, streams stopped (no block ever ran)
+        r.p->beginSeek(250000);
+        r.next = 250000;
+        const int fa = r.p->freeFrames();
+        const int64_t pos = r.p->positionFrames();
+        if (fa != MrPlayer::kRingFrames || pos != 250000 || r.p->positionMs() != 250000LL * 1000 / fr) ok = false;
+        r.p->beginSeek(-5);                                 // negative clamps to 0
+        if (r.p->positionFrames() != 0) ok = false;
+        r.next = 0;
+        r.p->beginSeek(250000);
+        r.next = 250000;
+        r.fill();                                           // producer refills the whole ring at once
+        if (r.p->freeFrames() != 0) ok = false;
+        r.p->setPlaying(true);
+        std::vector<float> out;
+        for (int i = 0; i < 40; ++i) r.block(out, 192);
+        const double ratio = (double)fr / 48000;
+        double worst = 0;
+        for (size_t m = 300; m < out.size(); ++m) worst = std::max(worst, std::fabs((double)out[m] - signalR(250000.0 + (double)m * ratio)));
+        if (worst > (fr == 48000 ? 1e-6 : 1.5e-3)) ok = false;
+        printf("   %d @48000: free after seek %d, pos %lld, err %.2e\n", fr, fa, (long long)pos, worst);
+    }
+    gate("16", "seek while stopped: ring released, position published at once", ok, "freeFrames == %d", MrPlayer::kRingFrames);
+}
+
+static void endHookLoadB(MrPlayer* p) {
+    g_endHook = nullptr;                                    // one shot: the user acts while this block is in flight
+    p->load(48000, 400000);
+    p->setPlaying(true);
+}
+static void gate17() {
+    bool ok = true;
+    Rig r(48000, 48000, sigA, 6000);
+    r.p->setPlaying(true);
+    r.fill();
+    r.p->markEnd();
+    std::vector<float> out;
+    g_endHook = endHookLoadB;
+    int guard = 0;
+    while (g_endHook && guard++ < 400) r.block(out, 192);   // A runs out inside a block; the hook loads B
+    if (g_endHook) ok = false;
+    r.next = 0; r.limit = 400000; r.gen = sigB;             // producer: B
+    const int fa = r.p->freeFrames();
+    out.clear();
+    for (int i = 0; i < 41; ++i) {
+        r.block(out, 192);
+        if (i == 0 && r.p->state() == MrPlayer::kStateEnded) { ok = false; puts("   state Ended leaked into B"); }
+    }
+    // A's end ramp and B's declick take at most 2 fades; after that only B (always < 0) and it is playing
+    bool leak = false; float lo = 0;
+    for (size_t k = 480; k < out.size(); ++k) { if (out[k] > 1e-6f) leak = true; lo = std::min(lo, out[k]); }
+    const int64_t pos = r.p->positionFrames();
+    if (leak || lo > -0.01f || pos < 41 * 192 - 600 || r.p->state() != MrPlayer::kStatePlaying) ok = false;
+    printf("   leak=%d min %.3f pos %lld state %d\n", (int)leak, lo, (long long)pos, r.p->state());
+    gate("17", "end of A in flight during load + setPlaying(true): B keeps playing", ok, "freeFrames after load %d", fa);
+}
+
 int main() {
     gate1(); gate2(); gate3(); gate4(); gate5(); gate6(); gate7(); gate8(); gate9();
-    gate10_11(); gate12(); gate13(); gate14();
+    gate10_11(); gate12(); gate13(); gate14(); gate15(); gate16(); gate17();
     printf(g_fail ? "FAILED: %d gate(s)\n" : "ALL PASS\n", g_fail);
     return g_fail ? 1 : 0;
 }
