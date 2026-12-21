@@ -125,7 +125,8 @@ const double kLargeBannerMinScreenHeight = 700;
 /// Anchored adaptive banner pinned under the Start button. Reserves its slot as
 /// soon as the size is known, before the ad arrives: if the slot appeared on
 /// load, the Start button would jump up under a thumb already on its way and the
-/// tap would land on the ad. It keeps the slot for the screen's life.
+/// tap would land on the ad. It keeps the slot for the screen's life; only a
+/// resized window gets a new size.
 class AdBanner extends StatefulWidget {
   const AdBanner({super.key});
 
@@ -136,7 +137,11 @@ class AdBanner extends StatefulWidget {
 class _AdBannerState extends State<AdBanner> {
   BannerAd? _ad;
   AdSize? _size;
-  bool _requested = false;
+  // What the size was picked for: window width (dp) and whether it is tall
+  // enough for the large banner. Null until the first request.
+  (int, bool)? _pickedFor;
+  int _pick = 0; // a pick still in flight when the next one starts is dropped
+  Timer? _repick;
   bool _loaded = false;
   Timer? _retry;
   int _failures = 0;
@@ -161,33 +166,65 @@ class _AdBannerState extends State<AdBanner> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    // One request per screen. _ad is only set after several awaits, so checking
-    // it here let a second didChangeDependencies start a second request; the
-    // first frame also reports width 0 on Android, and that request failed
+    // One request per window size. _ad is only set after several awaits, so
+    // checking it here let a second didChangeDependencies start a second request;
+    // the first frame also reports width 0 on Android, and that request failed
     // ("doesn't meet size requirements") and could clear the good one's slot.
-    if (_requested) return;
-    final width = MediaQuery.sizeOf(context).width.truncate();
+    final window = MediaQuery.sizeOf(context);
+    final width = window.width.truncate();
     if (width <= 0) return; // runs again when the window metrics arrive
-    _requested = true;
-    _load(width, MediaQuery.sizeOf(context).height);
+    final want = (width, window.height >= kLargeBannerMinScreenHeight);
+    if (want == _pickedFor) {
+      _repick?.cancel(); // resized back before the new pick started
+      return;
+    }
+    if (_pickedFor == null) {
+      _load(want);
+      return;
+    }
+    // The window was resized (split screen, a fold): the size picked for the old
+    // one no longer fits it. Pick again once the resize has settled; a drag
+    // reports many sizes and each pick is an ad request.
+    _repick?.cancel();
+    _repick = Timer(_resizeSettle, () => _load(want));
   }
 
-  Future<void> _load(int width, double screenHeight) async {
+  Future<void> _load((int, bool) want) async {
+    final (width, tall) = want;
+    final pick = ++_pick;
+    final first = _pickedFor == null;
+    _pickedFor = want;
+    bool stale() => !mounted || !Ads.enabled || pick != _pick;
     await Ads.init();
-    if (!mounted || !Ads.enabled) return;
+    if (stale()) return;
     if (!await ConsentInformation.instance.canRequestAds()) return;
-    if (!mounted || !Ads.enabled) return;
+    if (stale()) return;
     // The large anchored banner (twice the height of the standard one, so it earns more),
     // but only where the screen can spare it: on a short phone the live card, the
     // volume/echo sliders and the Start button leave the settings no room beside it.
     // (google_mobile_ads 9.1 ignored "large" natively and left a dead band; fixed in 9.2.)
-    final AdSize? size = screenHeight >= kLargeBannerMinScreenHeight
+    // The fixed 320 dp banner does not fit a narrower window (no ad at all);
+    // there the standard anchored adaptive banner takes the width that is there.
+    final AdSize? size = tall
         ? await AdSize.getLargeAnchoredAdaptiveBannerAdSize(width)
-        : AdSize.banner;
-    if (!mounted || !Ads.enabled || size == null) return;
-    setState(() => _size = size);
-    _request(size);
+        : width >= AdSize.banner.width
+            ? AdSize.banner
+            // Deprecated in favour of the large one, which is the size a short
+            // window cannot spare; nothing else gives a 50 dp class adaptive banner.
+            // ignore: deprecated_member_use
+            : await AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(width);
+    if (stale() || (first && size == null)) return;
+    // A new pick replaces the banner of the old size.
+    _discard();
+    _failures = 0;
+    setState(() {
+      _size = size;
+      _loaded = false;
+    });
+    if (size != null) _request(size);
   }
+
+  static const _resizeSettle = Duration(milliseconds: 300);
 
   // A failed load (no-fill is common) keeps the slot and tries again later.
   // Giving the slot back would move the Start button under the user's thumb,
@@ -234,6 +271,7 @@ class _AdBannerState extends State<AdBanner> {
   @override
   void dispose() {
     Ads.removed.removeListener(_onEntitlementChanged);
+    _repick?.cancel();
     _discard();
     super.dispose();
   }

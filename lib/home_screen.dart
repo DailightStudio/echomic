@@ -4,6 +4,7 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -1194,441 +1195,440 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         child: Column(
           children: [
             // Everything above the ad slot. Laid out after the slot, so its height is
-            // what is really left (AppBar, system bars and the banner already taken);
-            // the pinned chrome's text scale and slider layout are decided from it.
+            // what is really left (AppBar, system bars and the banner already taken).
+            // Whether the chrome is pinned around the settings, and at what text
+            // scale, is decided in layout from the height it really takes.
             Expanded(
               child: LayoutBuilder(
                 builder: (context, box) {
-                  final plan = PinnedPlan.of(box.maxHeight,
-                      MediaQuery.textScalerOf(context).scale(14) / 14,
-                      running: _running, saved: _saved != null);
-                  return Column(
-                    children: [
-                      // App Review 2.5.14: a clear, always-on indicator while the mic is
-                      // live. The compact stage holds the "마이크 사용 중" pill and sits
-                      // outside the scroll view, so it stays visible for the whole session.
-                      if (_running)
-                        _pinnedChrome(
-                          plan,
-                          _LiveStage(
-                              recording: _recording,
+                  final plans = PinnedPlan.ladder(
+                      MediaQuery.textScalerOf(context).scale(14) / 14);
+                  // Built once: every plan the layout tries gets this same widget.
+                  final settings = SingleChildScrollView(
+                    key: const Key('homeScroll'),
+                    padding: const EdgeInsets.only(bottom: 16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (!_running)
+                          _StageHeader(
                               status: _status,
-                              output: _output,
-                              latencyMs: _latency.ms(_output, _latencyMs,
-                                  aec: _speakerAec),
-                              latency: _latency.label(_output, _latencyMs,
-                                  aec: _speakerAec),
-                              level: _rmsLevel),
-                        ),
-                      Expanded(
-                        child: SingleChildScrollView(
-                          padding: const EdgeInsets.only(bottom: 16),
+                              again: _status == '정지됨' || _status == '멈춤'),
+                        if (_hint != null)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
+                            child: Text(
+                              _hint!,
+                              textAlign: TextAlign.center,
+                              style: tt.bodyMedium?.copyWith(color: cs.error),
+                            ),
+                          ),
+                        if (_running && _routeTip != null)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                            child: Row(
+                              key: const Key('speakerEarphoneTip'),
+                              children: [
+                                Icon(Icons.info_outline,
+                                    size: 14, color: cs.onSurfaceVariant),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    _routeTip!,
+                                    textAlign: TextAlign.start,
+                                    style: tt.bodySmall
+                                        ?.copyWith(color: cs.onSurfaceVariant),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        if (_running && _pitchView) ...[
+                          PitchPanel(
+                              current: _pitch,
+                              history: _pitchHistory,
+                              tick: _pitchTick),
+                          const SizedBox(height: 12),
+                        ],
+                        _MrCard(
+                            controller: _mr,
+                            sideAction: _fileEchoSupported
+                                ? FilledButton.tonalIcon(
+                                    key: const Key('homeFileEcho'),
+                                    icon: const Icon(Icons.graphic_eq_rounded),
+                                    label: const Text('파일에 에코 넣기'),
+                                    onPressed: _running
+                                        ? null
+                                        : () => _openRecordings(addEcho: true))
+                                : null),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              if (!_running)
-                                _StageHeader(
-                                    status: _status,
-                                    again: _status == '정지됨' || _status == '멈춤'),
-                              if (_hint != null)
-                                Padding(
-                                  padding:
-                                      const EdgeInsets.fromLTRB(24, 0, 24, 12),
-                                  child: Text(
-                                    _hint!,
-                                    textAlign: TextAlign.center,
-                                    style: tt.bodyMedium
-                                        ?.copyWith(color: cs.error),
-                                  ),
-                                ),
-                              if (_running && _routeTip != null)
-                                Padding(
-                                  padding:
-                                      const EdgeInsets.fromLTRB(20, 0, 20, 8),
-                                  child: Row(
-                                    key: const Key('speakerEarphoneTip'),
-                                    children: [
-                                      Icon(Icons.info_outline,
-                                          size: 14, color: cs.onSurfaceVariant),
-                                      const SizedBox(width: 6),
-                                      Expanded(
-                                        child: Text(
-                                          _routeTip!,
-                                          textAlign: TextAlign.start,
-                                          style: tt.bodySmall?.copyWith(
-                                              color: cs.onSurfaceVariant),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              if (_running && _pitchView) ...[
-                                PitchPanel(
-                                    current: _pitch,
-                                    history: _pitchHistory,
-                                    tick: _pitchTick),
-                                const SizedBox(height: 12),
-                              ],
-                              _MrCard(
-                                  controller: _mr,
-                                  sideAction: _fileEchoSupported
-                                      ? FilledButton.tonalIcon(
-                                          key: const Key('homeFileEcho'),
-                                          icon: const Icon(
-                                              Icons.graphic_eq_rounded),
-                                          label: const Text('파일에 에코 넣기'),
-                                          onPressed: _running
-                                              ? null
-                                              : () => _openRecordings(
-                                                  addEcho: true))
-                                      : null),
-                              Padding(
-                                padding:
-                                    const EdgeInsets.fromLTRB(20, 8, 20, 0),
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    Row(
-                                      children: [
-                                        Text('에코 스타일',
-                                            style: tt.titleMedium?.copyWith(
-                                                fontWeight: FontWeight.w700)),
-                                        const Spacer(),
-                                        if (!_kPresets.any(_isPresetActive))
-                                          Text('직접 조절',
-                                              style: tt.bodySmall?.copyWith(
-                                                  color: cs.onSurfaceVariant)),
-                                      ],
-                                    ),
-                                    const SizedBox(height: 10),
-                                    // Presets as a single-select row; the active one stays
-                                    // lit until a slider below moves off it.
-                                    // Wrap, not a side-scroll: a chip cut at the edge
-                                    // read as broken on 360 dp phones.
-                                    Wrap(
-                                      spacing: 8,
-                                      runSpacing: 8,
-                                      children: [
-                                        for (final preset in _kPresets)
-                                          PremiumChip(
-                                            label: preset.name,
-                                            premium: preset.premium,
-                                            locked: preset.premium &&
-                                                !Premium.entitled,
-                                            selected: _isPresetActive(preset),
-                                            onSelected: () =>
-                                                _onPresetTap(preset),
-                                          ),
-                                      ],
-                                    ),
-                                    const SizedBox(height: 4),
-                                    _SliderTile(
-                                      label: '에코 길이',
-                                      value: _echoDelayMs,
-                                      min: 0.0,
-                                      max: 500.0,
-                                      valueLabel: '${_echoDelayMs.round()} ms',
-                                      onChanged: (v) {
-                                        setState(() => _echoDelayMs = v);
-                                        _sendParam('echoDelay',
-                                            () => _engine.setEchoDelay(v));
-                                      },
-                                      onChangeEnd: (_) => _savePrefs(),
-                                    ),
-                                    // While singing, 에코 반복 and 볼륨 live in the pinned
-                                    // row above the deck instead.
-                                    if (!_running)
-                                      _SliderTile(
-                                        label: '에코 반복',
-                                        value: _echoFeedback,
-                                        min: 0.0,
-                                        max: 0.8,
-                                        valueLabel:
-                                            '${(_echoFeedback * 100).round()}%',
-                                        onChanged: _onEchoFeedback,
-                                        onChangeEnd: (_) => _savePrefs(),
-                                      ),
-                                    _SliderTile(
-                                      label: '리버브',
-                                      value: _reverbMix,
-                                      min: 0.0,
-                                      max: 1.0,
-                                      valueLabel:
-                                          '${(_reverbMix * 100).round()}%',
-                                      onChanged: (v) {
-                                        setState(() => _reverbMix = v);
-                                        _sendParam('reverb',
-                                            () => _engine.setReverbMix(v));
-                                      },
-                                      onChangeEnd: (_) => _savePrefs(),
-                                    ),
-                                    if (Premium.entitled)
-                                      _SliderTile(
-                                        label: '에코 음색',
-                                        value: _echoTone,
-                                        min: 0.0,
-                                        max: 1.0,
-                                        valueLabel: _echoTone == 0
-                                            ? '밝게'
-                                            : '${(_echoTone * 100).round()}%',
-                                        onChanged: (v) {
-                                          // The trial can end while the thumb is down.
-                                          if (!Premium.entitled) {
-                                            setState(() {});
-                                            return;
-                                          }
-                                          setState(() => _echoTone = v);
-                                          _sendParam('echoTone',
-                                              () => _engine.setEchoTone(v));
-                                        },
-                                        onChangeEnd: (_) => _savePrefs(),
-                                      )
-                                    else
-                                      LockedSlider(
-                                        label: '에코 음색',
-                                        value: _echoTone,
-                                        min: 0.0,
-                                        max: 1.0,
-                                        onTap: _onToneLockedTap,
-                                      ),
-                                    if (!_running)
-                                      _SliderTile(
-                                        label: '볼륨',
-                                        value: _masterVolume,
-                                        min: 0.0,
-                                        max: 1.0,
-                                        valueLabel:
-                                            '${(_masterVolume * 100).round()}%',
-                                        onChanged: _onVolume,
-                                        onChangeEnd: (_) => _savePrefs(),
-                                      ),
-                                  ],
-                                ),
+                              // One line, the note at the right edge; at large text
+                              // sizes the note drops to its own line.
+                              Wrap(
+                                alignment: WrapAlignment.spaceBetween,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  Text('에코 스타일',
+                                      style: tt.titleMedium?.copyWith(
+                                          fontWeight: FontWeight.w700)),
+                                  if (!_kPresets.any(_isPresetActive))
+                                    Text('직접 조절',
+                                        style: tt.bodySmall?.copyWith(
+                                            color: cs.onSurfaceVariant)),
+                                ],
                               ),
-                              const SizedBox(height: 12),
-                              // Fine-tuning most singers never need; kept out of the first screen.
-                              // 4 + the tile's 16 = the 20 dp inset of the effect rows above.
-                              Padding(
-                                padding:
-                                    const EdgeInsets.symmetric(horizontal: 4),
-                                child: Column(
-                                  children: [
-                                    const Divider(indent: 16, endIndent: 16),
-                                    ExpansionTile(
-                                      leading: const Icon(Icons.tune),
-                                      title: const Text('고급 설정'),
-                                      shape: const Border(),
-                                      collapsedShape: const Border(),
-                                      tilePadding: const EdgeInsets.symmetric(
-                                          horizontal: 16),
-                                      childrenPadding:
-                                          const EdgeInsets.fromLTRB(
-                                              16, 0, 16, 8),
-                                      maintainState: true,
-                                      children: [
-                                        SwitchListTile(
-                                          title: const Text('증폭'),
-                                          subtitle: Text(_boostEnabled
-                                              ? '목소리를 키워서 내보냅니다'
-                                              : '목소리를 원래 크기 그대로 내보냅니다'),
-                                          value: _boostEnabled,
-                                          onChanged: (v) {
-                                            _dropResetUndo();
-                                            setState(() => _boostEnabled = v);
-                                            _engine.setBoost(v);
-                                            _savePrefs();
-                                          },
-                                          contentPadding: EdgeInsets.zero,
-                                          dense: true,
-                                        ),
-                                        _SliderTile(
-                                          label: '증폭 크기',
-                                          value: _gain,
-                                          min: 1.0,
-                                          max:
-                                              4.0, // native caps gain at 4x (8x clipped through the limiter)
-                                          valueLabel: _boostEnabled
-                                              ? '${_gain.toStringAsFixed(1)}배'
-                                              : '1.0배',
-                                          // Native pins gain to 1.0 while boost is off.
-                                          onChanged: _boostEnabled
-                                              ? (v) {
-                                                  _dropResetUndo();
-                                                  setState(() => _gain = v);
-                                                  _sendParam('gain',
-                                                      () => _engine.setGain(v));
-                                                }
-                                              : null,
-                                          onChangeEnd: (_) => _savePrefs(),
-                                        ),
-                                        _SliderTile(
-                                          label: '노이즈 게이트',
-                                          value: _gateThresholdDb,
-                                          min: -60.0,
-                                          max: -10.0,
-                                          valueLabel:
-                                              '${_gateThresholdDb.round()} dB',
-                                          onChanged: (v) {
-                                            _dropResetUndo();
-                                            setState(
-                                                () => _gateThresholdDb = v);
-                                            _sendParam(
-                                                'gate',
-                                                () => _engine
-                                                    .setGateThreshold(v));
-                                          },
-                                          onChangeEnd: (_) => _savePrefs(),
-                                        ),
-                                        // Horizontal like every other slider: vertical EQ sliders
-                                        // grabbed the page's scroll drag and silently moved bands.
-                                        for (int band = 0;
-                                            band < _kEqBands.length;
-                                            band++)
-                                          _SliderTile(
-                                            label: 'EQ ${_kEqBands[band]}',
-                                            value: _eqGains[band],
-                                            min: -12,
-                                            max: 12,
-                                            valueLabel:
-                                                _signedDb(_eqGains[band]),
-                                            onChanged: (v) {
-                                              _dropResetUndo();
-                                              setState(
-                                                  () => _eqGains[band] = v);
-                                              _sendParam(
-                                                  'eq$band',
-                                                  () => _engine.setEQBand(
-                                                      band, v));
-                                            },
-                                            onChangeEnd: (_) => _savePrefs(),
-                                          ),
-                                        SwitchListTile(
-                                          title: const Text('하울링 억제'),
-                                          subtitle:
-                                              const Text('스피커에서 삐 소리가 나면 켜세요'),
-                                          value: _freqShiftEnabled,
-                                          onChanged: (v) {
-                                            _dropResetUndo();
-                                            setState(
-                                                () => _freqShiftEnabled = v);
-                                            _engine.setFrequencyShift(v);
-                                            _savePrefs();
-                                          },
-                                          contentPadding: EdgeInsets.zero,
-                                          dense: true,
-                                        ),
-                                        SwitchListTile(
-                                          title: const Text('스피커 모드 자동'),
-                                          subtitle: Text(_speakerAecAuto
-                                              ? '스피커로 쓰면 에코 제거를 자동으로 켭니다'
-                                              : '항상 끕니다 (하울링 주의)'),
-                                          value: _speakerAecAuto,
-                                          onChanged: (v) {
-                                            _dropResetUndo();
-                                            setState(() => _speakerAecAuto = v);
-                                            _engine.setSpeakerAec(v);
-                                            _savePrefs();
-                                            _refreshRouteAfterSwitch();
-                                          },
-                                          contentPadding: EdgeInsets.zero,
-                                          dense: true,
-                                        ),
-                                        SwitchListTile(
-                                          title: const Text('음정 표시'),
-                                          subtitle: const Text(
-                                              '노래하는 음과 최근 5초 음정 그래프를 보여줍니다'),
-                                          value: _pitchView,
-                                          onChanged: (v) {
-                                            setState(() => _pitchView = v);
-                                            _pitchScorer.add(
-                                                null); // frames stop or restart
-                                            if (_running) _setPitchMonitor(v);
-                                            if (!v) _clearPitch();
-                                            _savePrefs();
-                                          },
-                                          contentPadding: EdgeInsets.zero,
-                                          dense: true,
-                                        ),
-                                        SwitchListTile(
-                                          title: const Text('다음 날 알림'),
-                                          subtitle: const Text(
-                                              '처음 쓴 다음 날 한 번만 알려드려요'),
-                                          value: _reminderEnabled,
-                                          onChanged: (v) {
-                                            setState(
-                                                () => _reminderEnabled = v);
-                                            Reminder.setEnabled(v);
-                                          },
-                                          contentPadding: EdgeInsets.zero,
-                                          dense: true,
-                                        ),
-                                        Align(
-                                          alignment: Alignment.centerRight,
-                                          child: TextButton.icon(
-                                            onPressed: _resetAdvanced,
-                                            icon: const Icon(Icons.restart_alt),
-                                            label: const Text('기본값으로 되돌리기'),
-                                          ),
-                                        ),
-                                      ],
+                              const SizedBox(height: 10),
+                              // Presets as a single-select row; the active one stays
+                              // lit until a slider below moves off it.
+                              // Wrap, not a side-scroll: a chip cut at the edge
+                              // read as broken on 360 dp phones.
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: [
+                                  for (final preset in _kPresets)
+                                    PremiumChip(
+                                      label: preset.name,
+                                      premium: preset.premium,
+                                      locked:
+                                          preset.premium && !Premium.entitled,
+                                      selected: _isPresetActive(preset),
+                                      onSelected: () => _onPresetTap(preset),
                                     ),
-                                  ],
+                                ],
+                              ),
+                              const SizedBox(height: 4),
+                              _SliderTile(
+                                label: '에코 길이',
+                                value: _echoDelayMs,
+                                min: 0.0,
+                                max: 500.0,
+                                valueLabel: '${_echoDelayMs.round()} ms',
+                                onChanged: (v) {
+                                  setState(() => _echoDelayMs = v);
+                                  _sendParam('echoDelay',
+                                      () => _engine.setEchoDelay(v));
+                                },
+                                onChangeEnd: (_) => _savePrefs(),
+                              ),
+                              // While singing, 에코 반복 and 볼륨 live in the pinned
+                              // row above the deck instead.
+                              if (!_running)
+                                _SliderTile(
+                                  label: '에코 반복',
+                                  value: _echoFeedback,
+                                  min: 0.0,
+                                  max: 0.8,
+                                  valueLabel:
+                                      '${(_echoFeedback * 100).round()}%',
+                                  onChanged: _onEchoFeedback,
+                                  onChangeEnd: (_) => _savePrefs(),
                                 ),
+                              _SliderTile(
+                                label: '리버브',
+                                value: _reverbMix,
+                                min: 0.0,
+                                max: 1.0,
+                                valueLabel: '${(_reverbMix * 100).round()}%',
+                                onChanged: (v) {
+                                  setState(() => _reverbMix = v);
+                                  _sendParam(
+                                      'reverb', () => _engine.setReverbMix(v));
+                                },
+                                onChangeEnd: (_) => _savePrefs(),
+                              ),
+                              if (Premium.entitled)
+                                _SliderTile(
+                                  label: '에코 음색',
+                                  value: _echoTone,
+                                  min: 0.0,
+                                  max: 1.0,
+                                  valueLabel: _echoTone == 0
+                                      ? '밝게'
+                                      : '${(_echoTone * 100).round()}%',
+                                  onChanged: (v) {
+                                    // The trial can end while the thumb is down.
+                                    if (!Premium.entitled) {
+                                      setState(() {});
+                                      return;
+                                    }
+                                    setState(() => _echoTone = v);
+                                    _sendParam('echoTone',
+                                        () => _engine.setEchoTone(v));
+                                  },
+                                  onChangeEnd: (_) => _savePrefs(),
+                                )
+                              else
+                                LockedSlider(
+                                  label: '에코 음색',
+                                  value: _echoTone,
+                                  min: 0.0,
+                                  max: 1.0,
+                                  onTap: _onToneLockedTap,
+                                ),
+                              if (!_running)
+                                _SliderTile(
+                                  label: '볼륨',
+                                  value: _masterVolume,
+                                  min: 0.0,
+                                  max: 1.0,
+                                  valueLabel:
+                                      '${(_masterVolume * 100).round()}%',
+                                  onChanged: _onVolume,
+                                  onChangeEnd: (_) => _savePrefs(),
+                                ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        // Fine-tuning most singers never need; kept out of the first screen.
+                        // 4 + the tile's 16 = the 20 dp inset of the effect rows above.
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 4),
+                          child: Column(
+                            children: [
+                              const Divider(indent: 16, endIndent: 16),
+                              ExpansionTile(
+                                leading: const Icon(Icons.tune),
+                                title: const Text('고급 설정'),
+                                shape: const Border(),
+                                collapsedShape: const Border(),
+                                tilePadding:
+                                    const EdgeInsets.symmetric(horizontal: 16),
+                                childrenPadding:
+                                    const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                                maintainState: true,
+                                children: [
+                                  SwitchListTile(
+                                    title: const Text('증폭'),
+                                    subtitle: Text(_boostEnabled
+                                        ? '목소리를 키워서 내보냅니다'
+                                        : '목소리를 원래 크기 그대로 내보냅니다'),
+                                    value: _boostEnabled,
+                                    onChanged: (v) {
+                                      _dropResetUndo();
+                                      setState(() => _boostEnabled = v);
+                                      _engine.setBoost(v);
+                                      _savePrefs();
+                                    },
+                                    contentPadding: EdgeInsets.zero,
+                                    dense: true,
+                                  ),
+                                  _SliderTile(
+                                    label: '증폭 크기',
+                                    value: _gain,
+                                    min: 1.0,
+                                    max:
+                                        4.0, // native caps gain at 4x (8x clipped through the limiter)
+                                    valueLabel: _boostEnabled
+                                        ? '${_gain.toStringAsFixed(1)}배'
+                                        : '1.0배',
+                                    // Native pins gain to 1.0 while boost is off.
+                                    onChanged: _boostEnabled
+                                        ? (v) {
+                                            _dropResetUndo();
+                                            setState(() => _gain = v);
+                                            _sendParam('gain',
+                                                () => _engine.setGain(v));
+                                          }
+                                        : null,
+                                    onChangeEnd: (_) => _savePrefs(),
+                                  ),
+                                  _SliderTile(
+                                    label: '노이즈 게이트',
+                                    value: _gateThresholdDb,
+                                    min: -60.0,
+                                    max: -10.0,
+                                    valueLabel:
+                                        '${_gateThresholdDb.round()} dB',
+                                    onChanged: (v) {
+                                      _dropResetUndo();
+                                      setState(() => _gateThresholdDb = v);
+                                      _sendParam('gate',
+                                          () => _engine.setGateThreshold(v));
+                                    },
+                                    onChangeEnd: (_) => _savePrefs(),
+                                  ),
+                                  // Horizontal like every other slider: vertical EQ sliders
+                                  // grabbed the page's scroll drag and silently moved bands.
+                                  for (int band = 0;
+                                      band < _kEqBands.length;
+                                      band++)
+                                    _SliderTile(
+                                      label: 'EQ ${_kEqBands[band]}',
+                                      value: _eqGains[band],
+                                      min: -12,
+                                      max: 12,
+                                      valueLabel: _signedDb(_eqGains[band]),
+                                      onChanged: (v) {
+                                        _dropResetUndo();
+                                        setState(() => _eqGains[band] = v);
+                                        _sendParam('eq$band',
+                                            () => _engine.setEQBand(band, v));
+                                      },
+                                      onChangeEnd: (_) => _savePrefs(),
+                                    ),
+                                  SwitchListTile(
+                                    title: const Text('하울링 억제'),
+                                    subtitle: const Text('스피커에서 삐 소리가 나면 켜세요'),
+                                    value: _freqShiftEnabled,
+                                    onChanged: (v) {
+                                      _dropResetUndo();
+                                      setState(() => _freqShiftEnabled = v);
+                                      _engine.setFrequencyShift(v);
+                                      _savePrefs();
+                                    },
+                                    contentPadding: EdgeInsets.zero,
+                                    dense: true,
+                                  ),
+                                  SwitchListTile(
+                                    title: const Text('스피커 모드 자동'),
+                                    subtitle: Text(_speakerAecAuto
+                                        ? '스피커로 쓰면 에코 제거를 자동으로 켭니다'
+                                        : '항상 끕니다 (하울링 주의)'),
+                                    value: _speakerAecAuto,
+                                    onChanged: (v) {
+                                      _dropResetUndo();
+                                      setState(() => _speakerAecAuto = v);
+                                      _engine.setSpeakerAec(v);
+                                      _savePrefs();
+                                      _refreshRouteAfterSwitch();
+                                    },
+                                    contentPadding: EdgeInsets.zero,
+                                    dense: true,
+                                  ),
+                                  SwitchListTile(
+                                    title: const Text('음정 표시'),
+                                    subtitle: const Text(
+                                        '노래하는 음과 최근 5초 음정 그래프를 보여줍니다'),
+                                    value: _pitchView,
+                                    onChanged: (v) {
+                                      setState(() => _pitchView = v);
+                                      _pitchScorer
+                                          .add(null); // frames stop or restart
+                                      if (_running) _setPitchMonitor(v);
+                                      if (!v) _clearPitch();
+                                      _savePrefs();
+                                    },
+                                    contentPadding: EdgeInsets.zero,
+                                    dense: true,
+                                  ),
+                                  SwitchListTile(
+                                    title: const Text('다음 날 알림'),
+                                    subtitle:
+                                        const Text('처음 쓴 다음 날 한 번만 알려드려요'),
+                                    value: _reminderEnabled,
+                                    onChanged: (v) {
+                                      setState(() => _reminderEnabled = v);
+                                      Reminder.setEnabled(v);
+                                    },
+                                    contentPadding: EdgeInsets.zero,
+                                    dense: true,
+                                  ),
+                                  Align(
+                                    alignment: Alignment.centerRight,
+                                    child: TextButton.icon(
+                                      onPressed: _resetAdvanced,
+                                      icon: const Icon(Icons.restart_alt),
+                                      label: const Text('기본값으로 되돌리기'),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ],
                           ),
                         ),
-                      ),
-                      if (_saved != null)
-                        _pinnedChrome(
-                            plan,
-                            _SavedCard(
-                              take: _saved!,
-                              running: _running,
-                              onShare: () => _shareRecording(_saved!.path!),
-                              onOpenList: _openRecordings,
-                              onDismiss: () => setState(() => _saved = null),
-                              onPremium: () =>
-                                  requirePremium(context, 'mr_rec'),
-                            )),
-                      // Keyed: the saved card appears above it when a take ends, and an
-                      // unkeyed deck is rebuilt then (the record button's State with it).
-                      _pinnedChrome(
-                          plan,
-                          key: const Key('controlDeck'),
-                          _ControlDeck(
-                            header: _running
-                                ? _PinnedMix(
-                                    volume: _masterVolume,
-                                    echo: _echoFeedback,
-                                    capNote: _capActive
-                                        ? '스피커에서는 에코 반복이 최대 ${(kSpeakerMaxFeedback * 100).round()}%예요'
-                                        : null,
-                                    stacked: plan.stacked,
-                                    onVolume: _onVolume,
-                                    onEcho: _onEchoFeedback,
-                                    onChangeEnd: () => _savePrefs(),
-                                  )
-                                : null,
-                            running: _running,
-                            busy: _busy,
-                            recording: _recording,
-                            recSeconds: _recSeconds,
-                            // The limit is shown as soon as an MR is loaded, before it is played: an MR started after 60 s
-                            // cuts the take at once.
-                            freeCapped: () =>
-                                _mr.loaded != null &&
-                                !_takeEntitled &&
-                                !Premium.entitled,
-                            tuneOn: _tuneOn,
-                            tuneLatched: _tuneLatched,
-                            onToggle: _toggle,
-                            onRecord: _toggleRecording,
-                            onTunePressed: (down) => _setTune(pressed: down),
-                            onTuneLatchChanged: (on) => _setTune(latched: on),
+                      ],
+                    ),
+                  );
+                  return SingleChildScrollView(
+                    key: const Key('homePage'),
+                    // From the bottom: when the chrome has to scroll, the Start
+                    // button is what shows first and it stays put as content grows.
+                    reverse: true,
+                    child: _FirstFit(
+                      count: plans.length,
+                      builder: (context, i) {
+                        final plan = plans[i];
+                        return _PinnedBody(
+                          viewport: box.maxHeight,
+                          // App Review 2.5.14: a clear, always-on indicator while the mic is
+                          // live. The compact stage holds the "마이크 사용 중" pill and sits
+                          // outside the settings' scroll view, so it stays visible for the
+                          // whole session (unless the window is too small to pin anything).
+                          top: plan.scaled(_running
+                              ? _LiveStage(
+                                  recording: _recording,
+                                  status: _status,
+                                  output: _output,
+                                  latencyMs: _latency.ms(_output, _latencyMs,
+                                      aec: _speakerAec),
+                                  latency: _latency.label(_output, _latencyMs,
+                                      aec: _speakerAec),
+                                  level: _rmsLevel)
+                              : const SizedBox.shrink()),
+                          body: settings,
+                          bottom: plan.scaled(Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (_saved != null)
+                                _SavedCard(
+                                  take: _saved!,
+                                  running: _running,
+                                  onShare: () => _shareRecording(_saved!.path!),
+                                  onOpenList: _openRecordings,
+                                  onDismiss: () =>
+                                      setState(() => _saved = null),
+                                  onPremium: () =>
+                                      requirePremium(context, 'mr_rec'),
+                                ),
+                              // Keyed: the saved card appears above it when a take ends, and an
+                              // unkeyed deck is rebuilt then (the record button's State with it).
+                              KeyedSubtree(
+                                key: const Key('controlDeck'),
+                                child: _ControlDeck(
+                                  header: _running
+                                      ? _PinnedMix(
+                                          volume: _masterVolume,
+                                          echo: _echoFeedback,
+                                          capNote: _capActive
+                                              ? '스피커에서는 에코 반복이 최대 ${(kSpeakerMaxFeedback * 100).round()}%예요'
+                                              : null,
+                                          stacked: plan.stacked,
+                                          onVolume: _onVolume,
+                                          onEcho: _onEchoFeedback,
+                                          onChangeEnd: () => _savePrefs(),
+                                        )
+                                      : null,
+                                  running: _running,
+                                  busy: _busy,
+                                  recording: _recording,
+                                  recSeconds: _recSeconds,
+                                  // The limit is shown as soon as an MR is loaded, before it is played: an MR started after 60 s
+                                  // cuts the take at once.
+                                  freeCapped: () =>
+                                      _mr.loaded != null &&
+                                      !_takeEntitled &&
+                                      !Premium.entitled,
+                                  tuneOn: _tuneOn,
+                                  tuneLatched: _tuneLatched,
+                                  onToggle: _toggle,
+                                  onRecord: _toggleRecording,
+                                  onTunePressed: (down) =>
+                                      _setTune(pressed: down),
+                                  onTuneLatchChanged: (on) =>
+                                      _setTune(latched: on),
+                                ),
+                              ),
+                            ],
                           )),
-                    ],
+                        );
+                      },
+                    ),
                   );
                 },
               ),
@@ -1647,97 +1647,261 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 }
 
-/// The chrome outside the scroll view (live card, saved take, control deck) has
-/// no room to grow. On a short screen it stops following the system text size
-/// (see [PinnedPlan]) so the Start button and the ad slot always fit; the
-/// scrolling content above keeps the full scale.
+/// The chrome outside the settings scroll view (live card, saved take, control
+/// deck) has no room to grow. Where it does not fit at the system text size it
+/// is capped at this scale (see [PinnedPlan]); the scrolling content keeps the
+/// full scale.
 const double kPinnedTextScaleMax = 1.3;
 
 /// From this text scale the pinned volume/echo sliders stack, one per row:
 /// side by side their tracks shrink below what a thumb can use.
 const double kPinnedStackScale = 1.1;
 
-/// The scrolling settings keep at least this much height (dp) when the pinned
-/// chrome can be made to leave it.
+/// The settings keep at least this much height (dp) under pinned chrome. Chrome
+/// that cannot leave it is not pinned: it scrolls with the settings.
 const double kMinScrollArea = 120;
 
-/// How the pinned chrome is laid out for the height the body really has.
+/// One way to draw the chrome: how far it follows the system text size and
+/// whether the volume/echo sliders stack.
 class PinnedPlan {
   const PinnedPlan({this.maxScale, required this.stacked});
 
-  /// Cap on the pinned chrome's text scale; null follows the system.
+  /// Cap on the chrome's text scale; null follows the system.
   final double? maxScale;
 
   /// One volume/echo slider per row.
   final bool stacked;
 
-  // Heights (dp) of the pinned parts at these text scales on a 360 dp phone,
-  // measured from the real layout (the plan test checks the result against it).
-  static const _scales = [1.0, 1.15, 1.3, 1.6, 2.0];
-  static const _stage = [118.0, 126.0, 156.0, 204.0, 366.0];
-  static const _deckIdle = [151.0, 156.0, 182.0, 197.0, 216.0];
-  static const _deckSide = [212.0, 217.0, 222.0, 258.0, 277.0];
-  static const _deckStacked = [212.0, 265.0, 270.0, 306.0, 325.0];
-  static const _saved = [98.0, 100.0, 107.0, 124.0, 146.0];
-
-  static double _at(List<double> t, double scale) {
-    if (scale <= _scales.first) return t.first;
-    for (var i = 1; i < _scales.length; i++) {
-      if (scale <= _scales[i]) {
-        final f = (scale - _scales[i - 1]) / (_scales[i] - _scales[i - 1]);
-        return t[i - 1] + (t[i] - t[i - 1]) * f;
-      }
-    }
-    return t.last;
-  }
-
-  /// Height the pinned chrome takes at text scale [scale].
-  static double height(double scale,
-      {required bool stacked, required bool running, required bool saved}) {
-    final deck = !running
-        ? _deckIdle
-        : stacked
-            ? _deckStacked
-            : _deckSide;
-    return _at(deck, scale) +
-        (running ? _at(_stage, scale) : 0) +
-        (saved ? _at(_saved, scale) : 0);
-  }
-
-  /// [body]: height left above the ad slot (after AppBar, system bars and the
-  /// slot itself); [scale]: the system text scale. The first layout that leaves
-  /// [kMinScrollArea] for the scroll area wins: the system scale, then capped at
-  /// [kPinnedTextScaleMax], then without stacking the sliders, then at 1.0. When
-  /// even that does not fit, the last one is used (the area still scrolls).
-  factory PinnedPlan.of(double body, double scale,
-      {required bool running, required bool saved}) {
+  /// The plans to try, in order, at system text scale [scale]: as the system
+  /// asks, capped at [kPinnedTextScaleMax], the sliders side by side, then at
+  /// 1.0. Plans that would draw the same thing as an earlier one are left out.
+  /// Which one is used is decided by laying each out for real ([_FirstFit]):
+  /// the first whose chrome leaves [kMinScrollArea], else the first one, with
+  /// the chrome scrolling.
+  static List<PinnedPlan> ladder(double scale) {
     final capped = min(scale, kPinnedTextScaleMax);
-    final floor = min(scale, 1.0);
-    final options = [
-      (scale, scale > kPinnedStackScale, null),
-      (capped, capped > kPinnedStackScale, kPinnedTextScaleMax),
-      (capped, false, kPinnedTextScaleMax),
-      (floor, false, floor),
+    final seen = <(double, bool)>{};
+    return [
+      for (final (cap, stacked) in [
+        (null, scale > kPinnedStackScale),
+        (kPinnedTextScaleMax, capped > kPinnedStackScale),
+        (kPinnedTextScaleMax, false),
+        (1.0, false),
+      ])
+        if (seen.add((min(scale, cap ?? scale), stacked)))
+          PinnedPlan(maxScale: cap, stacked: stacked),
     ];
-    for (final (e, stacked, cap) in options) {
-      if (body - height(e, stacked: stacked, running: running, saved: saved) >=
-          kMinScrollArea) {
-        return PinnedPlan(maxScale: cap, stacked: stacked);
-      }
+  }
+
+  /// [child] under this plan's text scale. Always the same widget type, so
+  /// moving between plans updates the chrome instead of rebuilding its State.
+  Widget scaled(Widget child) => MediaQuery.withClampedTextScaling(
+        maxScaleFactor: maxScale ?? double.infinity,
+        child: child,
+      );
+}
+
+/// Builds its child during layout: `builder(0)`, `builder(1)`, ... until the
+/// [_PinnedBody] it returns comes out pinned, so the choice is made from the
+/// sizes the widgets really take. When none does, `builder(0)` stays, unpinned.
+class _FirstFit extends RenderObjectWidget {
+  const _FirstFit({required this.count, required this.builder});
+
+  final int count;
+  final Widget Function(BuildContext context, int option) builder;
+
+  @override
+  RenderObjectElement createElement() => _FirstFitElement(this);
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderFirstFit()..count = count;
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderFirstFit renderObject) =>
+      renderObject.count = count;
+}
+
+// The single-child, build-in-layout element of LayoutBuilder, with the option
+// to build passed in by the render object.
+class _FirstFitElement extends RenderObjectElement {
+  _FirstFitElement(_FirstFit super.widget);
+
+  @override
+  _RenderFirstFit get renderObject => super.renderObject as _RenderFirstFit;
+
+  Element? _child;
+  int? _built; // the option [_child] was last built for
+  bool _needsBuild = true;
+
+  @override
+  void visitChildren(ElementVisitor visitor) {
+    if (_child != null) visitor(_child!);
+  }
+
+  @override
+  void forgetChild(Element child) {
+    _child = null;
+    super.forgetChild(child);
+  }
+
+  @override
+  void mount(Element? parent, Object? newSlot) {
+    super.mount(parent, newSlot);
+    renderObject.build = _build;
+  }
+
+  @override
+  void update(_FirstFit newWidget) {
+    super.update(newWidget);
+    _needsBuild = true;
+    renderObject.scheduleLayoutCallback();
+  }
+
+  @override
+  void performRebuild() {
+    _needsBuild = true;
+    renderObject.scheduleLayoutCallback();
+    super.performRebuild();
+  }
+
+  @override
+  void unmount() {
+    renderObject.build = null;
+    super.unmount();
+  }
+
+  void _build(int option) {
+    owner!.buildScope(
+        this,
+        _needsBuild || option != _built
+            ? () {
+                _child = updateChild(
+                    _child, (widget as _FirstFit).builder(this, option), null);
+                _needsBuild = false;
+                _built = option;
+              }
+            : null);
+  }
+
+  @override
+  void insertRenderObjectChild(RenderBox child, Object? slot) =>
+      renderObject.child = child;
+
+  @override
+  void moveRenderObjectChild(
+      RenderObject child, Object? oldSlot, Object? newSlot) {}
+
+  @override
+  void removeRenderObjectChild(RenderObject child, Object? slot) =>
+      renderObject.child = null;
+}
+
+class _RenderFirstFit extends RenderProxyBox
+    with RenderObjectWithLayoutCallbackMixin {
+  int count = 1;
+  void Function(int option)? build;
+  int _option = 0;
+
+  @override
+  void layoutCallback() => build!(_option);
+
+  bool _layoutOption(int option) {
+    _option = option;
+    runLayoutCallback();
+    child!.layout(constraints, parentUsesSize: true);
+    return (child! as _RenderPinnedBody).pinned;
+  }
+
+  @override
+  void performLayout() {
+    var pinned = false;
+    for (var i = 0; i < count && !pinned; i++) {
+      pinned = _layoutOption(i);
     }
-    return PinnedPlan(maxScale: floor, stacked: false);
+    // Option 0 is on screen already when it was the only one.
+    if (!pinned && count > 1) _layoutOption(0);
+    size = constraints.constrain(child!.size);
   }
 }
 
-Widget _pinnedChrome(PinnedPlan plan, Widget child, {Key? key}) => Builder(
-      key: key,
-      builder: (context) => plan.maxScale == null
-          ? child
-          : MediaQuery.withClampedTextScaling(
-              maxScaleFactor: plan.maxScale!,
-              child: child,
-            ),
-    );
+/// [top], [body] and [bottom] in a column [viewport] dp tall, inside a scroll
+/// view. [top] and [bottom] take the height they need. When that leaves [body]
+/// (a scroll view itself) [kMinScrollArea], it gets the rest and they stay
+/// pinned around it. Otherwise [body] is as tall as its content and all three
+/// scroll together in the outer scroll view. Either way nothing can overflow.
+class _PinnedBody extends MultiChildRenderObjectWidget {
+  _PinnedBody({
+    required this.viewport,
+    required Widget top,
+    required Widget body,
+    required Widget bottom,
+  }) : super(children: [top, body, bottom]);
+
+  final double viewport;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderPinnedBody(viewport);
+
+  @override
+  void updateRenderObject(
+          BuildContext context, _RenderPinnedBody renderObject) =>
+      renderObject.viewport = viewport;
+}
+
+class _PinnedBodyParentData extends ContainerBoxParentData<RenderBox> {}
+
+class _RenderPinnedBody extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _PinnedBodyParentData>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _PinnedBodyParentData> {
+  _RenderPinnedBody(this._viewport);
+
+  double _viewport;
+  set viewport(double value) {
+    if (value == _viewport) return;
+    _viewport = value;
+    markNeedsLayout();
+  }
+
+  /// Whether the last layout pinned the chrome.
+  bool pinned = true;
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _PinnedBodyParentData) {
+      child.parentData = _PinnedBodyParentData();
+    }
+  }
+
+  @override
+  void performLayout() {
+    final top = firstChild!;
+    final body = childAfter(top)!;
+    final bottom = lastChild!;
+    final wide = BoxConstraints.tightFor(width: constraints.maxWidth);
+    top.layout(wide, parentUsesSize: true);
+    bottom.layout(wide, parentUsesSize: true);
+    final chrome = top.size.height + bottom.size.height;
+    pinned = chrome + kMinScrollArea <= _viewport;
+    body.layout(pinned ? wide.tighten(height: _viewport - chrome) : wide,
+        parentUsesSize: true);
+    final height = max(_viewport, chrome + body.size.height);
+    (body.parentData! as BoxParentData).offset = Offset(0, top.size.height);
+    (bottom.parentData! as BoxParentData).offset =
+        Offset(0, height - bottom.size.height);
+    size = constraints.constrain(Size(constraints.maxWidth, height));
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
+      defaultHitTestChildren(result, position: position);
+
+  @override
+  void paint(PaintingContext context, Offset offset) =>
+      defaultPaint(context, offset);
+}
 
 class _SliderTile extends StatelessWidget {
   const _SliderTile({
@@ -1935,20 +2099,26 @@ class _ControlDeck extends StatelessWidget {
                     return column(
                       recordButton,
                       ExcludeSemantics(
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(_m(sec),
-                                style: timeStyle.copyWith(
-                                    color: kRec, fontWeight: FontWeight.w800)),
-                            if (capped) ...[
-                              const SizedBox(width: 4),
-                              Text('/ ${_m(kMrFreeRecordSeconds)}',
+                        // One line that must stay whole: shrinks to its third
+                        // of the deck when the text is too large for it.
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(_m(sec),
                                   style: timeStyle.copyWith(
-                                      color: cs.onSurface,
-                                      fontWeight: FontWeight.w600)),
+                                      color: kRec,
+                                      fontWeight: FontWeight.w800)),
+                              if (capped) ...[
+                                const SizedBox(width: 4),
+                                Text('/ ${_m(kMrFreeRecordSeconds)}',
+                                    style: timeStyle.copyWith(
+                                        color: cs.onSurface,
+                                        fontWeight: FontWeight.w600)),
+                              ],
                             ],
-                          ],
+                          ),
                         ),
                       ),
                       capped ? '$left초 남음' : null,
@@ -2667,17 +2837,24 @@ class _MicLivePillState extends State<_MicLivePill>
           else
             const Icon(Icons.mic_none_rounded, color: kTune, size: 14),
           const SizedBox(width: 6),
-          Text(rec ? '녹음 중' : '마이크 사용 중',
-              style: TextStyle(
-                  color: rec ? kRec : kTune,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700)),
-          const SizedBox(width: 8),
+          // The note sits beside the label while both fit on the line and
+          // drops under it when they do not (large text, narrow window).
           Expanded(
-            child: Text(
-              rec ? '이 기기에만 저장됩니다' : '녹음 버튼을 누를 때만 저장됩니다',
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: Theme.of(context).colorScheme.onSurfaceVariant),
+            child: Wrap(
+              spacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(rec ? '녹음 중' : '마이크 사용 중',
+                    style: TextStyle(
+                        color: rec ? kRec : kTune,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700)),
+                Text(
+                  rec ? '이 기기에만 저장됩니다' : '녹음 버튼을 누를 때만 저장됩니다',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant),
+                ),
+              ],
             ),
           ),
         ],

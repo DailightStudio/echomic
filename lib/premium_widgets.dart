@@ -155,7 +155,10 @@ class LockedSlider extends StatelessWidget {
                   ),
                 ),
               ),
-              const PremiumPill(),
+              // Grows as far as the label column does (scaledWidth), so the
+              // row still fits a narrow window at the largest text sizes.
+              MediaQuery.withClampedTextScaling(
+                  maxScaleFactor: 1.5, child: const PremiumPill()),
             ],
           ),
         ),

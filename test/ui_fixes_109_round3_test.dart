@@ -134,7 +134,7 @@ void main() {
   }
 
   double scrollHeight(WidgetTester tester) =>
-      tester.getSize(find.byType(SingleChildScrollView).first).height;
+      tester.getSize(find.byKey(const Key('homeScroll'))).height;
 
   // 1, 8: the pinned chrome fits the body that is really there (AppBar, system bars
   // and the ad slot taken off) and leaves the settings a usable scroll area.
@@ -197,24 +197,6 @@ void main() {
       });
       expect(find.byKey(const Key('savedCard')), findsOneWidget);
       expect(caught(tester), isEmpty);
-    });
-
-    test('the plan degrades in order: system scale, cap, side by side, 1.0',
-        () {
-      PinnedPlan plan(double body, double scale,
-              {bool running = true, bool saved = false}) =>
-          PinnedPlan.of(body, scale, running: running, saved: saved);
-      expect(plan(1200, 2.0).maxScale, isNull);
-      expect(plan(1200, 2.0).stacked, isTrue);
-      expect(plan(531, 2.0).maxScale, kPinnedTextScaleMax);
-      expect(plan(531, 2.0).stacked, isFalse);
-      expect(plan(453, 1.3).maxScale, 1.0);
-      expect(plan(453, 1.3).stacked, isFalse);
-      expect(plan(531, 1.0).maxScale, isNull);
-      // idle: only the deck is pinned, large text fits.
-      expect(plan(531, 2.0, running: false).maxScale, isNull);
-      // a system scale below 1 is never raised.
-      expect(plan(300, 0.85).maxScale, 0.85);
     });
   });
 

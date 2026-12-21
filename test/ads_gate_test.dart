@@ -161,7 +161,8 @@ void main() {
           return InitializationStatus({});
         // google_mobile_ads >= 9.2 sizes the large anchored banner natively
         // (9.1 ignored isLarge, so the slot was twice the creative); 200 is
-        // what the mock reports for it. The standard anchored one is never used.
+        // what the mock reports for it. The standard anchored one (100 here) is
+        // only for windows narrower than the fixed 320 dp banner.
         case 'AdSize#getLargeAnchoredAdaptiveBannerAdSize':
           sizeCalls.add(call.method);
           return 200;
@@ -209,6 +210,67 @@ void main() {
     expect(tester.getSize(find.byType(AdBanner)),
         Size(AdSize.banner.width.toDouble(), 50));
     expect(requestedIds, hasLength(1));
+  });
+
+  // Round 4, finding 5: the fixed 320 dp banner got no ad in a narrower window.
+  testWidgets('a window under 320 dp gets an adaptive banner of its width',
+      (tester) async {
+    tester.view.physicalSize = const Size(300, 500);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final sizeCalls = <String>[];
+    final requestedIds = mockBannerPlugin(tester, sizeCalls);
+    await tester.pumpWidget(const MaterialApp(home: Center(child: AdBanner())));
+    await tester.pumpAndSettle();
+    expect(sizeCalls, ['AdSize#getAnchoredAdaptiveBannerAdSize']);
+    expect(tester.getSize(find.byType(AdBanner)), const Size(300, 100));
+    expect(requestedIds, hasLength(1));
+  });
+
+  // Round 4, finding 2: the size was picked once, so the large slot stayed in a
+  // window resized (split screen) to where it leaves the settings no room.
+  testWidgets('a resized window gets a banner picked for its new size',
+      (tester) async {
+    tester.view.physicalSize = const Size(411, 891);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final sizeCalls = <String>[];
+    final disposedIds = <int>[];
+    final requestedIds =
+        mockBannerPlugin(tester, sizeCalls, disposed: disposedIds);
+    await tester.pumpWidget(const MaterialApp(home: Center(child: AdBanner())));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(find.byType(AdBanner)).height, 200);
+
+    // A resize in steps (a dragged divider) is one new request, not one per step.
+    for (final height in [700.0, 500.0, 420.0]) {
+      tester.view.physicalSize = Size(411, height);
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(requestedIds, hasLength(1));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(find.byType(AdBanner)),
+        Size(AdSize.banner.width.toDouble(), 50));
+    expect(requestedIds, hasLength(2));
+    expect(disposedIds, [requestedIds.first]);
+
+    // Back to the full screen before the pick: the banner on screen stays.
+    tester.view.physicalSize = const Size(411, 891);
+    await tester.pump(const Duration(milliseconds: 100));
+    tester.view.physicalSize = const Size(411, 420);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    expect(requestedIds, hasLength(2));
+
+    tester.view.physicalSize = const Size(411, 891);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(find.byType(AdBanner)).height, 200);
+    expect(requestedIds, hasLength(3));
+    expect(disposedIds, requestedIds.sublist(0, 2));
   });
 
   testWidgets('granting entitlement collapses and disposes an active banner',

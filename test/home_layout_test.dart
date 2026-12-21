@@ -154,14 +154,14 @@ void main() {
       expect(find.text('녹음 버튼을 누를 때만 저장됩니다'), findsOneWidget);
       expect(
           find.descendant(
-              of: find.byType(SingleChildScrollView), matching: pill),
+              of: find.byKey(const Key('homeScroll')), matching: pill),
           findsNothing,
           reason: 'it must stay visible however far the page is scrolled');
       // Compact: the whole stage is a strip, not a poster.
       expect(tester.getSize(find.byKey(const Key('liveStage'))).height,
           lessThan(160));
       await tester.drag(
-          find.byType(SingleChildScrollView), const Offset(0, -2000));
+          find.byKey(const Key('homeScroll')), const Offset(0, -2000));
       await tester.pump();
       expect(pill, findsOneWidget);
     });
@@ -181,7 +181,7 @@ void main() {
       expect(find.text('볼륨'), findsOneWidget);
       expect(
           find.descendant(
-              of: find.byType(SingleChildScrollView),
+              of: find.byKey(const Key('homeScroll')),
               matching:
                   find.byWidgetPredicate((w) => w is Slider && w.max == 0.8)),
           findsNothing);
