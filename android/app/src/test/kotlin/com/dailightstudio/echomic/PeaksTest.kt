@@ -13,6 +13,8 @@ import org.junit.rules.TemporaryFolder
 
 /** JVM tests for the waveform peaks core (accumulator, compute loop, disk cache) with a fake decoder. */
 class PeaksTest {
+    private val CHUNK = PeaksCompute.CHUNK_FRAMES
+
     @get:Rule val folder = TemporaryFolder()
 
     private class FakeSource(
@@ -38,7 +40,7 @@ class PeaksTest {
         override fun close() { closed = true }
     }
 
-    private fun run(src: FakeSource, count: Int = 160, job: PeaksJob = PeaksJob(), budget: Long = 20_000, now: () -> Long = System::currentTimeMillis) =
+    private fun run(src: FakeSource, count: Int = 160, job: PeaksJob = PeaksJob(), budget: Long = 20_000, now: () -> Long = PeaksCompute.MONOTONIC_MS) =
         PeaksCompute.run({ src }, count, job, budget, now)
 
     private fun unsigned(b: Byte) = b.toInt() and 0xFF
@@ -101,9 +103,51 @@ class PeaksTest {
     @Test fun budgetExceededIsTimeout() {
         var t = 0L
         val src = FakeSource(10_000_000)
-        val out = run(src, budget = 20_000, now = { t += 15_000; t })
+        // 3 s of work per clock reading: 7 chunks pass 20 s
+        val out = run(src, budget = 20_000, now = { t += 3_000; t })
         assertEquals("timeout", out.code)
         assertTrue(src.closed)
+    }
+
+    @Test fun aSuspendedAppDoesNotTimeOut() {
+        // the clock jumps an hour (frozen process, device asleep) during two reads: that is not work
+        var t = 0L
+        var reads = 0
+        val src = FakeSource(CHUNK * 40, onRead = { if (++reads == 3 || reads == 20) t += 3_600_000 })
+        val out = run(src, budget = 20_000, now = { t })
+        assertNull(out.code)
+        assertEquals(CHUNK * 40 * 1000L / 44100, out.durationMs)
+    }
+
+    @Test fun aBackwardsClockJumpDoesNotTimeOut() {
+        var t = 1_000_000L
+        val src = FakeSource(CHUNK * 10, onRead = { t -= 5_000_000 })
+        assertNull(run(src, budget = 20_000, now = { t }).code)
+    }
+
+    @Test fun nonFiniteSamplesAreSilenceNotTheLoudest() {
+        // a float WAV can hold inf and NaN: they must not become the "top" every other bucket is scaled by
+        val src = FakeSource(
+            1_000_000,
+            sample = {
+                when (it % 1000) {
+                    0 -> Float.POSITIVE_INFINITY
+                    1 -> Float.NEGATIVE_INFINITY
+                    2 -> Float.NaN
+                    else -> 0.5f
+                }
+            },
+        )
+        val out = run(src)
+        assertNull(out.code)
+        assertEquals(160, out.peaks!!.count { unsigned(it) == 255 })
+        val acc = PeakAccumulator()
+        acc.add(floatArrayOf(Float.POSITIVE_INFINITY, Float.NaN, 0.25f, -0.25f), 2, 2)
+        assertEquals(255, unsigned(acc.finish(16)!![0]))
+        // all non-finite: silence, not a crash
+        val only = PeakAccumulator()
+        only.add(floatArrayOf(Float.POSITIVE_INFINITY, Float.NaN), 1, 2)
+        assertTrue(only.finish(16)!!.all { it == 0.toByte() })
     }
 
     @Test fun throwingSourceIsUnreadableAndClosed() {
@@ -204,6 +248,18 @@ class PeaksTest {
         n.mark("/mr/c.mp3", a)  // cap 2: the least recently used goes
         assertFalse(n.has("/mr/a.mp3", a))
         assertTrue(n.has("/mr/c.mp3", a))
+    }
+
+    @Test fun negativeMarkExpiresAfterItsTtl() {
+        var t = 0L
+        val n = PeaksNegatives(cap = 4, ttlMs = 300_000, now = { t })
+        val a = PeaksCache.Stamp(100, 5)
+        n.mark("/mr/a.mp3", a)
+        t = 299_999
+        assertTrue(n.has("/mr/a.mp3", a))
+        t = 300_000
+        assertFalse(n.has("/mr/a.mp3", a))  // asked again after a few minutes: a fresh try
+        assertFalse(n.has("/mr/a.mp3", a))
     }
 
     @Test fun accumulatorGivesTheSameBucketsForAnyChunking() {

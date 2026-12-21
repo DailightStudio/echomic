@@ -10,6 +10,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:echomic/file_echo.dart';
 import 'package:echomic/mr_player.dart';
@@ -566,8 +567,8 @@ void main() {
       final coldMs = sw.elapsedMilliseconds;
       print('RESULT peaks cold $coldMs');
       expect(r['error'], isNull, reason: '$r');
-      // Was 11491 ms with a Swift loop per sample in the Debug simulator build.
-      expect(coldMs, lessThan(3000), reason: 'a 4 minute WAV must not take seconds');
+      // Was 11491 ms with a Swift loop per sample in the Debug simulator build; 89 ms since (f3bd92c CI).
+      expect(coldMs, lessThan(2000), reason: 'a 4 minute WAV must not take seconds');
       final p = r['peaks'] as Uint8List;
       expect(p.length, 160);
       expect((r['durationMs'] as int) - 240000, inInclusiveRange(-50, 50));
@@ -602,6 +603,31 @@ void main() {
       print('RESULT peaks cut: ${r['error'] ?? r['durationMs']}');
       expect(r['error'], isNull, reason: '$r');
       expect((r['peaks'] as Uint8List).reduce(math.max), 255);
+      // Decoded short of the header's length: shown, but not cached as if it were the whole file.
+      final again = await ask({'path': f.path, 'count': 160});
+      print('RESULT peaks cut again: cached=${again['cached']} dur=${again['durationMs']}');
+    }, timeout: _long);
+
+    test('a float WAV with inf and NaN samples gives finite peaks, no crash', () async {
+      _mrDir.createSync(recursive: true);
+      // 6 s mono: 0.5 sine, with an inf, a -inf and a NaN every half second
+      final s = Float32List(44100 * 6);
+      for (var i = 0; i < s.length; i++) {
+        s[i] = 0.5 * math.sin(2 * math.pi * 440 * i / 44100);
+        if (i % 22050 == 100) s[i] = double.infinity;
+        if (i % 22050 == 200) s[i] = double.negativeInfinity;
+        if (i % 22050 == 300) s[i] = double.nan;
+      }
+      final f = writeFloatWav('${_mrDir.path}/peaks_inf.wav', s);
+      files.add(f);
+      final r = await ask({'path': f.path, 'count': 160});
+      print('RESULT peaks inf: ${r['error'] ?? r['durationMs']}');
+      expect(r['error'], isNull, reason: '$r');
+      final p = r['peaks'] as Uint8List;
+      expect(p.length, 160);
+      // the sine, not the inf, is the loudest: every bucket holds sine peaks near the top
+      expect(p.reduce(math.min), greaterThan(200), reason: '$p');
+      expect((r['durationMs'] as int) - 6000, inInclusiveRange(-50, 50));
     }, timeout: _long);
 
     test('a path outside mr/ is bad_args', () async {

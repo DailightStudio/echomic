@@ -98,14 +98,19 @@ class PeaksClient {
   }
 }
 
-/// The share of a track [trackMs] long that audio of [peaksMs] fills (1.0 when the lengths agree within 1%, or
+/// How long audio of [peaksMs] is next to a track [trackMs] long (1.0 when the lengths agree within 1%, or
 /// either is unknown). The player's position is real decoded time, so a VBR file whose container estimate
-/// ([trackMs]) differs from the decoded length ([peaksMs]) needs its bars scaled, or the playhead drifts.
+/// ([trackMs]) differs from the decoded length ([peaksMs]) needs its bars scaled, or the playhead drifts:
+/// below 1 the bars fill that share of the width, above 1 only the first `1 / span` of the peaks is drawn.
 double peaksSpan(int trackMs, int peaksMs) {
   if (trackMs <= 0 || peaksMs <= 0) return 1;
   final s = peaksMs / trackMs;
-  return (s - 1).abs() < 0.01 ? 1 : s.clamp(0.05, 1.0);
+  return (s - 1).abs() < 0.01 ? 1 : s.clamp(kMinSpan, kMaxSpan);
 }
+
+/// Bounds of [peaksSpan] and of [WaveformPainter.span].
+const double kMinSpan = 0.05;
+const double kMaxSpan = 20;
 
 /// Smallest bar height (of 1.0): a silent stretch still shows a dot.
 const double kBarFloor = 0.08;
@@ -134,7 +139,8 @@ List<double> barsFor(Uint8List peaks, int bars) {
 
 /// Draws [peaks] as rounded vertical bars centred on the middle line. Bars left of [progress] (0..1) take the
 /// [played] gradient, the rest [unplayed]; a full-height [playhead] line sits at [progress]. The bars cover the
-/// first [span] (0..1) of the width: the share of the track the audio the peaks were taken from fills.
+/// first [span] of the width when [span] is below 1 (the share of the track the audio the peaks were taken from
+/// fills); above 1 the audio is longer than the track, so only the first `1 / span` of [peaks] is drawn.
 class WaveformPainter extends CustomPainter {
   const WaveformPainter({
     required this.peaks,
@@ -168,13 +174,15 @@ class WaveformPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final w = size.width;
     final h = size.height;
-    final sp = span.isNaN ? 1.0 : span.clamp(0.05, 1.0);
-    final bw = w * sp;
+    final sp = span.isNaN ? 1.0 : span.clamp(kMinSpan, kMaxSpan);
+    final bw = sp < 1 ? w * sp : w;
+    // audio longer than the track: the track ends where the peaks have only got `1 / sp` of the way
+    final shown = sp > 1 ? (peaks.length / sp).ceil().clamp(1, peaks.length) : peaks.length;
     final count = ((bw + gap) / (barWidth + gap)).floor();
     if (count <= 0 || h <= 0) return;
     final p = progress.isNaN ? 0.0 : progress.clamp(0.0, 1.0);
     final x = p * w;
-    final bars = barsFor(peaks, count);
+    final bars = barsFor(Uint8List.sublistView(peaks, 0, shown), count);
     // the bars may not fill the width exactly: centre them
     final left = (bw - (count * barWidth + (count - 1) * gap)) / 2;
     final playedPaint = Paint()

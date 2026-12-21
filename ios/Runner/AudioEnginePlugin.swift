@@ -1622,7 +1622,12 @@ struct PeakAccumulator {
             let samples = n * channels
             var m: Float = 0
             vDSP_maxmgv(buf + i, 1, &m, vDSP_Length(samples))
-            if m.isNaN { m = Self.scalarMax(buf + i, samples) }
+            // vDSP does not say what a NaN or an inf does to the max (a float WAV can hold both). A sum of squares
+            // is NaN or inf if any sample is, whatever the instruction order: then redo the block with the scalar
+            // loop, which skips every non-finite sample.
+            var sq: Float = 0
+            vDSP_svesq(buf + i, 1, &sq, vDSP_Length(samples))
+            if !m.isFinite || !sq.isFinite { m = Self.scalarMax(buf + i, samples) }
             if m > curMax { curMax = m }
             i += samples
             curFill += n
@@ -1631,12 +1636,12 @@ struct PeakAccumulator {
         }
     }
 
-    /// Max-abs where a NaN never wins (vDSP does not promise that).
+    /// Max-abs where a NaN or an inf never wins.
     private static func scalarMax(_ p: UnsafePointer<Float>, _ n: Int) -> Float {
         var m: Float = 0
         for k in 0..<n {
             let a = abs(p[k])
-            if a > m { m = a }
+            if a.isFinite && a > m { m = a }
         }
         return m
     }
@@ -1670,8 +1675,11 @@ struct PeakAccumulator {
         }
         let top = raw.max() ?? 0
         var out = [UInt8](repeating: 0, count: count)
-        if top > 0 {
-            for i in 0..<count { out[i] = UInt8(min(max((raw[i] / top * 255).rounded(), 0), 255)) }
+        if top > 0 && top.isFinite {
+            for i in 0..<count {
+                let v = (raw[i] / top * 255).rounded()
+                out[i] = v.isFinite ? UInt8(min(max(v, 0), 255)) : 0  // UInt8(NaN) traps
+            }
         }
         return out
     }
@@ -1690,6 +1698,8 @@ struct PeaksOutcome {
     var code: String?
     var peaks: [UInt8]?
     var durationMs: Int64 = 0
+    /// False when fewer frames were read than the file says it has: the peaks are shown but never cached.
+    var complete = true
 }
 
 /// `Library/Caches/peaks/<sha1(path)>.pk` per MR path (mirrors Android's PeaksCache). A read is valid only if magic,
@@ -1800,26 +1810,34 @@ enum PeaksCache {
 }
 
 /// MR files whose analysis ran out of its time budget, by size + mtime: asking again would burn the budget again on
-/// the same bytes, a replaced file has another stamp and gets a fresh try. Process memory only, at most `cap`.
+/// the same bytes, a replaced file has another stamp and gets a fresh try. Process memory only, at most `cap`, each
+/// forgotten after `ttl` seconds so a timeout caused by a busy or throttled device does not last for the process life.
 final class PeaksNegatives {
     private let lock = NSLock()
     private let cap: Int
+    private let ttl: TimeInterval
     private var order: [String] = []
-    private var marks: [String: PeaksCache.Stamp] = [:]
+    private var marks: [String: (stamp: PeaksCache.Stamp, at: TimeInterval)] = [:]
 
-    init(cap: Int = 32) { self.cap = cap }
+    init(cap: Int = 32, ttl: TimeInterval = 300) { self.cap = cap; self.ttl = ttl }
 
     func mark(_ key: String, _ stamp: PeaksCache.Stamp) {
         lock.lock(); defer { lock.unlock() }
         order.removeAll { $0 == key }
         order.append(key)
-        marks[key] = stamp
+        marks[key] = (stamp, ProcessInfo.processInfo.systemUptime)
         while order.count > cap { marks[order.removeFirst()] = nil }
     }
 
     func has(_ key: String, _ stamp: PeaksCache.Stamp) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return marks[key] == stamp
+        guard let m = marks[key] else { return false }
+        if ProcessInfo.processInfo.systemUptime - m.at >= ttl {
+            marks[key] = nil
+            order.removeAll { $0 == key }
+            return false
+        }
+        return m.stamp == stamp
     }
 }
 
@@ -1841,6 +1859,7 @@ final class PeaksPlugin: NSObject {
     private static let maxCount = 512
     private static let chunkFrames = 32768
     private static let budgetSeconds: TimeInterval = 20
+    private static let maxGapSeconds: TimeInterval = 5
 
     // MR files and file echo picks get a queue each: a slow pick (20 s budget) must not hold up the MR card.
     private let mrQueue = DispatchQueue(label: "peaks-mr", qos: .utility)
@@ -1943,13 +1962,20 @@ final class PeaksPlugin: NSObject {
         NSLog("peaks %d ms cached=%d code=%@", ms(), 0, o.code ?? "ok")
         if o.code == "timeout", let st = stamp { negatives.mark(src.path, st) }
         guard o.code == nil, let peaks = o.peaks else { return ["error": o.code ?? "unreadable"] }
-        if let st = stamp { PeaksCache.write(src: src, stamp: st, peaks: peaks, durationMs: o.durationMs, job: job) }
+        // a read that stopped short of the file's length is shown, never cached: it would stay short for good
+        if let st = stamp, o.complete {
+            PeaksCache.write(src: src, stamp: st, peaks: peaks, durationMs: o.durationMs, job: job)
+        }
         return ["peaks": FlutterStandardTypedData(bytes: Data(peaks)),
                 "durationMs": NSNumber(value: o.durationMs), "cached": false]
     }
 
     private static func compute(url: URL, count: Int, job: PeaksJob) -> PeaksOutcome {
-        let start = Date()
+        // The budget is time spent working, on a clock that stops while the device sleeps: a gap between two reads
+        // longer than `maxGapSeconds` (app frozen or suspended) counts as that much, so it cannot fake a timeout.
+        let clock = { ProcessInfo.processInfo.systemUptime }
+        var last = clock()
+        var active: TimeInterval = 0
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
 
@@ -1969,13 +1995,16 @@ final class PeaksPlugin: NSObject {
         var frames: Int64 = 0
         while true {
             if job.isCancelled { return PeaksOutcome(code: "cancelled") }
-            if Date().timeIntervalSince(start) > budgetSeconds { return PeaksOutcome(code: "timeout") }
+            let t = clock()
+            active += min(max(t - last, 0), maxGapSeconds)
+            last = t
+            if active > budgetSeconds { return PeaksOutcome(code: "timeout") }
             if fileFrames > 0 && file.framePosition >= fileFrames { break }
             do {
                 try file.read(into: buffer, frameCount: AVAudioFrameCount(chunkFrames))
             } catch {
                 // Some streams report no length and throw at their end, and a file can be cut short of its
-                // header's length: keep what was read.
+                // header's length: keep what was read (`complete` below says whether it may be cached).
                 if frames > 0 { break }
                 return PeaksOutcome(code: "unreadable")
             }
@@ -1986,6 +2015,8 @@ final class PeaksPlugin: NSObject {
             frames += Int64(got)
         }
         guard let peaks = acc.finish(count: count) else { return PeaksOutcome(code: "unreadable") }
-        return PeaksOutcome(code: nil, peaks: peaks, durationMs: Int64(Double(frames) * 1000 / sr))
+        // Whole file read: length unknown, or within 50 ms of what the file says.
+        let complete = fileFrames <= 0 || Double(frames) + sr * 0.05 >= Double(fileFrames)
+        return PeaksOutcome(code: nil, peaks: peaks, durationMs: Int64(Double(frames) * 1000 / sr), complete: complete)
     }
 }

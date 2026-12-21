@@ -2,8 +2,9 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
-/// 44-byte PCM16 WAV header for [dataBytes] of sample data.
-Uint8List wavHeader(int rate, int channels, int dataBytes) {
+/// 44-byte WAV header for [dataBytes] of sample data: PCM16 by default, [format] 3 with [bits] 32 is float.
+Uint8List wavHeader(int rate, int channels, int dataBytes,
+    {int format = 1, int bits = 16}) {
   final b = ByteData(44);
   void tag(int at, String s) {
     for (var i = 0; i < 4; i++) {
@@ -16,12 +17,12 @@ Uint8List wavHeader(int rate, int channels, int dataBytes) {
   tag(8, 'WAVE');
   tag(12, 'fmt ');
   b.setUint32(16, 16, Endian.little);
-  b.setUint16(20, 1, Endian.little); // PCM
+  b.setUint16(20, format, Endian.little); // 1 = PCM, 3 = float
   b.setUint16(22, channels, Endian.little);
   b.setUint32(24, rate, Endian.little);
-  b.setUint32(28, rate * channels * 2, Endian.little);
-  b.setUint16(32, channels * 2, Endian.little);
-  b.setUint16(34, 16, Endian.little);
+  b.setUint32(28, rate * channels * bits ~/ 8, Endian.little);
+  b.setUint16(32, channels * bits ~/ 8, Endian.little);
+  b.setUint16(34, bits, Endian.little);
   tag(36, 'data');
   b.setUint32(40, dataBytes, Endian.little);
   return b.buffer.asUint8List();
@@ -55,6 +56,14 @@ File writeSineWav(String path,
     raf.closeSync();
   }
   return f;
+}
+
+/// Mono 32-bit float WAV of [samples] (which may hold inf and NaN, a valid float WAV can).
+File writeFloatWav(String path, Float32List samples, {int rate = 44100}) {
+  final data = samples.buffer.asUint8List(samples.offsetInBytes, samples.lengthInBytes);
+  return File(path)
+    ..writeAsBytesSync(
+        [...wavHeader(rate, 1, data.length, format: 3, bits: 32), ...data]);
 }
 
 /// A valid WAV header with no samples at all.

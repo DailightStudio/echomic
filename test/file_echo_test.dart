@@ -418,18 +418,20 @@ void main() {
     const peaksChannel = MethodChannel('test/file_echo_peaks');
     final calls = <MethodCall>[];
     late PeaksClient client;
+    var peaksMs = 204000;
 
     setUp(() {
       Premium.reset();
       Ads.removed.value = false;
       calls.clear();
+      peaksMs = 204000;
       client = PeaksClient(channel: peaksChannel);
       messenger.setMockMethodCallHandler(peaksChannel, (c) async {
         calls.add(c);
         if (c.method != 'peaks') return null;
         return {
           'peaks': Uint8List.fromList(List.filled(160, 200)),
-          'durationMs': 204000,
+          'durationMs': peaksMs,
           'cached': false,
         };
       });
@@ -494,6 +496,33 @@ void main() {
             reason: 'premium=$premium');
         await t.pumpWidget(const SizedBox());
       }
+    });
+
+    testWidgets('VBR: bars follow the decoded length, shorter or longer',
+        (t) async {
+      WaveformPainter painter() => t
+          .widget<CustomPaint>(find.byWidgetPredicate(
+              (w) => w is CustomPaint && w.painter is WaveformPainter))
+          .painter! as WaveformPainter;
+      // the metadata says 204 s; the file decodes to 163.2 s, then to 255 s
+      for (final (ms, span) in [(163200, 0.8), (255000, 1.25), (204000, 1.0)]) {
+        peaksMs = ms;
+        await t.pumpWidget(sheet(uri: 'content://x$ms'));
+        await t.pump();
+        expect(painter().span, closeTo(span, 1e-9), reason: '$ms');
+        await t.pumpWidget(const SizedBox());
+      }
+    });
+
+    test('the tint is never negative, however narrow the bar', () {
+      for (final w in [0.0, 4.0, 15.9, 16.0, 300.0]) {
+        for (final f in [0.0, 0.3, 1.0]) {
+          expect(rangeTintWidth(f, w), greaterThanOrEqualTo(0),
+              reason: 'w=$w f=$f');
+        }
+      }
+      expect(rangeTintWidth(1, 0), 0);
+      expect(rangeTintWidth(0.5, 316), 8 + 150);
     });
 
     testWidgets('premium: the whole file is lit', (t) async {

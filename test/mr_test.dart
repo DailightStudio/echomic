@@ -1542,6 +1542,21 @@ void main() {
         expect(p.span, closeTo(0.8, 1e-9));
       });
 
+      testWidgets('bars show only the first part when the audio is longer',
+          (tester) async {
+        peaksReply = (_) async => {
+              'peaks': Uint8List.fromList(List.filled(kPeakCount, 100)),
+              'durationMs': 108000, // the card's song is 90000 ms
+              'cached': false,
+            };
+        nativeFiles = [_file('a.mp3')];
+        await pumpHome(tester);
+        await loadFromRecent(tester);
+        final p =
+            tester.widget<CustomPaint>(painter()).painter! as WaveformPainter;
+        expect(p.span, closeTo(1.2, 1e-9));
+      });
+
       testWidgets('while the peaks are pending the plain slider shows',
           (tester) async {
         peaksReply = (_) => Completer<Object?>().future;

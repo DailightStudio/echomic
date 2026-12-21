@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -369,6 +370,7 @@ class FileEchoSheet extends StatefulWidget {
 class _FileEchoSheetState extends State<FileEchoSheet> {
   late int _selected = widget.selected.clamp(0, widget.presets.length - 1);
   Uint8List? _peaks;
+  int _peaksMs = 0;
 
   PeaksClient get _client => widget.peaks ?? PeaksClient.instance;
 
@@ -378,7 +380,12 @@ class _FileEchoSheetState extends State<FileEchoSheet> {
     final uri = widget.uri;
     if (uri != null) {
       _client.forUri(uri).then((p) {
-        if (mounted && p != null) setState(() => _peaks = p.values);
+        if (mounted && p != null) {
+          setState(() {
+            _peaks = p.values;
+            _peaksMs = p.durationMs;
+          });
+        }
       });
     }
   }
@@ -465,7 +472,11 @@ class _FileEchoSheetState extends State<FileEchoSheet> {
                     ),
                     if (dur != null) ...[
                       const SizedBox(height: 14),
-                      _RangeBar(fraction: _covered(dur, max), peaks: _peaks),
+                      _RangeBar(
+                        fraction: _covered(dur, max),
+                        peaks: _peaks,
+                        span: peaksSpan(dur, _peaksMs),
+                      ),
                       const SizedBox(height: 8),
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -551,13 +562,24 @@ const _lavender = Color(0xFFC9A8FF);
 /// Side padding of the range bar's waveform; the lit tint is measured from the same inset.
 const double _waveInset = 8;
 
+/// Width of the lit tint in a bar [maxWidth] wide: from the left edge to the waveform's playhead at [fraction]
+/// (0..1) of the width inside [_waveInset] on both sides. Never negative, whatever the width.
+@visibleForTesting
+double rangeTintWidth(double fraction, double maxWidth) => fraction <= 0
+    ? 0
+    : math.max(0.0,
+        _waveInset + fraction.clamp(0.0, 1.0) * (maxWidth - 2 * _waveInset));
+
 /// The file as a bar with the part that gets echo lit. With [peaks] the bar is the waveform and the lit part
 /// is a tint with the playhead at its end; without, a plain gradient.
 class _RangeBar extends StatelessWidget {
-  const _RangeBar({required this.fraction, this.peaks});
+  const _RangeBar({required this.fraction, this.peaks, this.span = 1});
 
   final double fraction;
   final Uint8List? peaks;
+
+  /// [peaksSpan] of the file: the bars are drawn in decoded time, like the lit range.
+  final double span;
 
   @override
   Widget build(BuildContext context) {
@@ -581,11 +603,7 @@ class _RangeBar extends StatelessWidget {
                           alignment: Alignment.centerLeft,
                           child: SizedBox(
                             key: const Key('rangeTint'),
-                            width: fraction <= 0
-                                ? 0
-                                : _waveInset +
-                                    fraction.clamp(0.0, 1.0) *
-                                        (box.maxWidth - 2 * _waveInset),
+                            width: rangeTintWidth(fraction, box.maxWidth),
                             height: double.infinity,
                             child: ColoredBox(
                                 color: kNeonA.withValues(alpha: 0.18)),
@@ -599,6 +617,7 @@ class _RangeBar extends StatelessWidget {
                           painter: WaveformPainter(
                             peaks: peaks,
                             progress: fraction,
+                            span: span,
                             unplayed: kTrackOff,
                             unplayedEdge: kTrackEdge,
                             playhead: Colors.white,

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:echomic/waveform.dart';
 import 'dart:ui' as ui;
@@ -107,7 +108,10 @@ void main() {
       expect(peaksSpan(90000, 90000), 1);
       expect(peaksSpan(90000, 89500), 1);
       expect(peaksSpan(90000, 72000), closeTo(0.8, 1e-9));
-      expect(peaksSpan(90000, 95000), 1);
+      // audio longer than the track: above 1, the painter draws only the first 1 / span of the peaks
+      expect(peaksSpan(90000, 108000), closeTo(1.2, 1e-9));
+      expect(peaksSpan(200000, 240000), closeTo(1.2, 1e-9));
+      expect(peaksSpan(1000, 90000000), kMaxSpan);
       expect(peaksSpan(0, 72000), 1);
       expect(peaksSpan(90000, 0), 1);
     });
@@ -191,6 +195,36 @@ void main() {
   });
 
   group('WaveformPainter', () {
+    // span > 1 (decoded audio longer than the track): the first half of the peaks is loud, the second silent;
+    // the track ends where the audio is half way, so only loud bars may be drawn.
+    test('span above 1 draws only the first 1 / span of the peaks', () {
+      final p = _u([
+        ...List.filled(kPeakCount ~/ 2, 255),
+        ...List.filled(kPeakCount ~/ 2, 10),
+      ]);
+      List<double> heights(double span) {
+        final rec = _BarRecorder();
+        WaveformPainter(
+          peaks: p,
+          progress: 0.5,
+          span: span,
+          unplayed: Colors.grey,
+          playhead: Colors.white,
+        ).paint(rec, const Size(300, 56));
+        return rec.heights;
+      }
+
+      final whole = heights(1);
+      expect(whole.reduce(math.min), lessThan(56 * 0.5),
+          reason: 'span 1 shows the quiet half too');
+      final cut = heights(2);
+      expect(cut, isNotEmpty);
+      expect(cut.every((h) => h == 56), isTrue,
+          reason: 'only the loud first half is drawn');
+      // the bars still fill the width
+      expect(cut.length, whole.length);
+    });
+
     final peaks = _u(List.generate(kPeakCount, (i) => i % 256));
     WaveformPainter make({
       Uint8List? p,
@@ -222,4 +256,15 @@ void main() {
       }
     });
   });
+}
+
+/// Records the height of every bar a painter draws (everything else is ignored).
+class _BarRecorder implements Canvas {
+  final heights = <double>[];
+
+  @override
+  void drawRRect(RRect rrect, Paint paint) => heights.add(rrect.height);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
 }

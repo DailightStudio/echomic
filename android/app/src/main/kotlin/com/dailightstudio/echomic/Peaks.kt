@@ -48,7 +48,7 @@ internal class PeakAccumulator(initialBlockFrames: Int = 256, private val cap: I
             var m = curMax
             while (i < end) {
                 val a = Math.abs(buf[i++])
-                if (a > m) m = a  // NaN never wins
+                if (a > m && a < Float.POSITIVE_INFINITY) m = a  // NaN and inf never win: a float WAV can hold both
             }
             curMax = m
             curFill += n
@@ -86,7 +86,7 @@ internal class PeakAccumulator(initialBlockFrames: Int = 256, private val cap: I
         }
         val top = raw.max()
         val out = ByteArray(count)
-        if (top > 0f) for (i in 0 until count) out[i] = Math.round(raw[i] / top * 255f).coerceIn(0, 255).toByte()
+        if (top > 0f && top.isFinite()) for (i in 0 until count) out[i] = Math.round(raw[i] / top * 255f).coerceIn(0, 255).toByte()
         return out
     }
 }
@@ -103,15 +103,22 @@ internal class PeaksOutcome(val code: String?, val peaks: ByteArray? = null, val
 
 internal object PeaksCompute {
     const val CHUNK_FRAMES = 4096
+    const val MAX_GAP_MS = 5_000L
+
+    /** CLOCK_MONOTONIC (stops while the device sleeps, immune to wall clock changes). */
+    val MONOTONIC_MS: () -> Long = { System.nanoTime() / 1_000_000 }
 
     fun run(
         openSource: () -> PcmSource,
         count: Int,
         job: PeaksJob,
         budgetMs: Long = 20_000,
-        now: () -> Long = System::currentTimeMillis,
+        now: () -> Long = MONOTONIC_MS,
     ): PeaksOutcome {
-        val start = now()
+        // The budget is time spent working: a gap between two reads longer than [MAX_GAP_MS] (the app was frozen or
+        // the device slept, or the clock jumped) counts as [MAX_GAP_MS], so it cannot fake a timeout.
+        var last = now()
+        var active = 0L
         var source: PcmSource? = null
         try {
             source = openSource()
@@ -123,7 +130,10 @@ internal object PeaksCompute {
             var frames = 0L
             while (true) {
                 if (job.isCancelled) return PeaksOutcome("cancelled")
-                if (now() - start > budgetMs) return PeaksOutcome("timeout")
+                val t = now()
+                active += (t - last).coerceIn(0L, MAX_GAP_MS)
+                last = t
+                if (active > budgetMs) return PeaksOutcome("timeout")
                 val n = source.read(buf)
                 if (n <= 0) break
                 acc.add(buf, n, ch)
@@ -232,14 +242,28 @@ internal object PeaksCache {
 
 /**
  * MR files whose analysis ran out of its time budget, by size + mtime: asking again would burn the budget again on
- * the same bytes, a replaced file has another stamp and gets a fresh try. Process memory only; at most [cap] entries.
+ * the same bytes, a replaced file has another stamp and gets a fresh try. Process memory only; at most [cap] entries,
+ * each forgotten after [ttlMs] so a timeout caused by a busy or throttled device does not last for the process life.
  */
-internal class PeaksNegatives(private val cap: Int = 32) {
-    private val map = object : LinkedHashMap<String, PeaksCache.Stamp>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PeaksCache.Stamp>) = size > cap
+internal class PeaksNegatives(
+    private val cap: Int = 32,
+    private val ttlMs: Long = 5 * 60_000L,
+    private val now: () -> Long = PeaksCompute.MONOTONIC_MS,
+) {
+    private class Mark(val stamp: PeaksCache.Stamp, val at: Long)
+
+    private val map = object : LinkedHashMap<String, Mark>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Mark>) = size > cap
     }
 
-    @Synchronized fun mark(key: String, stamp: PeaksCache.Stamp) { map[key] = stamp }
+    @Synchronized fun mark(key: String, stamp: PeaksCache.Stamp) { map[key] = Mark(stamp, now()) }
 
-    @Synchronized fun has(key: String, stamp: PeaksCache.Stamp): Boolean = map[key] == stamp
+    @Synchronized fun has(key: String, stamp: PeaksCache.Stamp): Boolean {
+        val m = map[key] ?: return false
+        if (now() - m.at >= ttlMs) {
+            map.remove(key)
+            return false
+        }
+        return m.stamp == stamp
+    }
 }
