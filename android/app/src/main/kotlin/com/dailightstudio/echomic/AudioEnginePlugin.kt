@@ -74,6 +74,23 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
     private var pollTick = 0
     private var debugToneThread: Thread? = null
 
+    // MR transport methods (decoder thread, audio focus, Dart-facing calls): MrController.kt.
+    private val mrNative = object : MrNative {
+        override fun load(fileRate: Int, durationMs: Long) = nativeMrLoad(fileRate, durationMs)
+        override fun unload() = nativeMrUnload()
+        override fun setPlaying(on: Boolean) = nativeMrSetPlaying(on)
+        override fun setVolume(v: Float) = nativeMrSetVolume(v)
+        override fun beginSeek(ms: Long) = nativeMrBeginSeek(ms)
+        override fun freeFrames() = nativeMrFreeFrames()
+        override fun push(buf: ByteBuffer, frames: Int, ch: Int) = nativeMrPush(buf, frames, ch)
+        override fun markEnd() = nativeMrMarkEnd()
+        override fun positionMs() = nativeMrPositionMs()
+        override fun state() = nativeMrState()
+    }
+    private val mr by lazy {
+        MrController(appContext, mrNative, ::nativeIsRunning, ::nativeIsRecording) { eventSink?.success(it) }
+    }
+
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         appContext = binding.applicationContext
         channel = MethodChannel(binding.binaryMessenger, CHANNEL)
@@ -102,6 +119,7 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
         unregisterDeviceCallback()
         eventSink = null
         endSession()
+        mr.shutdown()
     }
 
     override fun onMethodCall(call: MethodCall, result: Result) {
@@ -234,7 +252,7 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
                     result.success(startDebugTone())
                 }
             }
-            else -> result.notImplemented()
+            else -> if (!mr.onMethodCall(call, result)) result.notImplemented()
         }
     }
 
@@ -280,6 +298,7 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
                 if (mrState == 4 && lastMrState != 4) {
                     sink.success(mapOf("type" to "mr", "error" to "unsupportedRate"))
                 }
+                if (mrState != lastMrState) mr.onStateChange(mrState)
                 lastMrState = mrState
                 // 녹음 상태 변화: native stops it on its own (cap, engine stop)
                 val recording = nativeIsRecording()
@@ -352,6 +371,7 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
      */
     private fun endSession(reason: String? = null) {
         nativeStop()
+        mr.onSessionEnd()
         expectedRunning = false
         EchoMicForegroundService.onStopFromNotification = null
         EchoMicForegroundService.onForegroundRefused = null
