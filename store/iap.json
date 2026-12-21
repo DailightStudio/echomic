@@ -8,9 +8,9 @@
       "id": "remove_ads",
       "type": "NON_CONSUMABLE",
       "krw": 3300,
-      "name": "광고 제거",
-      "desc": "한 번 결제로 앱의 모든 광고를 없앱니다.",
-      "review_note": "One-time non-consumable that removes all ads (banner and the ad shown after stopping). Open it from the block icon at the top right of the home screen; Restore Purchases is in the same sheet."
+      "name": "프리미엄",
+      "desc": "한 번 결제로 광고 제거와 추가 에코 기능을 모두 이용합니다.",
+      "review_note": "One-time non-consumable (not a subscription), shown to users as Premium. It removes all ads (banner and the ad shown after stopping) and unlocks three extra echo styles, the echo tone slider, and Add Echo to a File up to 10 minutes (free: first 60 seconds). Open the sheet from the Premium icon at the top right of the home screen, or by tapping a locked style (lock icon) in the style chips. Restore Purchases is in the same sheet. The same sheet has an optional button, shown only to users without Premium, that plays a rewarded video and unlocks the premium features (not ad removal) for 15 minutes; it is temporary and never required."
     }
   ]
 }
