@@ -8,6 +8,7 @@ import 'analytics.dart';
 import 'audio_engine.dart';
 import 'mr_import.dart';
 import 'mr_player.dart';
+import 'waveform.dart';
 
 const String kMrIndexKey = 'mrIndex';
 const String kMrVolumeKey = 'mrVolume';
@@ -256,20 +257,29 @@ class MrController extends ChangeNotifier {
   /// (iOS keeps the MR hidden in release builds until its spike passes).
   static bool available = false;
 
-  MrController({MrLibrary? library, MrPlayer? player, MrImport? importer})
+  MrController(
+      {MrLibrary? library,
+      MrPlayer? player,
+      MrImport? importer,
+      PeaksClient? peaks})
       : library = library ?? MrLibrary(),
         _player = player ?? MrPlayer.instance,
-        _import = importer ?? MrImport.instance;
+        _import = importer ?? MrImport.instance,
+        _peaks = peaks ?? PeaksClient.instance;
 
   final MrLibrary library;
   final MrPlayer _player;
   final MrImport _import;
+  final PeaksClient _peaks;
 
   /// Shown by the owner as a snackbar.
   void Function(String message)? onMessage;
 
   bool supported = false;
   MrItem? loaded;
+
+  /// The loudness outline of [loaded] ([kPeakCount] bytes), null while it computes or when it failed.
+  Uint8List? peaks;
   MrPlayState state = MrPlayState.none;
   int positionMs = 0;
   int durationMs = 0;
@@ -338,6 +348,8 @@ class MrController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    final l = loaded;
+    if (l != null) unawaited(_peaks.cancel(l.file));
     _importSub?.cancel();
     super.dispose();
   }
@@ -421,6 +433,9 @@ class MrController extends ChangeNotifier {
       };
 
   void _clearLoaded() {
+    final l = loaded;
+    if (l != null) unawaited(_peaks.cancel(l.file));
+    peaks = null;
     loaded = null;
     state = MrPlayState.none;
     positionMs = 0;
@@ -437,6 +452,11 @@ class MrController extends ChangeNotifier {
 
   /// [load] without the busy check (a user import loads its own result).
   Future<bool> _load(MrItem item) async {
+    final old = loaded;
+    if (old != null && old.file != item.file) {
+      unawaited(_peaks.cancel(old.file));
+      peaks = null;
+    }
     loading = true;
     notifyListeners();
     try {
@@ -455,11 +475,20 @@ class MrController extends ChangeNotifier {
       durationMs = d > 0 ? d : item.durationMs;
       await _player.setVolume(volume);
       await library.touch(item.file);
+      unawaited(_fetchPeaks(item));
       return true;
     } finally {
       loading = false;
       notifyListeners();
     }
+  }
+
+  /// Asked after the engine loaded the song, so the peaks decoder never races its prebuffer.
+  Future<void> _fetchPeaks(MrItem item) async {
+    final p = await _peaks.forFile(item.file);
+    if (p == null || _disposed || !identical(loaded, item)) return;
+    peaks = p.values;
+    notifyListeners();
   }
 
   Future<void> close() async {
@@ -579,6 +608,7 @@ class MrController extends ChangeNotifier {
   }
 
   Future<void> _deleteFile(MrItem item) async {
+    _peaks.forget(item.file);
     await _import.delete(item.file);
     _pendingNames.remove(_baseName(item.file));
     await _savePending();

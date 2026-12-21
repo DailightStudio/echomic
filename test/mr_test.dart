@@ -10,12 +10,14 @@ import 'package:echomic/mr.dart';
 import 'package:echomic/mr_import.dart';
 import 'package:echomic/mr_player.dart';
 import 'package:echomic/premium.dart';
+import 'package:echomic/waveform.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const _audio = MethodChannel('com.dailightstudio.echomic/audio');
+const _peaksCh = MethodChannel('com.dailightstudio.echomic/peaks');
 const _events = EventChannel('com.dailightstudio.echomic/events');
 const _import = MethodChannel('com.dailightstudio.echomic/mr_import');
 const _importEvents =
@@ -163,6 +165,9 @@ void main() {
   MockStreamHandlerEventSink? importSink;
   late List<MethodCall> audioCalls;
   late List<MethodCall> importCalls;
+  late List<MethodCall> peaksCalls;
+  // The default reply is an error, which gives null peaks like a device without the plugin.
+  late Future<Object?> Function(MethodCall) peaksReply;
   var mrSupported = true;
   var nativeFiles = <MrFile>[];
   final logged = <String, Map<String, Object>>{};
@@ -174,6 +179,7 @@ void main() {
   void installChannels() {
     audioCalls = [];
     importCalls = [];
+    peaksCalls = [];
     engineSink = null;
     importSink = null;
     messenger.setMockMethodCallHandler(_audio, (call) async {
@@ -211,6 +217,10 @@ void main() {
       if (call.method == 'delete') return true;
       return null;
     });
+    messenger.setMockMethodCallHandler(_peaksCh, (call) {
+      peaksCalls.add(call);
+      return peaksReply(call);
+    });
     messenger.setMockMethodCallHandler(_permissions, (call) async {
       if (call.method == 'requestPermissions') {
         return {for (final id in call.arguments as List) id: 1};
@@ -237,6 +247,7 @@ void main() {
   void removeChannels() {
     messenger.setMockMethodCallHandler(_audio, null);
     messenger.setMockMethodCallHandler(_import, null);
+    messenger.setMockMethodCallHandler(_peaksCh, null);
     messenger.setMockMethodCallHandler(_permissions, null);
     messenger.setMockMessageHandler(_wakelock, null);
     messenger.setMockMessageHandler(_ump, null);
@@ -251,6 +262,7 @@ void main() {
     mrLoadReply = () async => {'durationMs': 90000};
     listReply = null;
     importReply = null;
+    peaksReply = (_) async => {'error': 'unreadable'};
     logged.clear();
     Analytics.logTap = (name, params) => logged[name] = params;
     SharedPreferences.setMockInitialValues({'guideShown': true});
@@ -361,6 +373,95 @@ void main() {
         await c.deleteItem(item(c, 'Two'));
         expect(deleted(), ['/mr/a.mp3']);
         expect(prefs.getStringList(kMrPendingDeleteKey), ['b.mp3']);
+        c.dispose();
+      });
+    });
+
+    group('peaks of the loaded song', () {
+      Map<String, Object> reply([int v = 200]) => {
+            'peaks': Uint8List.fromList(List.filled(kPeakCount, v)),
+            'durationMs': 90000,
+            'cached': false,
+          };
+      List<MethodCall> sent(String m) =>
+          peaksCalls.where((c) => c.method == m).toList();
+      Future<void> settle() => Future<void>.delayed(Duration.zero);
+
+      test('are set after a load and cleared (and cancelled) by close',
+          () async {
+        peaksReply = (_) async => reply();
+        final c = MrController(peaks: PeaksClient())..onMessage = (_) {};
+        await c.init();
+        expect(await c.load(_item('a.mp3')), isTrue);
+        await settle();
+        expect(c.peaks, hasLength(kPeakCount));
+        expect(sent('peaks').single.arguments,
+            {'path': '/mr/a.mp3', 'count': kPeakCount});
+
+        await c.close();
+        expect(c.peaks, isNull);
+        expect(sent('cancel').single.arguments, {'key': '/mr/a.mp3'});
+        c.dispose();
+      });
+
+      test('a late reply for a song that was closed is ignored', () async {
+        final slow = Completer<Object?>();
+        peaksReply = (_) => slow.future;
+        final c = MrController(peaks: PeaksClient())..onMessage = (_) {};
+        await c.init();
+        await c.load(_item('a.mp3'));
+        await settle();
+        await c.close();
+        slow.complete(reply());
+        await settle();
+        expect(c.peaks, isNull);
+        c.dispose();
+      });
+
+      test('a late reply for the previous song does not replace the new one',
+          () async {
+        final first = Completer<Object?>();
+        peaksReply = (call) => (call.arguments as Map)['path'] == '/mr/a.mp3'
+            ? first.future
+            : Future.value(reply(7));
+        final c = MrController(peaks: PeaksClient())..onMessage = (_) {};
+        await c.init();
+        await c.load(_item('a.mp3'));
+        await c.load(_item('b.mp3'));
+        await settle();
+        expect(c.peaks!.first, 7);
+        first.complete(reply());
+        await settle();
+        expect(c.peaks!.first, 7);
+        expect(sent('cancel').single.arguments, {'key': '/mr/a.mp3'});
+        c.dispose();
+      });
+
+      test('an error reply leaves no peaks', () async {
+        final c = MrController(peaks: PeaksClient())..onMessage = (_) {};
+        await c.init();
+        expect(await c.load(_item('a.mp3')), isTrue);
+        await settle();
+        expect(c.peaks, isNull);
+        c.dispose();
+      });
+
+      test('a committed delete forgets the memory copy', () async {
+        peaksReply = (_) async => reply();
+        nativeFiles = [_file('a.mp3'), _file('b.mp3', title: 'Other')];
+        final client = PeaksClient();
+        final c = MrController(peaks: client)..onMessage = (_) {};
+        await c.init();
+        final a = c.library.items.firstWhere((i) => i.title == 'Song');
+        await c.load(a);
+        await settle();
+        await c.load(c.library.items.firstWhere((i) => i.title == 'Other'));
+        await settle();
+        expect(sent('peaks'), hasLength(2));
+        await c.deleteItem(a);
+        await c.commitDelete();
+        await client.forFile(a.file);
+        expect(sent('peaks'), hasLength(3), reason: 'asked native again');
         c.dispose();
       });
     });
