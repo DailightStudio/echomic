@@ -9,6 +9,7 @@ class MainActivity : FlutterActivity() {
         flutterEngine.plugins.add(AudioEnginePlugin())
         flutterEngine.plugins.add(MrImportPlugin())
         flutterEngine.plugins.add(FileEchoPlugin())
+        flutterEngine.plugins.add(PeaksPlugin())
     }
 
     // FlutterActivity forwards both the legacy back button AND predictive
