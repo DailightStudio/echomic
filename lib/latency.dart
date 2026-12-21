@@ -58,7 +58,11 @@ class LatencyMemory {
   /// "지연 약 N ms · 빠름" from the live reading, else the remembered one for this
   /// output and mode; null when there is neither.
   String? label(AudioOutput output, double? live, {bool aec = false}) {
-    final ms = usable(live) ? live!.round() : of(output, aec: aec);
-    return ms == null ? null : '지연 약 ${ms}ms · ${grade(ms)}';
+    final v = ms(output, live, aec: aec);
+    return v == null ? null : '지연 약 ${v}ms · ${grade(v)}';
   }
+
+  /// The milliseconds [label] shows: the live reading, else the remembered one.
+  int? ms(AudioOutput output, double? live, {bool aec = false}) =>
+      usable(live) ? live!.round() : of(output, aec: aec);
 }

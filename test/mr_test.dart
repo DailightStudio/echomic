@@ -1170,6 +1170,33 @@ void main() {
         semantics.dispose();
       });
 
+      testWidgets('the countdown caption says how many seconds are left',
+          (tester) async {
+        await startTake(tester);
+        await level(tester, 45);
+        expect(find.text('15초 남음'), findsOneWidget);
+        await level(tester, 59);
+        expect(find.text('1초 남음'), findsOneWidget);
+      });
+
+      testWidgets('the saved card offers Premium after a free-cap stop only',
+          (tester) async {
+        await startTake(tester);
+        await level(tester, 61);
+        await nativeStop(tester, 60400, reason: 'mr_free_cap');
+        expect(find.byKey(const Key('savedPremiumLink')), findsOneWidget);
+      });
+
+      testWidgets('the saved card has no Premium link for an owner',
+          (tester) async {
+        Ads.removed.value = true;
+        await startTake(tester);
+        await level(tester, 61);
+        await nativeStop(tester, 60400, reason: 'mr_free_cap');
+        expect(find.byKey(const Key('savedCard')), findsOneWidget);
+        expect(find.byKey(const Key('savedPremiumLink')), findsNothing);
+      });
+
       testWidgets('voice only (no MR loaded) shows the plain time, aloud too',
           (tester) async {
         final semantics = tester.ensureSemantics();

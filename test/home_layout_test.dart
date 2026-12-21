@@ -146,7 +146,8 @@ void main() {
       await pumpHome(tester, running: true);
       final pill = find.byKey(const Key('micLivePill'));
       expect(pill, findsOneWidget);
-      expect(find.text('마이크 사용 중 · 녹음 버튼을 누를 때만 저장'), findsOneWidget);
+      expect(find.text('마이크 사용 중'), findsOneWidget);
+      expect(find.text('녹음 버튼을 누를 때만 저장됩니다'), findsOneWidget);
       expect(
           find.descendant(
               of: find.byType(SingleChildScrollView), matching: pill),
@@ -351,11 +352,16 @@ void main() {
       expect(find.byIcon(Icons.fiber_manual_record), findsWidgets);
       await emit(tester, {'type': 'record', 'recording': true});
       expect(find.text('0:00'), findsOneWidget);
-      expect(find.text('눌러서 저장'), findsOneWidget);
+      // The record circle's check (the chips' check marks are 16 dp).
+      expect(
+          find.byWidgetPredicate((w) =>
+              w is Icon && w.icon == Icons.check_rounded && w.size == 30),
+          findsOneWidget);
       expect(find.text('녹음'), findsNothing);
       // Only the session button carries a stop square.
       expect(find.byIcon(Icons.stop_rounded), findsOneWidget);
-      expect(find.text('녹음 중 · 이 기기에만 저장'), findsOneWidget);
+      expect(find.text('녹음 중'), findsOneWidget);
+      expect(find.text('이 기기에만 저장됩니다'), findsOneWidget);
     });
 
     testWidgets('a finished take shows a card that leads to share',
@@ -373,7 +379,7 @@ void main() {
       expect(card, findsOneWidget);
       expect(find.text('녹음 저장됨 · 1:23'), findsOneWidget);
       expect(find.byType(SnackBar), findsNothing);
-      expect(find.widgetWithText(FilledButton, '공유'), findsOneWidget);
+      expect(find.byTooltip('공유'), findsOneWidget);
       // The mic is still on, so the list (which would play audio) is not offered.
       expect(find.descendant(of: card, matching: find.byTooltip('녹음 목록')),
           findsNothing);

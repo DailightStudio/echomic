@@ -1197,6 +1197,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               _LiveStage(
                   recording: _recording,
                   status: _status,
+                  output: _output,
+                  latencyMs: _latency.ms(_output, _latencyMs, aec: _speakerAec),
                   latency:
                       _latency.label(_output, _latencyMs, aec: _speakerAec),
                   level: _rmsLevel),
@@ -1221,18 +1223,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       ),
                     if (_running && _routeTip != null)
                       Padding(
-                        padding: const EdgeInsets.fromLTRB(24, 8, 24, 12),
+                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
                         child: Row(
                           key: const Key('speakerEarphoneTip'),
-                          mainAxisAlignment: MainAxisAlignment.center,
                           children: [
-                            Icon(Icons.headphones,
-                                size: 16, color: cs.onSurfaceVariant),
+                            Icon(Icons.info_outline,
+                                size: 14, color: cs.onSurfaceVariant),
                             const SizedBox(width: 6),
-                            Flexible(
+                            Expanded(
                               child: Text(
                                 _routeTip!,
-                                textAlign: TextAlign.center,
+                                textAlign: TextAlign.start,
                                 style: tt.bodySmall
                                     ?.copyWith(color: cs.onSurfaceVariant),
                               ),
@@ -1541,19 +1542,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 onShare: () => _shareRecording(_saved!.path!),
                 onOpenList: _openRecordings,
                 onDismiss: () => setState(() => _saved = null),
-              ),
-            if (_running)
-              _PinnedMix(
-                volume: _masterVolume,
-                echo: _echoFeedback,
-                capNote: _capActive
-                    ? '스피커에서는 에코 반복이 최대 ${(kSpeakerMaxFeedback * 100).round()}%예요'
-                    : null,
-                onVolume: _onVolume,
-                onEcho: _onEchoFeedback,
-                onChangeEnd: () => _savePrefs(),
+                onPremium: () => requirePremium(context, 'mr_rec'),
               ),
             _ControlDeck(
+              header: _running
+                  ? _PinnedMix(
+                      volume: _masterVolume,
+                      echo: _echoFeedback,
+                      capNote: _capActive
+                          ? '스피커에서는 에코 반복이 최대 ${(kSpeakerMaxFeedback * 100).round()}%예요'
+                          : null,
+                      onVolume: _onVolume,
+                      onEcho: _onEchoFeedback,
+                      onChangeEnd: () => _savePrefs(),
+                    )
+                  : null,
               running: _running,
               busy: _busy,
               recording: _recording,
@@ -1651,6 +1654,7 @@ class _SliderTile extends StatelessWidget {
 /// Fixed bottom deck: record (left), start/stop (center), auto-tune pad (right).
 class _ControlDeck extends StatelessWidget {
   const _ControlDeck({
+    this.header,
     required this.running,
     required this.busy,
     required this.recording,
@@ -1664,6 +1668,8 @@ class _ControlDeck extends StatelessWidget {
     required this.onTuneLatchChanged,
   });
 
+  /// Pinned 볼륨/에코 above the buttons while singing.
+  final Widget? header;
   final bool running;
   final bool busy;
   final bool recording;
@@ -1684,7 +1690,9 @@ class _ControlDeck extends StatelessWidget {
     final tt = Theme.of(context).textTheme;
     final muted = cs.onSurfaceVariant.withValues(alpha: 0.7);
     // Every control sits in an 84dp slot so the captions line up.
-    Widget column(Widget control, Widget caption, String? sub) => Column(
+    Widget column(Widget control, Widget caption, String? sub,
+            {Color? subColor}) =>
+        Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             SizedBox(height: 84, child: Center(child: control)),
@@ -1695,10 +1703,20 @@ class _ControlDeck extends StatelessWidget {
                 child: Text(sub,
                     textAlign: TextAlign.center,
                     maxLines: 2,
-                    style: tt.bodySmall?.copyWith(color: muted)),
+                    style: subColor != null
+                        ? tt.bodySmall?.copyWith(
+                            color: subColor, fontWeight: FontWeight.w600)
+                        : tt.bodySmall?.copyWith(color: muted)),
               ),
           ],
         );
+    final recordButton = _RecordButton(
+      enabled: running,
+      recording: recording,
+      seconds: recSeconds,
+      freeCapped: freeCapped,
+      onPressed: onRecord,
+    );
     // Wraps to a second line at large text sizes instead of shrinking.
     Widget label(String text, {bool enabled = true}) => Text(
           text,
@@ -1721,44 +1739,83 @@ class _ControlDeck extends StatelessWidget {
         // is hidden by the divider below anyway.
         border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
       ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Expanded(
-            child: column(
-              _RecordButton(
-                enabled: running,
-                recording: recording,
-                seconds: recSeconds,
-                freeCapped: freeCapped,
-                onPressed: onRecord,
+          if (header != null) ...[
+            header!,
+            const Divider(height: 1, color: kPanelBorder),
+            const SizedBox(height: 12),
+          ],
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: !recording
+                    ? column(
+                        recordButton,
+                        ExcludeSemantics(child: label('녹음', enabled: running)),
+                        running ? null : '시작 후 가능',
+                      )
+                    // The countdown is read per tick; the MR can start mid-take.
+                    : ValueListenableBuilder<int>(
+                        valueListenable: recSeconds,
+                        builder: (context, sec, _) {
+                          final capped = freeCapped();
+                          final left = (kMrFreeRecordSeconds - sec)
+                              .clamp(0, kMrFreeRecordSeconds);
+                          const timeStyle = TextStyle(
+                            fontSize: 15,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          );
+                          return column(
+                            recordButton,
+                            ExcludeSemantics(
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(_m(sec),
+                                      style: timeStyle.copyWith(
+                                          color: kRec,
+                                          fontWeight: FontWeight.w800)),
+                                  if (capped) ...[
+                                    const SizedBox(width: 4),
+                                    Text('/ ${_m(kMrFreeRecordSeconds)}',
+                                        style: timeStyle.copyWith(
+                                            color: cs.onSurface,
+                                            fontWeight: FontWeight.w600)),
+                                  ],
+                                ],
+                              ),
+                            ),
+                            capped ? '$left초 남음' : null,
+                            subColor: kRec,
+                          );
+                        },
+                      ),
               ),
-              ExcludeSemantics(
-                  child: recording
-                      ? label('눌러서 저장')
-                      : label('녹음', enabled: running)),
-              running ? null : '시작 후 가능',
-            ),
-          ),
-          Expanded(
-            child: column(
-              _StartButton(running: running, busy: busy, onPressed: onToggle),
-              ExcludeSemantics(child: label(running ? '끝내기' : '시작')),
-              null,
-            ),
-          ),
-          Expanded(
-            child: column(
-              _TunePad(
-                enabled: running,
-                active: tuneOn,
-                latched: tuneLatched,
-                onPressed: onTunePressed,
-                onLatchChanged: onTuneLatchChanged,
+              Expanded(
+                child: column(
+                  _StartButton(
+                      running: running, busy: busy, onPressed: onToggle),
+                  ExcludeSemantics(child: label(running ? '끝내기' : '시작')),
+                  null,
+                ),
               ),
-              ExcludeSemantics(child: label('오토튠', enabled: running)),
-              tuneLatched ? '고정됨' : '누르는 동안',
-            ),
+              Expanded(
+                child: column(
+                  _TunePad(
+                    enabled: running,
+                    active: tuneOn,
+                    latched: tuneLatched,
+                    onPressed: onTunePressed,
+                    onLatchChanged: onTuneLatchChanged,
+                  ),
+                  ExcludeSemantics(child: label('오토튠', enabled: running)),
+                  tuneLatched ? '고정됨' : '누르는 동안',
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -1766,9 +1823,12 @@ class _ControlDeck extends StatelessWidget {
   }
 }
 
+String _m(int sec) => '${sec ~/ 60}:${(sec % 60).toString().padLeft(2, '0')}';
+
 /// 60dp record circle. Muted while the engine is off; while recording it is
-/// filled, pulsing, and shows the elapsed time instead of a stop square (the
-/// only square on screen is the session's 끝내기, so the two are never alike).
+/// filled, pulsing, and shows a check instead of a stop square (the only
+/// square on screen is the session's 끝내기, so the two are never alike). The
+/// elapsed time sits in the deck caption under it.
 class _RecordButton extends StatefulWidget {
   const _RecordButton({
     required this.enabled,
@@ -1819,9 +1879,6 @@ class _RecordButtonState extends State<_RecordButton>
     super.dispose();
   }
 
-  static String _m(int sec) =>
-      '${sec ~/ 60}:${(sec % 60).toString().padLeft(2, '0')}';
-
   @override
   Widget build(BuildContext context) {
     if (!widget.recording) return _body(context, 0, false);
@@ -1836,27 +1893,8 @@ class _RecordButtonState extends State<_RecordButton>
     final enabled = widget.enabled;
     final recording = widget.recording;
     final dim = !enabled;
-    const timeStyle = TextStyle(
-      color: Colors.white,
-      fontSize: 15,
-      fontWeight: FontWeight.w700,
-      fontFeatures: [FontFeature.tabularFigures()],
-    );
     final Widget icon = recording
-        ? FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(_m(sec), style: timeStyle),
-                // "0:45" over "/ 1:00": the countdown to the free limit.
-                if (capped)
-                  Text('/ ${_m(kMrFreeRecordSeconds)}',
-                      style: timeStyle.copyWith(
-                          fontSize: 11, fontWeight: FontWeight.w600)),
-              ],
-            ),
-          )
+        ? const Icon(Icons.check_rounded, color: Colors.white, size: 30)
         : Icon(Icons.fiber_manual_record,
             color: dim ? kRec.withValues(alpha: 0.5) : kRec, size: 26);
     final left = (kMrFreeRecordSeconds - sec).clamp(0, kMrFreeRecordSeconds);
@@ -1870,38 +1908,67 @@ class _RecordButtonState extends State<_RecordButton>
       hint: enabled ? null : '시작한 뒤 녹음할 수 있습니다',
       excludeSemantics: true,
       onTap: enabled ? widget.onPressed : null,
-      child: AnimatedBuilder(
-        animation: _pulse,
-        builder: (context, child) => Container(
-          width: 60,
-          height: 60,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            boxShadow: recording
-                ? [
-                    BoxShadow(
-                      color: kRec.withValues(alpha: 0.25 + 0.35 * _pulse.value),
-                      blurRadius: 8 + 10 * _pulse.value,
-                    ),
-                  ]
-                : null,
+      child: _ring(
+        capped: capped,
+        sec: sec,
+        child: AnimatedBuilder(
+          animation: _pulse,
+          builder: (context, child) => Container(
+            width: 60,
+            height: 60,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              boxShadow: recording
+                  ? [
+                      BoxShadow(
+                        color:
+                            kRec.withValues(alpha: 0.25 + 0.35 * _pulse.value),
+                        blurRadius: 8 + 10 * _pulse.value,
+                      ),
+                    ]
+                  : null,
+            ),
+            child: child,
           ),
-          child: child,
-        ),
-        child: Material(
-          color: recording ? kRec : Colors.transparent,
-          shape: CircleBorder(
-            side: BorderSide(
-              color: dim ? kRec.withValues(alpha: 0.35) : kRec,
-              width: 2,
+          child: Material(
+            color: recording ? kRec : Colors.transparent,
+            shape: CircleBorder(
+              side: BorderSide(
+                color: dim ? kRec.withValues(alpha: 0.35) : kRec,
+                width: 2,
+              ),
+            ),
+            child: InkWell(
+              customBorder: const CircleBorder(),
+              onTap: enabled ? widget.onPressed : null,
+              child: Center(child: icon),
             ),
           ),
-          child: InkWell(
-            customBorder: const CircleBorder(),
-            onTap: enabled ? widget.onPressed : null,
-            child: Center(child: icon),
-          ),
         ),
+      ),
+    );
+  }
+
+  /// While the free MR limit applies, a progress ring around the circle fills toward it.
+  Widget _ring(
+      {required bool capped, required int sec, required Widget child}) {
+    if (!capped) return child;
+    return SizedBox(
+      width: 72,
+      height: 72,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          SizedBox.expand(
+            child: CircularProgressIndicator(
+              value: (sec / kMrFreeRecordSeconds).clamp(0.0, 1.0),
+              strokeWidth: 3,
+              color: kRec,
+              backgroundColor: kRec.withValues(alpha: 0.2),
+            ),
+          ),
+          child,
+        ],
       ),
     );
   }
@@ -1936,7 +2003,9 @@ class _StartButton extends StatelessWidget {
           // Running: dark disc with a neon ring, so it does not read as a
           // second red record button next to it.
           color: running ? cs.surfaceContainerHighest : null,
-          border: running ? Border.all(color: kNeonB, width: 2) : null,
+          border: running
+              ? Border.all(color: const Color(0xFFB794FF), width: 2)
+              : null,
           gradient: running
               ? null
               : const LinearGradient(
@@ -2110,14 +2179,16 @@ class _TunePad extends StatelessWidget {
   }
 }
 
-/// Input level bar inside the stage header: neon gradient with a soft glow.
+/// Input level in the live card: 40 small segments, lit from the left in the
+/// neon gradient.
 class _LevelMeter extends StatelessWidget {
   const _LevelMeter({required this.level});
   final ValueListenable<double> level; // 0.0~1.0 선형 RMS
 
+  static const int _segments = 40;
+
   @override
   Widget build(BuildContext context) {
-    final track = Colors.white.withValues(alpha: 0.12);
     return ValueListenableBuilder<double>(
       valueListenable: level,
       builder: (context, level, _) {
@@ -2125,34 +2196,26 @@ class _LevelMeter extends StatelessWidget {
         final db =
             level > 0 ? (20 * (log(level) / log(10))).clamp(-60.0, 0.0) : -60.0;
         final fraction = ((db + 60) / 60).clamp(0.0, 1.0); // 0~1
+        final lit = (fraction * _segments).round();
         return Semantics(
           label: '입력 소리',
           value: '${(fraction * 100).round()}%',
-          child: Container(
-            height: 6,
-            decoration: BoxDecoration(
-              color: track,
-              borderRadius: BorderRadius.circular(3),
-            ),
-            alignment: Alignment.centerLeft,
-            child: FractionallySizedBox(
-              widthFactor: fraction,
-              heightFactor: 1,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(3),
-                  gradient: const LinearGradient(colors: [kNeonA, kNeonB]),
-                  boxShadow: level > 0
-                      ? [
-                          BoxShadow(
-                            color: kNeonB.withValues(alpha: 0.4),
-                            blurRadius: 12,
-                          ),
-                        ]
-                      : null,
+          excludeSemantics: true,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              for (int i = 0; i < _segments; i++)
+                Container(
+                  width: 3,
+                  height: 10,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(1.5),
+                    color: i < lit
+                        ? Color.lerp(kNeonA, kNeonB, i / (_segments - 1))
+                        : kTrackOff,
+                  ),
                 ),
-              ),
-            ),
+            ],
           ),
         );
       },
@@ -2239,111 +2302,118 @@ class _StageHeader extends StatelessWidget {
   }
 }
 
-/// The stage while the mic is live: about 88dp instead of the 150dp photo, so
-/// the effects and the deck stay on screen. Pinned above the scroll view.
+/// The live card while the mic is live: eyebrow, route + latency, level meter.
+/// Pinned above the scroll view so the effects and the deck stay on screen.
 class _LiveStage extends StatelessWidget {
   const _LiveStage({
     required this.recording,
     required this.status,
+    required this.output,
+    required this.latencyMs,
     required this.latency,
     required this.level,
   });
 
   final bool recording;
   final String status;
+  final AudioOutput output;
+  final int? latencyMs;
   final String? latency;
   final ValueListenable<double> level;
 
+  IconData get _deviceIcon => switch (output) {
+        AudioOutput.wired => Icons.headphones_rounded,
+        AudioOutput.bluetooth => Icons.bluetooth_rounded,
+        AudioOutput.speaker => Icons.speaker_rounded,
+        AudioOutput.other => Icons.graphic_eq_rounded,
+      };
+
+  /// Under 60 ms is not noticed, over 120 ms is (same grading as [LatencyMemory.grade]).
+  Widget _latencyPill(BuildContext context) {
+    final ms = latencyMs;
+    final Color fill;
+    final Color? line;
+    final Color text;
+    if (ms == null || ms < 60) {
+      fill = kFastFill;
+      line = null;
+      text = kTune;
+    } else if (ms < 120) {
+      fill = Colors.transparent;
+      line = kNeutralLine;
+      text = const Color(0xFFC9A8FF);
+    } else {
+      fill = kSlowFill;
+      line = null;
+      text = kPremium;
+    }
+    return Container(
+      key: const Key('latencyPill'),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: fill,
+        border: line == null ? null : Border.all(color: line),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.timer_outlined, size: 14, color: text),
+          const SizedBox(width: 4),
+          Text(
+            latency!,
+            key: const Key('latencyChip'),
+            style: TextStyle(
+                color: text, fontSize: 12, fontWeight: FontWeight.w700),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Container(
+    final cs = Theme.of(context).colorScheme;
+    return Panel(
       key: const Key('liveStage'),
-      width: double.infinity,
-      color: Theme.of(context).colorScheme.surfaceContainer,
-      child: Stack(
+      margin: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const Positioned.fill(child: _StageGlow()),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(24, 8, 24, 10),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Center(child: _MicLivePill(recording: recording)),
-                const SizedBox(height: 4),
-                Text(
+          _MicLivePill(recording: recording),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Icon(_deviceIcon, size: 22, color: cs.onSurface),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
                   status,
-                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: Theme.of(context)
                       .textTheme
                       .titleMedium
-                      ?.copyWith(fontWeight: FontWeight.w600),
+                      ?.copyWith(fontWeight: FontWeight.w700),
                 ),
-                if (latency != null)
-                  Text(
-                    latency!,
-                    key: const Key('latencyChip'),
-                    textAlign: TextAlign.center,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: Theme.of(context).colorScheme.onSurfaceVariant),
-                  ),
-                const SizedBox(height: 8),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  child: _LevelMeter(level: level),
-                ),
+              ),
+              if (latency != null) ...[
+                const SizedBox(width: 8),
+                _latencyPill(context),
               ],
-            ),
+            ],
           ),
+          const SizedBox(height: 8),
+          _LevelMeter(level: level),
         ],
       ),
     );
   }
 }
 
-/// Soft neon ring pulsing behind the mic while live. Only exists while
-/// running, so no ticker runs when idle.
-class _StageGlow extends StatefulWidget {
-  const _StageGlow();
-
-  @override
-  State<_StageGlow> createState() => _StageGlowState();
-}
-
-class _StageGlowState extends State<_StageGlow>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _pulse = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 1600),
-  )..repeat(reverse: true);
-
-  @override
-  void dispose() {
-    _pulse.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return IgnorePointer(
-      child: FadeTransition(
-        opacity: Tween<double>(begin: 0.15, end: 0.45).animate(_pulse),
-        child: const DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: RadialGradient(
-              center: Alignment(0, -0.2),
-              radius: 0.6,
-              colors: [Color(0x00000000), Color(0x669B5CFF), Color(0x00000000)],
-              stops: [0.35, 0.6, 1],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// "마이크 사용 중" pill, on for the whole time the microphone is capturing
+/// "마이크 사용 중" row, on for the whole time the microphone is capturing
 /// (App Store guideline 2.5.14: recording must be clearly indicated). It also
 /// says whether anything is being saved.
 class _MicLivePill extends StatefulWidget {
@@ -2383,41 +2453,39 @@ class _MicLivePillState extends State<_MicLivePill>
 
   @override
   Widget build(BuildContext context) {
-    final detail =
-        widget.recording ? '녹음 중 · 이 기기에만 저장' : '마이크 사용 중 · 녹음 버튼을 누를 때만 저장';
+    final rec = widget.recording;
     return Semantics(
       liveRegion: true,
-      label: widget.recording
+      label: rec
           ? '마이크 사용 중. 녹음 중이며 이 기기에만 저장됩니다.'
           : '마이크 사용 중. 녹음 버튼을 누를 때만 저장합니다.',
       excludeSemantics: true,
-      child: Container(
+      child: Row(
         key: const Key('micLivePill'),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-        decoration: BoxDecoration(
-          color: kLive.withValues(alpha: 0.18),
-          border: Border.all(color: kLive),
-          borderRadius: BorderRadius.circular(14),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
+        children: [
+          if (rec)
             FadeTransition(
               opacity: Tween<double>(begin: 0.35, end: 1).animate(_pulse),
               child:
-                  const Icon(Icons.fiber_manual_record, color: kLive, size: 14),
+                  const Icon(Icons.fiber_manual_record, color: kLive, size: 6),
+            )
+          else
+            const Icon(Icons.mic_none_rounded, color: kTune, size: 14),
+          const SizedBox(width: 6),
+          Text(rec ? '녹음 중' : '마이크 사용 중',
+              style: TextStyle(
+                  color: rec ? kRec : kTune,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700)),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              rec ? '이 기기에만 저장됩니다' : '녹음 버튼을 누를 때만 저장됩니다',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant),
             ),
-            const SizedBox(width: 6),
-            Flexible(
-              child: Text(detail,
-                  style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      height: 1.3)),
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -2472,6 +2540,7 @@ class _SavedCard extends StatelessWidget {
     required this.onShare,
     required this.onOpenList,
     required this.onDismiss,
+    required this.onPremium,
   });
 
   final _SavedTake take;
@@ -2479,66 +2548,76 @@ class _SavedCard extends StatelessWidget {
   final VoidCallback onShare;
   final VoidCallback onOpenList;
   final VoidCallback onDismiss;
+  final VoidCallback onPremium;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final time = take.durationMs > 0 ? ' · ${_clock(take.durationMs)}' : '';
-    return Card(
+    return Panel(
       key: const Key('savedCard'),
       margin: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 4, 0, 4),
-        child: Row(
-          children: [
-            const Icon(Icons.check_circle_rounded, color: kTune, size: 22),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(take.failure != null ? '녹음 일부 저장됨$time' : '녹음 저장됨$time',
-                      style:
-                          tt.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
-                  Text(
-                      take.failure == 'no_space'
-                          ? '저장 공간이 부족해 중단됐어요'
-                          : take.failure != null
-                              ? '오류로 중단됐어요'
-                              : switch (take.reason) {
-                                  'cap' => '최대 시간에 도달해 저장했어요',
-                                  kMrFreeCapReason => kMrFreeCapMessage,
-                                  _kLowSpaceReason => kLowSpaceMessage,
-                                  _ => '이 기기에만 저장됐어요',
-                                },
-                      style:
-                          tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
-                ],
+      padding: const EdgeInsets.fromLTRB(16, 4, 4, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.check_circle_outline_rounded,
+                  color: kTune, size: 22),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                    take.failure != null ? '녹음 일부 저장됨$time' : '녹음 저장됨$time',
+                    style:
+                        tt.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
               ),
-            ),
-            if (take.path != null)
-              FilledButton.tonalIcon(
-                onPressed: onShare,
-                icon: const Icon(Icons.ios_share_rounded, size: 18),
-                label: const Text('공유'),
-                style: FilledButton.styleFrom(
-                    minimumSize: const Size(48, 48),
-                    padding: const EdgeInsets.symmetric(horizontal: 12)),
-              ),
-            if (!running)
+              if (take.path != null)
+                IconButton(
+                  icon: const Icon(Icons.ios_share_rounded),
+                  tooltip: '공유',
+                  onPressed: onShare,
+                ),
+              if (!running)
+                IconButton(
+                  icon: const Icon(Icons.queue_music_rounded),
+                  tooltip: '녹음 목록',
+                  onPressed: onOpenList,
+                ),
               IconButton(
-                icon: const Icon(Icons.library_music),
-                tooltip: '녹음 목록',
-                onPressed: onOpenList,
+                icon: const Icon(Icons.close_rounded),
+                tooltip: '닫기',
+                onPressed: onDismiss,
               ),
-            IconButton(
-              icon: const Icon(Icons.close_rounded),
-              tooltip: '닫기',
-              onPressed: onDismiss,
+            ],
+          ),
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: Text(
+                take.failure == 'no_space'
+                    ? '저장 공간이 부족해 중단됐어요'
+                    : take.failure != null
+                        ? '오류로 중단됐어요'
+                        : switch (take.reason) {
+                            'cap' => '최대 시간에 도달해 저장했어요',
+                            kMrFreeCapReason => kMrFreeCapMessage,
+                            _kLowSpaceReason => kLowSpaceMessage,
+                            _ => '이 기기에만 저장됐어요',
+                          },
+                style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+          ),
+          if (take.reason == kMrFreeCapReason && !Premium.entitled)
+            TextButton.icon(
+              key: const Key('savedPremiumLink'),
+              onPressed: onPremium,
+              icon:
+                  const Icon(Icons.workspace_premium_outlined, color: kPremium),
+              label: const Text('프리미엄으로 더 길게 녹음하기',
+                  style:
+                      TextStyle(color: kPremium, fontWeight: FontWeight.w700)),
             ),
-          ],
-        ),
+        ],
       ),
     );
   }
@@ -2583,6 +2662,14 @@ class _PinnedMix extends StatelessWidget {
               ),
             ),
           ),
+          SizedBox(
+            width: 44,
+            child: Text('${(value * 100).round()}%',
+                textAlign: TextAlign.end,
+                style: tt.labelLarge?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: const Color(0xFFC9A8FF))),
+          ),
         ],
       ),
     );
@@ -2593,8 +2680,8 @@ class _PinnedMix extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     return Container(
       key: const Key('pinnedMix'),
-      color: cs.surfaceContainer,
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+      color: Colors.transparent,
+      padding: const EdgeInsets.only(top: 0),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
