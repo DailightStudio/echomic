@@ -20,6 +20,7 @@ import 'pitch_panel.dart';
 import 'pitch_score.dart';
 import 'premium.dart';
 import 'premium_sheet.dart';
+import 'premium_widgets.dart';
 import 'purchases.dart';
 import 'recordings_screen.dart';
 import 'reminder.dart';
@@ -72,8 +73,6 @@ const double kSpeakerMaxFeedback = 0.35;
 double effectiveFeedback(double fb, bool speakerMode) =>
     speakerMode ? min(fb, kSpeakerMaxFeedback) : fb;
 
-const String _kSpeakerHint = '스피커로 쓰면 스피커 모드가 자동으로 켜져 하울링을 줄입니다. 이어폰을 쓰면 더 또렷합니다.';
-
 const String _kGuideShownKey = 'guideShown';
 const String _kPitchViewKey = 'pitchView';
 const String _kPitchBestKey = 'pitchBest';
@@ -89,7 +88,6 @@ String _signedDb(double db) {
 
 const String _kStartFailed =
     '마이크를 시작하지 못했습니다. 마이크를 쓰는 다른 앱을 닫고 다시 시작해 주세요.';
-const int _kHeadsetHintSessions = 3;
 const String _kBackgroundHint = '앱 화면을 연 채로 시작을 눌러 주세요.';
 const String _kRestartHint = '오디오 상태를 받지 못했습니다. 앱을 닫았다가 다시 열어 주세요.';
 
@@ -126,11 +124,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // Elapsed recording seconds; ticked from the 50 ms level event so only the
   // record button label rebuilds.
   final ValueNotifier<int> _recSeconds = ValueNotifier(0);
+  // The take that was just saved, offered for sharing until dismissed.
+  _SavedTake? _saved;
   // Short state for the stage header; _hint carries the sentence that says
   // what to do, below it, where it can wrap at any font size.
   String _status = '대기 중';
   String? _hint;
-  int _startCount = 0; // sessions started so far, for the one-time headset hint
 
   bool _boostEnabled = false;
   double _gain = _kDefaultGain;
@@ -198,6 +197,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             }
           } else if (type == 'record') {
             final rec = event['recording'] as bool? ?? false;
+            _SavedTake? saved;
             if (!rec && _recording) {
               final reason = event['reason'] as String? ?? 'unknown';
               final path = event['path'] as String?;
@@ -206,23 +206,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               if (path != null && reason != 'engine' && durationMs >= 10000) {
                 Engagement.recordingSaved();
               }
-              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                content: Text(reason == 'cap'
-                    ? '최대 녹음 시간에 도달하여 녹음을 저장했습니다.'
-                    : '녹음을 저장했습니다.'),
-                duration: const Duration(seconds: 8),
-                action: path == null
-                    ? null
-                    : SnackBarAction(
-                        label: '공유',
-                        onPressed: () => _shareRecording(path),
-                      ),
-              ));
+              saved = _SavedTake(path, durationMs, capped: reason == 'cap');
             }
             if (rec && !_recording) _recStart = DateTime.now();
             if (!rec) _recStart = null;
             _recSeconds.value = 0;
-            setState(() => _recording = rec);
+            setState(() {
+              _recording = rec;
+              if (rec) _saved = null; // a new take replaces the old card
+              if (saved != null) _saved = saved;
+            });
           } else if (type == 'route') {
             _routeEvents++;
             _applyRoute(RouteInfo.fromMap(event));
@@ -332,11 +325,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     super.dispose();
   }
 
-  String _runningStatus() {
-    final ms = _latencyMs;
-    final mode = _speakerAec ? '스피커 모드 · ' : '';
-    return ms == null ? '$mode실행 중' : '$mode실행 중 · 지연 약 ${ms.round()}ms';
-  }
+  // What to do, and where the sound goes. The latency lives under 고급 설정.
+  String _runningStatus() => switch (_output) {
+        AudioOutput.speaker => '노래하세요 · 스피커',
+        AudioOutput.bluetooth => '노래하세요 · 블루투스',
+        AudioOutput.wired => '노래하세요 · 이어폰',
+        AudioOutput.other => '노래하세요',
+      };
 
   void _applyRoute(RouteInfo info) {
     if (!mounted) return;
@@ -353,6 +348,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _sendFeedback();
     }
   }
+
+  // The one place route advice is given while singing (no snackbars).
+  String? get _routeTip => switch (_output) {
+        AudioOutput.speaker => '이어폰을 연결하면 하울링 없이 더 크게 들을 수 있어요',
+        AudioOutput.bluetooth => '블루투스는 목소리가 조금 늦게 들려요. 유선 이어폰이 가장 또렷해요',
+        _ => null,
+      };
 
   // Capped whenever the sound comes out of the phone speaker, whether or not
   // speaker mode (AEC) is on: the loop gain is what howls.
@@ -417,21 +419,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
   }
 
-  // Speaker: howl risk. Bluetooth: the ear hears itself late. Wired: nothing to say.
-  void _showRouteHint() {
-    final text = switch (_output) {
-      AudioOutput.speaker => _speakerAec
-          ? '스피커 모드: 하울링을 자동으로 줄입니다. 이어폰을 쓰면 더 또렷합니다.'
-          : '스피커로 쓰면 하울링이 생길 수 있습니다. 이어폰을 권장합니다.',
-      AudioOutput.bluetooth => '블루투스 이어폰은 목소리가 늦게 들릴 수 있습니다. 유선 이어폰을 권장합니다.',
-      _ => null,
-    };
-    if (text == null || !mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(text), duration: const Duration(seconds: 3)),
-    );
-  }
-
   // Shown once, on the first launch: how to actually sing with the app.
   Future<void> _showFirstRunGuide(SharedPreferences p) async {
     if (p.getBool(_kGuideShownKey) ?? false) return;
@@ -445,9 +432,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           '1. 유선 이어폰을 꽂으세요.\n'
           '2. 시작을 누르고 마이크 권한을 허용하세요.\n'
           '3. 유튜브나 멜론으로 MR을 틀고 노래하세요.\n\n'
-          '다른 앱으로 넘어가도 목소리는 계속 나옵니다. '
-          '스피커로 쓰면 스피커 모드가 자동으로 켜져 하울링을 줄입니다. '
-          '이어폰을 쓰면 더 또렷합니다.',
+          '다른 앱으로 넘어가도 목소리는 계속 나옵니다.',
         ),
         actions: [
           TextButton(
@@ -466,7 +451,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     var fellBack = false;
     setState(() {
       _reminderEnabled = reminderEnabled;
-      _startCount = p.getInt('startCount') ?? 0;
       _boostEnabled = p.getBool('boost') ?? _kDefaultBoost;
       _gain = (p.getDouble('gain') ?? _kDefaultGain).clamp(1.0, 4.0);
       _echoDelayMs = p.getDouble('echoDelayMs') ?? _kDefaultPreset.delayMs;
@@ -498,7 +482,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _savePrefs() async {
     final p = await SharedPreferences.getInstance();
-    await p.setInt('startCount', _startCount);
     await p.setBool('boost', _boostEnabled);
     await p.setDouble('gain', _gain);
     await p.setDouble('echoDelayMs', _echoDelayMs);
@@ -533,23 +516,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   // A premium chip applies only once the gate says yes.
   Future<void> _onPresetTap(_Preset preset) async {
-    if (preset.premium && !await _premiumOk('style')) return;
+    if (preset.premium && !await _premiumOk('style', label: preset.name)) return;
     if (mounted) _applyPreset(preset);
   }
 
-  // requirePremium refuses while the mic runs (a sheet or ad must not cover a
-  // live session), so say why nothing opened instead of failing silently.
-  Future<bool> _premiumOk(String feature) async {
-    final wasRunning = _running;
-    final ok = await requirePremium(context, feature);
-    if (!ok && wasRunning && mounted) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(const SnackBar(
-            content: Text('프리미엄 기능은 마이크를 끈 뒤에 열 수 있어요.')));
-    }
-    return ok && mounted;
-  }
+  // The sheet opens during a session too (to read and to buy); only its
+  // rewarded ad waits for the mic to stop.
+  Future<bool> _premiumOk(String feature, {String? label}) async =>
+      await requirePremium(context, feature, label: label) && mounted;
 
   Future<void> _onToneLockedTap() async {
     if (await _premiumOk('tone') && mounted) {
@@ -557,6 +531,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       setState(() {});
     }
   }
+
+  void _onEchoFeedback(double v) {
+    setState(() => _echoFeedback = v);
+    _sendParam('echoFeedback', _sendFeedback);
+  }
+
+  void _onVolume(double v) {
+    setState(() => _masterVolume = v);
+    _sendParam('master', () => _engine.setMasterVolume(v));
+  }
+
+  // Only worth saying when the slider asks for more than the speaker allows.
+  bool get _capActive =>
+      _onSpeaker &&
+      (_echoFeedback * 100).round() > (kSpeakerMaxFeedback * 100).round();
 
   bool _isPresetActive(_Preset p) =>
       _echoDelayMs == p.delayMs &&
@@ -621,17 +610,25 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
+  // Confirmation tick; a device or test host without a vibrator is not an error.
+  void _haptic() => HapticFeedback.mediumImpact().catchError((Object _) {});
+
+  void _openRecordings() => Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => const RecordingsScreen()));
+
   Future<void> _toggleRecording() async {
     // The native side reports start/stop through the 'record' event; the
     // UI follows that event rather than these calls.
     try {
       if (_recording) {
+        _haptic();
         await _engine.stopRecording();
         return;
       }
       final result = await _engine.startRecording();
       if (!mounted) return;
       if (result == RecordStart.ok) {
+        _haptic();
         Analytics.recordStart();
       } else {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -785,19 +782,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         // Android stops showing the dialog by itself after two denials.
         if (Platform.isAndroid) await Permission.notification.request();
 
-        // Headset advice for the first few sessions only: after that it is
-        // noise at the moment the user wants to sing.
-        if (mounted && _startCount < _kHeadsetHintSessions) {
-          _startCount++;
-          _savePrefs();
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(_kSpeakerHint),
-              duration: Duration(seconds: 3),
-            ),
-          );
-        }
-
         await _engine.setBoost(_boostEnabled);
         await _engine.setGain(_gain);
         await _engine.setEchoDelay(_echoDelayMs);
@@ -823,7 +807,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           if (!mounted || session == null) return;
           Analytics.echoStart(session.output, session.speakerAec);
           _scheduleLatencySample();
-          _showRouteHint();
           _setPitchMonitor(_pitchView);
         } else {
           Analytics.startFailed('engine');
@@ -865,32 +848,32 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         title: const Text('에코마이크'),
         centerTitle: true,
         actions: [
-          PremiumAction(enabled: !_running),
+          // Reading and buying are fine mid-song; only the ad waits (sheet).
+          const PremiumAction(enabled: true),
           IconButton(
             icon: const Icon(Icons.library_music),
             tooltip: '녹음 목록',
-            onPressed: _running
-                ? null
-                : () => Navigator.of(context).push(MaterialPageRoute<void>(
-                      builder: (_) => const RecordingsScreen(),
-                    )),
+            onPressed: _running ? null : _openRecordings,
           ),
         ],
       ),
       body: SafeArea(
         child: Column(
           children: [
-            // App Review 2.5.14: a clear, always-on indicator while the mic is live.
-            // It cannot be turned off and stays visible for the whole session.
-            if (_running) _MicLiveBanner(recording: _recording),
+            // App Review 2.5.14: a clear, always-on indicator while the mic is
+            // live. The compact stage holds the "마이크 사용 중" pill and sits
+            // outside the scroll view, so it stays visible for the whole session.
+            if (_running)
+              _LiveStage(
+                  recording: _recording, status: _status, level: _rmsLevel),
             Expanded(
               child: SingleChildScrollView(
                 padding: const EdgeInsets.only(bottom: 16),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    _StageHeader(
-                        running: _running, status: _status, level: _rmsLevel),
+                    if (!_running)
+                      _StageHeader(status: _status, level: _rmsLevel),
                     if (_hint != null)
                       Padding(
                         padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
@@ -900,9 +883,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           style: tt.bodyMedium?.copyWith(color: cs.error),
                         ),
                       ),
-                    if (_running && _output == AudioOutput.speaker)
+                    if (_running && _routeTip != null)
                       Padding(
-                        padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
+                        padding: const EdgeInsets.fromLTRB(24, 8, 24, 12),
                         child: Row(
                           key: const Key('speakerEarphoneTip'),
                           mainAxisAlignment: MainAxisAlignment.center,
@@ -912,7 +895,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             const SizedBox(width: 6),
                             Flexible(
                               child: Text(
-                                '이어폰을 연결하면 하울링 없이 더 크게 들을 수 있어요',
+                                _routeTip!,
                                 textAlign: TextAlign.center,
                                 style: tt.bodySmall
                                     ?.copyWith(color: cs.onSurfaceVariant),
@@ -946,20 +929,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               runSpacing: 6,
                               children: [
                                 for (final preset in _kPresets)
-                                  ChoiceChip(
-                                    showCheckmark: false,
-                                    visualDensity: VisualDensity.compact,
-                                    padding:
-                                        const EdgeInsets.symmetric(horizontal: 6),
-                                    labelPadding:
-                                        const EdgeInsets.only(left: 2, right: 4),
-                                    avatar: preset.premium && !Premium.entitled
-                                        ? const Icon(Icons.lock_outline,
-                                            size: 14)
-                                        : null,
-                                    label: Text(preset.name),
+                                  PremiumChip(
+                                    label: preset.name,
+                                    premium: preset.premium,
+                                    locked: preset.premium && !Premium.entitled,
                                     selected: _isPresetActive(preset),
-                                    onSelected: (_) => _onPresetTap(preset),
+                                    onSelected: () => _onPresetTap(preset),
                                   ),
                               ],
                             ),
@@ -977,22 +952,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               },
                               onChangeEnd: (_) => _savePrefs(),
                             ),
-                            _SliderTile(
-                              label: '에코 반복',
-                              value: _echoFeedback,
-                              min: 0.0,
-                              max: 0.8,
-                              valueLabel: _onSpeaker &&
-                                      (_echoFeedback * 100).round() >
-                                          (kSpeakerMaxFeedback * 100).round()
-                                  ? '${(_echoFeedback * 100).round()}% (스피커 모드 최대 ${(kSpeakerMaxFeedback * 100).round()}%)'
-                                  : '${(_echoFeedback * 100).round()}%',
-                              onChanged: (v) {
-                                setState(() => _echoFeedback = v);
-                                _sendParam('echoFeedback', _sendFeedback);
-                              },
-                              onChangeEnd: (_) => _savePrefs(),
-                            ),
+                            // While singing, 에코 반복 and 볼륨 live in the pinned
+                            // row above the deck instead.
+                            if (!_running)
+                              _SliderTile(
+                                label: '에코 반복',
+                                value: _echoFeedback,
+                                min: 0.0,
+                                max: 0.8,
+                                valueLabel: '${(_echoFeedback * 100).round()}%',
+                                onChanged: _onEchoFeedback,
+                                onChangeEnd: (_) => _savePrefs(),
+                              ),
                             _SliderTile(
                               label: '리버브',
                               value: _reverbMix,
@@ -1006,38 +977,40 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               },
                               onChangeEnd: (_) => _savePrefs(),
                             ),
-                            _SliderTile(
-                              label: '에코 음색',
-                              value: _echoTone,
-                              min: 0.0,
-                              max: 1.0,
-                              valueLabel: _echoTone == 0
-                                  ? '밝게'
-                                  : '${(_echoTone * 100).round()}%',
-                              locked: !Premium.entitled,
-                              onLockedTap: _onToneLockedTap,
-                              onChanged: Premium.entitled
-                                  ? (v) {
-                                      setState(() => _echoTone = v);
-                                      _sendParam('echoTone',
-                                          () => _engine.setEchoTone(v));
-                                    }
-                                  : null,
-                              onChangeEnd: (_) => _savePrefs(),
-                            ),
-                            _SliderTile(
-                              label: '볼륨',
-                              value: _masterVolume,
-                              min: 0.0,
-                              max: 1.0,
-                              valueLabel: '${(_masterVolume * 100).round()}%',
-                              onChanged: (v) {
-                                setState(() => _masterVolume = v);
-                                _sendParam(
-                                    'master', () => _engine.setMasterVolume(v));
-                              },
-                              onChangeEnd: (_) => _savePrefs(),
-                            ),
+                            if (Premium.entitled)
+                              _SliderTile(
+                                label: '에코 음색',
+                                value: _echoTone,
+                                min: 0.0,
+                                max: 1.0,
+                                valueLabel: _echoTone == 0
+                                    ? '밝게'
+                                    : '${(_echoTone * 100).round()}%',
+                                onChanged: (v) {
+                                  setState(() => _echoTone = v);
+                                  _sendParam('echoTone',
+                                      () => _engine.setEchoTone(v));
+                                },
+                                onChangeEnd: (_) => _savePrefs(),
+                              )
+                            else
+                              LockedSlider(
+                                label: '에코 음색',
+                                value: _echoTone,
+                                min: 0.0,
+                                max: 1.0,
+                                onTap: _onToneLockedTap,
+                              ),
+                            if (!_running)
+                              _SliderTile(
+                                label: '볼륨',
+                                value: _masterVolume,
+                                min: 0.0,
+                                max: 1.0,
+                                valueLabel: '${(_masterVolume * 100).round()}%',
+                                onChanged: _onVolume,
+                                onChangeEnd: (_) => _savePrefs(),
+                              ),
                           ],
                         ),
                       ),
@@ -1057,6 +1030,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             const EdgeInsets.fromLTRB(16, 0, 16, 8),
                         maintainState: true,
                         children: [
+                          if (_running && _latencyMs != null)
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              child: Padding(
+                                padding: const EdgeInsets.only(bottom: 4),
+                                child: Text('지연 약 ${_latencyMs!.round()}ms',
+                                    style: tt.bodySmall
+                                        ?.copyWith(color: cs.onSurfaceVariant)),
+                              ),
+                            ),
                           SwitchListTile(
                             title: const Text('증폭'),
                             subtitle: Text(_boostEnabled
@@ -1186,6 +1169,25 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 ),
               ),
             ),
+            if (_saved != null)
+              _SavedCard(
+                take: _saved!,
+                running: _running,
+                onShare: () => _shareRecording(_saved!.path!),
+                onOpenList: _openRecordings,
+                onDismiss: () => setState(() => _saved = null),
+              ),
+            if (_running)
+              _PinnedMix(
+                volume: _masterVolume,
+                echo: _echoFeedback,
+                capNote: _capActive
+                    ? '스피커에서는 에코 반복이 최대 ${(kSpeakerMaxFeedback * 100).round()}%예요'
+                    : null,
+                onVolume: _onVolume,
+                onEcho: _onEchoFeedback,
+                onChangeEnd: () => _savePrefs(),
+              ),
             _ControlDeck(
               running: _running,
               busy: _busy,
@@ -1219,8 +1221,6 @@ class _SliderTile extends StatelessWidget {
     required this.valueLabel,
     required this.onChanged,
     this.onChangeEnd,
-    this.locked = false,
-    this.onLockedTap,
   });
 
   final String label;
@@ -1230,15 +1230,13 @@ class _SliderTile extends StatelessWidget {
   final String valueLabel;
   final ValueChanged<double>? onChanged; // null = disabled
   final ValueChanged<double>? onChangeEnd; // nullable
-  final bool locked; // premium feature without entitlement
-  final VoidCallback? onLockedTap;
 
   @override
   Widget build(BuildContext context) {
     final tt = Theme.of(context).textTheme;
     final enabled = onChanged != null;
     // ~64dp: label/value row, then the slider with trimmed vertical padding.
-    final tile = Padding(
+    return Padding(
       padding: const EdgeInsets.only(top: 6),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1246,11 +1244,6 @@ class _SliderTile extends StatelessWidget {
           Row(
             children: [
               Expanded(child: Text(label, style: tt.bodyMedium)),
-              if (locked) ...[
-                Icon(Icons.lock_outline,
-                    size: 14, color: Theme.of(context).disabledColor),
-                const SizedBox(width: 4),
-              ],
               Text(
                 valueLabel,
                 style: tt.labelLarge?.copyWith(
@@ -1279,11 +1272,6 @@ class _SliderTile extends StatelessWidget {
         ],
       ),
     );
-    // A disabled Slider passes taps through, so the lock can catch them.
-    return locked
-        ? GestureDetector(
-            behavior: HitTestBehavior.opaque, onTap: onLockedTap, child: tile)
-        : tile;
   }
 }
 
@@ -1364,23 +1352,20 @@ class _ControlDeck extends StatelessWidget {
               _RecordButton(
                 enabled: running,
                 recording: recording,
+                seconds: recSeconds,
                 onPressed: onRecord,
               ),
-              recording
-                  ? ValueListenableBuilder<int>(
-                      valueListenable: recSeconds,
-                      builder: (_, sec, __) =>
-                          label('${(sec ~/ 60).toString().padLeft(2, '0')}:'
-                              '${(sec % 60).toString().padLeft(2, '0')}'),
-                    )
-                  : ExcludeSemantics(child: label('녹음', enabled: running)),
+              ExcludeSemantics(
+                  child: recording
+                      ? label('눌러서 저장')
+                      : label('녹음', enabled: running)),
               running ? null : '시작 후 가능',
             ),
           ),
           Expanded(
             child: column(
               _StartButton(running: running, busy: busy, onPressed: onToggle),
-              ExcludeSemantics(child: label(running ? '정지' : '시작')),
+              ExcludeSemantics(child: label(running ? '끝내기' : '시작')),
               null,
             ),
           ),
@@ -1403,17 +1388,20 @@ class _ControlDeck extends StatelessWidget {
   }
 }
 
-/// 60dp record circle. Muted while the engine is off; filled and pulsing
-/// while recording.
+/// 60dp record circle. Muted while the engine is off; while recording it is
+/// filled, pulsing, and shows the elapsed time instead of a stop square (the
+/// only square on screen is the session's 끝내기, so the two are never alike).
 class _RecordButton extends StatefulWidget {
   const _RecordButton({
     required this.enabled,
     required this.recording,
+    required this.seconds,
     required this.onPressed,
   });
 
   final bool enabled;
   final bool recording;
+  final ValueListenable<int> seconds;
   final VoidCallback onPressed;
 
   @override
@@ -1457,7 +1445,18 @@ class _RecordButtonState extends State<_RecordButton>
     final recording = widget.recording;
     final dim = !enabled;
     final Widget icon = recording
-        ? const Icon(Icons.stop_rounded, color: Colors.white, size: 30)
+        ? ValueListenableBuilder<int>(
+            valueListenable: widget.seconds,
+            builder: (_, sec, __) => Text(
+              '${sec ~/ 60}:${(sec % 60).toString().padLeft(2, '0')}',
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
+          )
         : Icon(Icons.fiber_manual_record,
             color: dim ? kRec.withValues(alpha: 0.5) : kRec, size: 26);
     return Semantics(
@@ -1522,7 +1521,7 @@ class _StartButton extends StatelessWidget {
     return Semantics(
       button: true,
       enabled: !busy,
-      label: running ? '정지' : '시작',
+      label: running ? '끝내기' : '시작',
       excludeSemantics: true,
       onTap: busy ? null : onPressed,
       child: Container(
@@ -1579,8 +1578,8 @@ class _StartButton extends StatelessWidget {
   }
 }
 
-/// Press-and-hold auto-tune DJ pad. Lit while held or latched; the lock badge
-/// keeps it on hands-free (and is the screen-reader path, since a long press
+/// Press-and-hold auto-tune DJ pad. Lit while held or latched; the pin badge
+/// ("고정") keeps it on hands-free (and is the screen-reader path, since a long press
 /// is awkward there).
 class _TunePad extends StatelessWidget {
   const _TunePad({
@@ -1607,16 +1606,17 @@ class _TunePad extends StatelessWidget {
             ? kTune
             : kTune.withValues(alpha: 0.5);
     final latchTip = latched ? '오토튠 고정 해제' : '오토튠 고정';
-    // 92x84 box: the pad is centred and the badge's 32dp hit area stays
-    // inside the Stack (hits outside a Stack's bounds are dropped).
+    // 108x84 box: the badge's 48dp hit area has to stay inside the Stack (hits
+    // outside a Stack's bounds are dropped); it only overlaps the pad's
+    // rounded top-right corner.
     return SizedBox(
-      width: 92,
+      width: 108,
       height: 84,
       child: Stack(
         children: [
           Positioned(
-            left: 16,
-            top: 16,
+            left: 24,
+            top: 24,
             width: 60,
             height: 60,
             child: Semantics(
@@ -1657,8 +1657,8 @@ class _TunePad extends StatelessWidget {
           Positioned(
             left: 60,
             top: 0,
-            width: 32,
-            height: 32,
+            width: 48,
+            height: 48,
             child: Tooltip(
               message: latchTip,
               child: Semantics(
@@ -1686,8 +1686,8 @@ class _TunePad extends StatelessWidget {
                         ),
                       ),
                       child: Icon(
-                        latched ? Icons.lock : Icons.lock_open,
-                        size: 13,
+                        latched ? Icons.push_pin : Icons.push_pin_outlined,
+                        size: 14,
                         color: latched && enabled
                             ? kStageBg
                             : enabled
@@ -1756,16 +1756,11 @@ class _LevelMeter extends StatelessWidget {
   }
 }
 
-/// Stage photo behind the status line. Grey and dim while idle, full colour
-/// once the mic is live, so the state reads at a glance from across the room.
+/// Stage photo behind the status line, shown while idle. Grey and dim; once
+/// the mic is live it gives way to the compact [_LiveStage].
 class _StageHeader extends StatelessWidget {
-  const _StageHeader({
-    required this.running,
-    required this.status,
-    required this.level,
-  });
+  const _StageHeader({required this.status, required this.level});
 
-  final bool running;
   final String status;
   final ValueListenable<double> level;
 
@@ -1806,14 +1801,8 @@ class _StageHeader extends StatelessWidget {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          TweenAnimationBuilder<double>(
-            tween: Tween(end: running ? 1 : 0),
-            duration: const Duration(milliseconds: 600),
-            curve: Curves.easeOut,
-            builder: (context, t, child) => ColorFiltered(
-              colorFilter: ColorFilter.matrix(_grade(t, 0.55 + 0.45 * t)),
-              child: child,
-            ),
+          ColorFiltered(
+            colorFilter: ColorFilter.matrix(_grade(0, 0.55)),
             child: Image.asset(
               'assets/photos/header_mic.jpg',
               fit: BoxFit.cover,
@@ -1821,7 +1810,6 @@ class _StageHeader extends StatelessWidget {
               excludeFromSemantics: true,
             ),
           ),
-          if (running) const _StageGlow(),
           DecoratedBox(
             decoration: BoxDecoration(
               gradient: LinearGradient(
@@ -1848,6 +1836,58 @@ class _StageHeader extends StatelessWidget {
                       ),
                 ),
                 const SizedBox(height: 10),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: _LevelMeter(level: level),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The stage while the mic is live: about 88dp instead of the 150dp photo, so
+/// the effects and the deck stay on screen. Pinned above the scroll view.
+class _LiveStage extends StatelessWidget {
+  const _LiveStage({
+    required this.recording,
+    required this.status,
+    required this.level,
+  });
+
+  final bool recording;
+  final String status;
+  final ValueListenable<double> level;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      key: const Key('liveStage'),
+      width: double.infinity,
+      color: Theme.of(context).colorScheme.surfaceContainer,
+      child: Stack(
+        children: [
+          const Positioned.fill(child: _StageGlow()),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 8, 24, 10),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Center(child: _MicLivePill(recording: recording)),
+                const SizedBox(height: 4),
+                Text(
+                  status,
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context)
+                      .textTheme
+                      .titleMedium
+                      ?.copyWith(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 8),
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 8),
                   child: _LevelMeter(level: level),
@@ -1903,23 +1943,37 @@ class _StageGlowState extends State<_StageGlow>
   }
 }
 
-/// Red "mic on" bar shown for the whole time the microphone is capturing
-/// (App Store guideline 2.5.14 — recording must be clearly indicated).
-class _MicLiveBanner extends StatefulWidget {
-  const _MicLiveBanner({required this.recording});
+/// "마이크 사용 중" pill, on for the whole time the microphone is capturing
+/// (App Store guideline 2.5.14: recording must be clearly indicated). It also
+/// says whether anything is being saved.
+class _MicLivePill extends StatefulWidget {
+  const _MicLivePill({required this.recording});
 
   final bool recording;
 
   @override
-  State<_MicLiveBanner> createState() => _MicLiveBannerState();
+  State<_MicLivePill> createState() => _MicLivePillState();
 }
 
-class _MicLiveBannerState extends State<_MicLiveBanner>
+class _MicLivePillState extends State<_MicLivePill>
     with SingleTickerProviderStateMixin {
   late final AnimationController _pulse = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 900),
-  )..repeat(reverse: true);
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Reduced motion: a steady dot.
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _pulse
+        ..stop()
+        ..value = 1;
+    } else if (!_pulse.isAnimating) {
+      _pulse.repeat(reverse: true);
+    }
+  }
 
   @override
   void dispose() {
@@ -1929,43 +1983,210 @@ class _MicLiveBannerState extends State<_MicLiveBanner>
 
   @override
   Widget build(BuildContext context) {
+    final detail = widget.recording
+        ? '녹음 중 · 이 기기에만 저장'
+        : '마이크 사용 중 · 녹음 버튼을 누를 때만 저장';
     return Semantics(
       liveRegion: true,
-      label: '마이크 사용 중',
+      label: widget.recording
+          ? '마이크 사용 중. 녹음 중이며 이 기기에만 저장됩니다.'
+          : '마이크 사용 중. 녹음 버튼을 누를 때만 저장합니다.',
+      excludeSemantics: true,
       child: Container(
-        width: double.infinity,
-        color: const Color(0xFFD32F2F),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        key: const Key('micLivePill'),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        decoration: BoxDecoration(
+          color: kLive.withValues(alpha: 0.18),
+          border: Border.all(color: kLive),
+          borderRadius: BorderRadius.circular(14),
+        ),
         child: Row(
+          mainAxisSize: MainAxisSize.min,
           children: [
             FadeTransition(
               opacity: Tween<double>(begin: 0.35, end: 1).animate(_pulse),
               child: const Icon(Icons.fiber_manual_record,
-                  color: Colors.white, size: 18),
+                  color: kLive, size: 14),
             ),
-            const SizedBox(width: 8),
-            const Icon(Icons.mic, color: Colors.white, size: 20),
             const SizedBox(width: 6),
-            // Wraps instead of truncating: whether the voice is being saved
-            // must stay visible on narrow phones.
             Flexible(
-              child: Text.rich(
-                TextSpan(children: [
-                  const TextSpan(
-                    text: '마이크 사용 중\n',
-                    style: TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                  TextSpan(
-                      text: widget.recording
-                          ? '녹음 중입니다. 녹음은 이 기기에만 저장됩니다.'
-                          : '녹음 버튼을 누를 때만 저장합니다.'),
-                ]),
-                style: const TextStyle(
-                    color: Colors.white, fontSize: 13, height: 1.3),
-              ),
+              child: Text(detail,
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      height: 1.3)),
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// Facts about the take that was just saved.
+class _SavedTake {
+  const _SavedTake(this.path, this.durationMs, {required this.capped});
+  final String? path;
+  final int durationMs;
+  final bool capped;
+}
+
+String _clock(int ms) {
+  final s = (ms / 1000).round();
+  return '${s ~/ 60}:${(s % 60).toString().padLeft(2, '0')}';
+}
+
+/// "녹음 저장됨" with the way on: 공유 first, 목록 once the mic is off. Replaces
+/// a snackbar that followed the user across screens.
+class _SavedCard extends StatelessWidget {
+  const _SavedCard({
+    required this.take,
+    required this.running,
+    required this.onShare,
+    required this.onOpenList,
+    required this.onDismiss,
+  });
+
+  final _SavedTake take;
+  final bool running;
+  final VoidCallback onShare;
+  final VoidCallback onOpenList;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final time = take.durationMs > 0 ? ' · ${_clock(take.durationMs)}' : '';
+    return Card(
+      key: const Key('savedCard'),
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 4, 0, 4),
+        child: Row(
+          children: [
+            const Icon(Icons.check_circle_rounded, color: kTune, size: 22),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('녹음 저장됨$time',
+                      style:
+                          tt.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
+                  Text(
+                      take.capped
+                          ? '최대 시간에 도달해 저장했어요'
+                          : '이 기기에만 저장됐어요',
+                      style:
+                          tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+                ],
+              ),
+            ),
+            if (take.path != null)
+              FilledButton.tonalIcon(
+                onPressed: onShare,
+                icon: const Icon(Icons.ios_share_rounded, size: 18),
+                label: const Text('공유'),
+                style: FilledButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    padding: const EdgeInsets.symmetric(horizontal: 12)),
+              ),
+            if (!running)
+              IconButton(
+                icon: const Icon(Icons.library_music),
+                tooltip: '녹음 목록',
+                onPressed: onOpenList,
+              ),
+            IconButton(
+              icon: const Icon(Icons.close_rounded),
+              tooltip: '닫기',
+              onPressed: onDismiss,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 볼륨 and 에코 while singing, pinned above the deck so they never scroll
+/// off. Shares state with the cards' sliders (which hide while running).
+class _PinnedMix extends StatelessWidget {
+  const _PinnedMix({
+    required this.volume,
+    required this.echo,
+    required this.capNote,
+    required this.onVolume,
+    required this.onEcho,
+    required this.onChangeEnd,
+  });
+
+  final double volume;
+  final double echo;
+  final String? capNote;
+  final ValueChanged<double> onVolume;
+  final ValueChanged<double> onEcho;
+  final VoidCallback onChangeEnd;
+
+  Widget _mini(BuildContext context, String label, double value, double max,
+      ValueChanged<double> onChanged) {
+    final tt = Theme.of(context).textTheme;
+    return Expanded(
+      child: Row(
+        children: [
+          Text(label, style: tt.labelLarge),
+          Expanded(
+            child: Semantics(
+              label: label,
+              value: '${(value * 100).round()}%',
+              child: Slider(
+                value: value,
+                max: max,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                onChanged: onChanged,
+                onChangeEnd: (_) => onChangeEnd(),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      key: const Key('pinnedMix'),
+      color: cs.surfaceContainer,
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            height: 44,
+            child: Row(
+              children: [
+                _mini(context, '볼륨', volume, 1.0, onVolume),
+                const SizedBox(width: 8),
+                _mini(context, '에코', echo, 0.8, onEcho),
+              ],
+            ),
+          ),
+          if (capNote != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text(capNote!,
+                  key: const Key('speakerCapNote'),
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context)
+                      .textTheme
+                      .bodySmall
+                      ?.copyWith(color: cs.onSurfaceVariant)),
+            ),
+        ],
       ),
     );
   }

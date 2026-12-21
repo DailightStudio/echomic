@@ -104,7 +104,7 @@ void main() {
 
     await route(tester, 'speaker', 'speaker_aec');
     expect(feedbacks.last, kSpeakerMaxFeedback);
-    expect(find.textContaining('스피커 모드 최대 35%'), findsOneWidget);
+    expect(find.byKey(const Key('speakerCapNote')), findsOneWidget);
 
     // Dragging while on the speaker sends the cap, not the raw value.
     feedbacks.clear();
@@ -114,7 +114,7 @@ void main() {
 
     await route(tester, 'wired', 'raw');
     expect(feedbacks.last, 0.7);
-    expect(find.textContaining('스피커 모드 최대'), findsNothing);
+    expect(find.byKey(const Key('speakerCapNote')), findsNothing);
   });
 
   testWidgets('cap holds on the speaker even with speaker mode off',
@@ -123,7 +123,7 @@ void main() {
     await slideTo(tester, 0.8);
     await route(tester, 'speaker', 'raw');
     expect(feedbacks.last, kSpeakerMaxFeedback);
-    expect(find.textContaining('스피커 모드 최대 35%'), findsOneWidget);
+    expect(find.byKey(const Key('speakerCapNote')), findsOneWidget);
   });
 
   testWidgets('a preset tapped on the speaker sends the capped value',
@@ -144,15 +144,15 @@ void main() {
     await pumpRunning(tester);
     await route(tester, 'speaker', 'speaker_aec');
     await slideTo(tester, 0.354);
-    expect(find.textContaining('스피커 모드 최대'), findsNothing);
+    expect(find.byKey(const Key('speakerCapNote')), findsNothing);
     await slideTo(tester, 0.4);
-    expect(find.textContaining('스피커 모드 최대 35%'), findsOneWidget);
+    expect(find.byKey(const Key('speakerCapNote')), findsOneWidget);
   });
 
   testWidgets('a native-side stop clears speaker mode', (tester) async {
     await pumpRunning(tester);
     await route(tester, 'speaker', 'speaker_aec');
-    expect(find.textContaining('스피커 모드 ·'), findsOneWidget);
+    expect(find.text('노래하세요 · 스피커'), findsOneWidget);
     await emit(
         tester, {'type': 'state', 'running': false, 'reason': 'background'});
 
@@ -161,10 +161,11 @@ void main() {
     final hold = holdRoute = Completer<void>();
     nativeRoute = {'output': 'wired', 'mode': 'raw'};
     await emit(tester, {'type': 'state', 'running': true});
-    expect(find.textContaining('스피커 모드 ·'), findsNothing);
     hold.complete();
     await tester.runAsync(() => Future<void>.delayed(Duration.zero));
     await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('노래하세요 · 스피커'), findsNothing);
+    expect(find.text('노래하세요 · 이어폰'), findsOneWidget);
   });
 
   testWidgets('route settling mid-session updates last_output',

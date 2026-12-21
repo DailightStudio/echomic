@@ -3,6 +3,7 @@ import 'package:echomic/audio_engine.dart';
 import 'package:echomic/home_screen.dart';
 import 'package:echomic/premium.dart';
 import 'package:echomic/premium_sheet.dart';
+import 'package:echomic/premium_widgets.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -86,7 +87,15 @@ void main() {
   testWidgets('locked chip opens the sheet and leaves the preset alone',
       (tester) async {
     await pumpHome(tester);
-    expect(find.byIcon(Icons.lock_outline), findsNWidgets(4)); // 3 chips + tone
+    // 3 locked chips + the tone slider, marked by a crown, never a lock.
+    expect(
+        tester
+            .widgetList<PremiumChip>(find.byType(PremiumChip))
+            .where((c) => c.locked),
+        hasLength(3));
+    expect(find.byType(LockedSlider), findsOneWidget);
+    expect(find.byIcon(Icons.lock_outline), findsNothing);
+    expect(find.byIcon(Icons.lock), findsNothing);
     await tester.tap(find.text('빈티지'));
     await tester.pump(const Duration(seconds: 1));
     expect(find.byType(PremiumSheet), findsOneWidget);
@@ -108,6 +117,13 @@ void main() {
     await Premium.grantTrial(Premium.trialLength);
     await pumpHome(tester);
     expect(find.byIcon(Icons.lock_outline), findsNothing);
+    expect(find.byType(LockedSlider), findsNothing);
+    expect(find.text('프리미엄'), findsNothing); // no pill, no upsell mark
+    expect(
+        tester
+            .widgetList<PremiumChip>(find.byType(PremiumChip))
+            .any((c) => c.locked),
+        isFalse);
     await tester.tap(find.text('빈티지'));
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.byType(PremiumSheet), findsNothing);
@@ -142,19 +158,41 @@ void main() {
     Premium.reset(); // its expiry timer must not outlive the test
   });
 
-  testWidgets('a locked chip while the mic runs explains instead of opening',
+  testWidgets('a locked chip while the mic runs opens the sheet, unchanged',
       (tester) async {
     await pumpHome(tester);
     await start(tester);
     expect(AudioEngine.instance.isRunning, isTrue);
     await tester.tap(find.text('터널'));
-    await tester.pump(const Duration(milliseconds: 100));
-    await tester
-        .pump(const Duration(milliseconds: 500)); // start-up hint leaves first
-    expect(find.byType(PremiumSheet), findsNothing);
-    expect(find.textContaining('마이크를 끈 뒤'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.byType(PremiumSheet), findsOneWidget);
+    expect(find.text('터널 스타일은 프리미엄이에요'), findsOneWidget);
+    expect(find.textContaining('마이크를 끈 뒤'), findsNothing);
     expect(calls['setEchoTone']!.length, 1); // only the start-up value
     expect(lastTone(), 0.0);
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.byType(PremiumSheet), findsNothing);
+    expect(lastTone(), 0.0, reason: 'closing without buying changes nothing');
+  });
+
+  testWidgets('an owner never sees a lock, a premium pill or a locked slider',
+      (tester) async {
+    Ads.removed.value = true;
+    await Premium.load();
+    await pumpHome(tester);
+    expect(Premium.entitled, isTrue);
+    expect(find.byType(LockedSlider), findsNothing);
+    expect(find.byType(PremiumPill), findsNothing);
+    expect(find.byIcon(Icons.lock_outline), findsNothing);
+    expect(
+        tester
+            .widgetList<PremiumChip>(find.byType(PremiumChip))
+            .any((c) => c.locked),
+        isFalse);
+    await start(tester);
+    expect(find.byType(LockedSlider), findsNothing);
+    expect(find.byIcon(Icons.lock_outline), findsNothing);
   });
 
   testWidgets('a stored premium style does not survive without premium',

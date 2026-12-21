@@ -268,7 +268,7 @@ void main() {
   });
 
   testWidgets(
-      'home opens the sheet, hides the action when paid and disables it while live',
+      'home opens the sheet, hides the action when paid and keeps it while live',
       (tester) async {
     final messenger = tester.binding.defaultBinaryMessenger;
     final consent = MethodChannel('plugins.flutter.io/google_mobile_ads/ump',
@@ -303,9 +303,17 @@ void main() {
     Ads.removed.value = false;
     audio.success({'type': 'state', 'running': true});
     await tester.pump();
+    // Reading and buying stay open mid-song; the recordings list does not.
     expect(
         tester
-            .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.workspace_premium_rounded))
+            .widget<IconButton>(find.widgetWithIcon(
+                IconButton, Icons.workspace_premium_rounded))
+            .onPressed,
+        isNotNull);
+    expect(
+        tester
+            .widget<IconButton>(
+                find.widgetWithIcon(IconButton, Icons.library_music))
             .onPressed,
         isNull);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -419,11 +427,12 @@ void main() {
     // The note names exactly what the trial unlocks: the live styles and tone.
     final note = tester.widget<Text>(find.byKey(const Key('trialNote'))).data!;
     expect(note, contains('에코 스타일 3가지와 에코 음색 조절'));
-    // Shipped perks are live; only the long-file perk is still marked coming.
+    // Only perks that ship today are listed: no promises.
     for (final live in ['광고가 모두 사라져요', '에코 스타일 3가지 추가', '에코 음색 조절']) {
       expect(find.text(live), findsOneWidget);
     }
-    expect(find.textContaining('곧 추가돼요'), findsOneWidget);
+    expect(find.textContaining('곧 추가돼요'), findsNothing);
+    expect(find.textContaining('긴 파일'), findsNothing);
     expect(find.byIcon(Icons.check_circle_rounded), findsNWidgets(3));
   });
 
@@ -470,29 +479,138 @@ void main() {
     expect(results, [true]);
   });
 
-  testWidgets('no sheet or gate prompt while a mic session is running',
-      (tester) async {
-    final messenger = tester.binding.defaultBinaryMessenger;
-    const channel = MethodChannel('com.dailightstudio.echomic/audio');
-    messenger.setMockMethodCallHandler(channel, (call) async => true);
-    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-    await tester.runAsync(AudioEngine.instance.start);
-    addTearDown(() => tester.runAsync(AudioEngine.instance.stop));
+  group('while a mic session is running', () {
+    Future<void> micOn(WidgetTester tester) async {
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const channel = MethodChannel('com.dailightstudio.echomic/audio');
+      messenger.setMockMethodCallHandler(channel, (call) async => true);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await tester.runAsync(AudioEngine.instance.start);
+      addTearDown(() => tester.runAsync(AudioEngine.instance.stop));
+    }
 
-    final results = <bool>[];
-    await openWith(tester, (context) async {
-      results.add(await requirePremium(context, 'style'));
+    testWidgets('the sheet opens to read and buy; the gate still says no',
+        (tester) async {
+      await micOn(tester);
+      final results = <bool>[];
+      await openWith(tester, (context) async {
+        results.add(await requirePremium(context, 'style', label: '빈티지'));
+      });
+      expect(find.byType(PremiumSheet), findsOneWidget);
+      expect(events, ['premium_gate', 'iap_shown']);
+      expectActions(tester, buy: true, restore: true);
+      await tester.tap(find.byTooltip('닫기'));
+      await tester.pumpAndSettle();
+      expect(results, [false], reason: 'opening is not entitlement');
+
+      await Premium.grantTrial(Premium.trialLength);
+      await tester.tap(find.text('열기'));
+      await tester.pumpAndSettle();
+      expect(results, [false, true], reason: 'entitled users pass without UI');
+      expect(await RewardedUnlock.show(), isFalse);
+      Premium.reset();
     });
-    expect(find.byType(PremiumSheet), findsNothing);
-    expect(results, [false]);
-    expect(events, isEmpty);
 
-    await Premium.grantTrial(Premium.trialLength);
-    await tester.tap(find.text('열기'));
+    testWidgets('the rewarded button is disabled with a one-line reason',
+        (tester) async {
+      await micOn(tester);
+      RewardedUnlock.available.value = true;
+      var watched = 0;
+      await openWith(tester, (context) async {
+        await showPremiumSheet(context, watchAd: () async {
+          watched++;
+          return true;
+        });
+      });
+      final button = find.widgetWithText(OutlinedButton, '광고 보고 15분 써 보기');
+      expect(button, findsOneWidget);
+      expect(tester.widget<OutlinedButton>(button).onPressed, isNull);
+      final note = tester.widget<Text>(find.byKey(const Key('trialNote'))).data!;
+      expect(note, contains('노래를 끝낸 뒤'));
+      expect(note, isNot(contains('\n')));
+      await tester.tap(button, warnIfMissed: false);
+      await tester.pump();
+      expect(watched, 0);
+      expect(find.byType(PremiumSheet), findsOneWidget);
+    });
+
+    testWidgets('purchase still works and closes the sheet', (tester) async {
+      await micOn(tester);
+      await openSheet(tester);
+      await tester.tap(find.byType(FilledButton));
+      await tester.pump();
+      expect(store.purchase, same(_product));
+      await Purchases.handle(store.order(PurchaseStatus.purchased));
+      await tester.pumpAndSettle();
+      expect(find.byType(PremiumSheet), findsNothing);
+      expect(find.text('프리미엄이 적용되었습니다.'), findsOneWidget);
+    });
+  });
+
+  testWidgets('the ad button is enabled when the mic is off', (tester) async {
+    RewardedUnlock.available.value = true;
+    await openSheet(tester);
+    final button = find.widgetWithText(OutlinedButton, '광고 보고 15분 써 보기');
+    expect(tester.widget<OutlinedButton>(button).onPressed, isNotNull);
+    expect(find.textContaining('노래를 끝낸 뒤'), findsNothing);
+  });
+
+  testWidgets('the headline names the style or feature that was tapped',
+      (tester) async {
+    Future<void> show(String feature, {String? label}) async {
+      await tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+              body: PremiumSheet(feature: feature, label: label))));
+    }
+
+    final headline = find.byKey(const Key('premiumHeadline'));
+    await show('style', label: '빈티지');
+    expect(tester.widget<Text>(headline).data, '빈티지 스타일은 프리미엄이에요');
+    await show('tone');
+    expect(find.text('에코 음색 조절은 프리미엄이에요'), findsOneWidget);
+    await show('menu');
+    expect(headline, findsNothing);
+  });
+
+  testWidgets('requirePremium passes the style name to the sheet',
+      (tester) async {
+    await openWith(tester, (context) async {
+      await requirePremium(context, 'style', label: '터널');
+    });
+    expect(find.text('터널 스타일은 프리미엄이에요'), findsOneWidget);
+  });
+
+  testWidgets('a store that cannot be reached offers a retry', (tester) async {
+    Purchases.product = null;
+    Purchases.state.value = StoreState.unavailable;
+    await tester
+        .pumpWidget(const MaterialApp(home: Scaffold(body: PremiumSheet())));
+    expect(find.text('다시 시도'), findsOneWidget);
+    expectActions(tester, buy: false, restore: false);
+
+    await tester.runAsync(() async {
+      await tester.tap(find.text('다시 시도'));
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    });
     await tester.pumpAndSettle();
-    expect(results, [false, true], reason: 'entitled users pass without UI');
-    expect(await RewardedUnlock.show(), isFalse);
-    Premium.reset();
+    expect(find.text('다시 시도'), findsNothing);
+    expect(find.text('₩4,400에 프리미엄 시작'), findsOneWidget);
+    expectActions(tester, buy: true, restore: true);
+  });
+
+  testWidgets('no retry while loading, pending or ready', (tester) async {
+    await tester
+        .pumpWidget(const MaterialApp(home: Scaffold(body: PremiumSheet())));
+    for (final state in [
+      StoreState.ready,
+      StoreState.loading,
+      StoreState.busy,
+      StoreState.pending
+    ]) {
+      Purchases.state.value = state;
+      await tester.pump();
+      expect(find.text('다시 시도'), findsNothing, reason: '$state');
+    }
   });
 
   testWidgets('app bar action shows minutes left during a trial and hides for owners',
@@ -503,7 +621,11 @@ void main() {
     expect(find.byTooltip('프리미엄'), findsOneWidget);
     await Premium.grantTrial(Premium.trialLength);
     await tester.pump();
-    expect(find.text('15분 남음'), findsOneWidget);
+    // The minutes ride on the crown as a gold badge, not as a text beside it.
+    expect(find.text('15분'), findsOneWidget);
+    expect(find.byTooltip('프리미엄 · 15분 남음'), findsOneWidget);
+    expect(find.text('15분 남음'), findsNothing);
+    expect(tester.getSize(find.byType(PremiumAction)).width, lessThanOrEqualTo(48));
     Ads.removed.value = true;
     await tester.pump();
     expect(find.byType(IconButton), findsNothing);

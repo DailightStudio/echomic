@@ -1,0 +1,368 @@
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:echomic/home_screen.dart';
+import 'package:echomic/recordings_screen.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+const _audio = MethodChannel('com.dailightstudio.echomic/audio');
+const _events = EventChannel('com.dailightstudio.echomic/events');
+const _permissions = MethodChannel('flutter.baseflow.com/permissions/methods');
+const _wakelock =
+    'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle';
+
+/// A 16-bit mono 16 kHz PCM WAV header (32000 bytes/s) with [dataSize] declared.
+Uint8List _wavHead(int dataSize) {
+  final b = ByteData(44);
+  void tag(int o, String s) {
+    for (var i = 0; i < 4; i++) {
+      b.setUint8(o + i, s.codeUnitAt(i));
+    }
+  }
+
+  tag(0, 'RIFF');
+  b.setUint32(4, 36 + dataSize, Endian.little);
+  tag(8, 'WAVE');
+  tag(12, 'fmt ');
+  b.setUint32(16, 16, Endian.little);
+  b.setUint16(20, 1, Endian.little);
+  b.setUint16(22, 1, Endian.little);
+  b.setUint32(24, 16000, Endian.little);
+  b.setUint32(28, 32000, Endian.little);
+  b.setUint16(32, 2, Endian.little);
+  b.setUint16(34, 16, Endian.little);
+  tag(36, 'data');
+  b.setUint32(40, dataSize, Endian.little);
+  return b.buffer.asUint8List();
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  MockStreamHandlerEventSink? sink;
+  var nativeRoute = <String, Object?>{};
+
+  setUp(() {
+    nativeRoute = {};
+    SharedPreferences.setMockInitialValues({'guideShown': true});
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_audio, (call) async {
+      if (call.method == 'routeInfo') return nativeRoute;
+      if (call.method == 'start' || call.method == 'startRecording') {
+        return true;
+      }
+      return null;
+    });
+    messenger.setMockMethodCallHandler(_permissions, (call) async {
+      if (call.method == 'requestPermissions') {
+        return {for (final id in call.arguments as List) id: 1};
+      }
+      return null;
+    });
+    messenger.setMockMessageHandler(_wakelock,
+        (_) async => const StandardMessageCodec().encodeMessage(<Object?>[]));
+    messenger.setMockStreamHandler(
+      _events,
+      MockStreamHandler.inline(onListen: (args, events) {
+        sink = events;
+      }),
+    );
+  });
+
+  tearDown(() {
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_audio, null);
+    messenger.setMockMethodCallHandler(_permissions, null);
+    messenger.setMockMessageHandler(_wakelock, null);
+    messenger.setMockStreamHandler(_events, null);
+  });
+
+  Future<void> emit(WidgetTester tester, Map<String, Object?> e) async {
+    sink!.success(e);
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pump();
+  }
+
+  Future<void> route(WidgetTester tester, String output, String mode) async {
+    nativeRoute = {'output': output, 'mode': mode};
+    await emit(tester, {'type': 'route', ...nativeRoute});
+    await tester.pump(const Duration(milliseconds: 800));
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+
+  Future<void> pumpHome(WidgetTester tester, {bool running = false}) async {
+    tester.view.physicalSize = const Size(800, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+    await tester.pump(const Duration(milliseconds: 50));
+    if (running) await emit(tester, {'type': 'state', 'running': true});
+  }
+
+  group('home while the mic is on', () {
+    testWidgets('idle shows the big header, no live stage, no pinned mix',
+        (tester) async {
+      await pumpHome(tester);
+      expect(find.byKey(const Key('liveStage')), findsNothing);
+      expect(find.byKey(const Key('micLivePill')), findsNothing);
+      expect(find.byKey(const Key('pinnedMix')), findsNothing);
+      expect(find.text('에코 반복'), findsOneWidget);
+      expect(find.text('볼륨'), findsOneWidget);
+    });
+
+    testWidgets('the live pill stays pinned above the scroll view',
+        (tester) async {
+      await pumpHome(tester, running: true);
+      final pill = find.byKey(const Key('micLivePill'));
+      expect(pill, findsOneWidget);
+      expect(find.text('마이크 사용 중 · 녹음 버튼을 누를 때만 저장'), findsOneWidget);
+      expect(
+          find.descendant(
+              of: find.byType(SingleChildScrollView), matching: pill),
+          findsNothing,
+          reason: 'it must stay visible however far the page is scrolled');
+      // Compact: the whole stage is a strip, not a poster.
+      expect(tester.getSize(find.byKey(const Key('liveStage'))).height,
+          lessThan(160));
+      await tester.drag(
+          find.byType(SingleChildScrollView), const Offset(0, -2000));
+      await tester.pump();
+      expect(pill, findsOneWidget);
+    });
+
+    testWidgets('echo and volume move into a pinned row, once', (tester) async {
+      await pumpHome(tester, running: true);
+      final pinned = find.byKey(const Key('pinnedMix'));
+      expect(pinned, findsOneWidget);
+      expect(find.descendant(of: pinned, matching: find.byType(Slider)),
+          findsNWidgets(2));
+      expect(find.descendant(of: pinned, matching: find.text('에코')),
+          findsOneWidget);
+      expect(find.descendant(of: pinned, matching: find.text('볼륨')),
+          findsOneWidget);
+      // The card tiles are gone, not duplicated.
+      expect(find.text('에코 반복'), findsNothing);
+      expect(find.text('볼륨'), findsOneWidget);
+      expect(
+          find.descendant(
+              of: find.byType(SingleChildScrollView),
+              matching:
+                  find.byWidgetPredicate((w) => w is Slider && w.max == 0.8)),
+          findsNothing);
+    });
+
+    testWidgets('stopping brings the tiles back', (tester) async {
+      await pumpHome(tester, running: true);
+      await emit(tester, {'type': 'state', 'running': false});
+      expect(find.byKey(const Key('pinnedMix')), findsNothing);
+      expect(find.byKey(const Key('liveStage')), findsNothing);
+      expect(find.byKey(const Key('micLivePill')), findsNothing);
+    });
+
+    testWidgets('speaker and earphone advice is one line, never a snackbar',
+        (tester) async {
+      await pumpHome(tester, running: true);
+      final tip = find.byKey(const Key('speakerEarphoneTip'));
+      expect(tip, findsNothing); // route unknown yet
+
+      await route(tester, 'speaker', 'speaker_aec');
+      expect(tip, findsOneWidget);
+      expect(find.textContaining('이어폰을 연결하면'), findsOneWidget);
+      expect(find.byType(SnackBar), findsNothing);
+
+      await route(tester, 'bluetooth', 'raw');
+      expect(tip, findsOneWidget);
+      expect(find.textContaining('블루투스는'), findsOneWidget);
+      expect(find.textContaining('이어폰을 연결하면'), findsNothing);
+      expect(find.byType(SnackBar), findsNothing);
+
+      await route(tester, 'wired', 'raw');
+      expect(tip, findsNothing);
+      expect(find.byType(SnackBar), findsNothing);
+    });
+
+    testWidgets('the session button says 끝내기 and nothing else stops it',
+        (tester) async {
+      await pumpHome(tester, running: true);
+      expect(find.bySemanticsLabel('끝내기'), findsOneWidget);
+      expect(find.bySemanticsLabel('정지'), findsNothing);
+      expect(find.byIcon(Icons.stop_rounded), findsOneWidget);
+    });
+  });
+
+  group('recording controls', () {
+    testWidgets('the red circle counts m:ss and the caption says to save',
+        (tester) async {
+      await pumpHome(tester, running: true);
+      expect(find.text('녹음'), findsOneWidget);
+      expect(find.byIcon(Icons.fiber_manual_record), findsWidgets);
+      await emit(tester, {'type': 'record', 'recording': true});
+      expect(find.text('0:00'), findsOneWidget);
+      expect(find.text('눌러서 저장'), findsOneWidget);
+      expect(find.text('녹음'), findsNothing);
+      // Only the session button carries a stop square.
+      expect(find.byIcon(Icons.stop_rounded), findsOneWidget);
+      expect(find.text('녹음 중 · 이 기기에만 저장'), findsOneWidget);
+    });
+
+    testWidgets('a finished take shows a card that leads to share',
+        (tester) async {
+      await pumpHome(tester, running: true);
+      await emit(tester, {'type': 'record', 'recording': true});
+      await emit(tester, {
+        'type': 'record',
+        'recording': false,
+        'reason': 'user',
+        'path': '/tmp/echo_1.wav',
+        'durationMs': 83000,
+      });
+      final card = find.byKey(const Key('savedCard'));
+      expect(card, findsOneWidget);
+      expect(find.text('녹음 저장됨 · 1:23'), findsOneWidget);
+      expect(find.byType(SnackBar), findsNothing);
+      expect(find.widgetWithText(FilledButton, '공유'), findsOneWidget);
+      // The mic is still on, so the list (which would play audio) is not offered.
+      expect(find.descendant(of: card, matching: find.byTooltip('녹음 목록')),
+          findsNothing);
+
+      await tester.tap(find.byTooltip('닫기'));
+      await tester.pump();
+      expect(card, findsNothing);
+    });
+
+    testWidgets(
+        'the card offers the list once the mic is off and a new take replaces it',
+        (tester) async {
+      await pumpHome(tester, running: true);
+      await emit(tester, {'type': 'record', 'recording': true});
+      await emit(tester, {
+        'type': 'record',
+        'recording': false,
+        'reason': 'cap',
+        'path': '/tmp/echo_1.wav',
+        'durationMs': 600000,
+      });
+      expect(find.text('최대 시간에 도달해 저장했어요'), findsOneWidget);
+      await emit(tester, {'type': 'state', 'running': false});
+      expect(find.byKey(const Key('savedCard')), findsOneWidget);
+      expect(
+          find.descendant(
+              of: find.byKey(const Key('savedCard')),
+              matching: find.byTooltip('녹음 목록')),
+          findsOneWidget);
+      await emit(tester, {'type': 'state', 'running': true});
+      await emit(tester, {'type': 'record', 'recording': true});
+      expect(find.byKey(const Key('savedCard')), findsNothing);
+    });
+  });
+
+  group('hold-to-tune pad', () {
+    testWidgets('the latch badge is a pin with a 48dp hit area',
+        (tester) async {
+      await pumpHome(tester, running: true);
+      expect(find.byIcon(Icons.push_pin_outlined), findsOneWidget);
+      expect(find.byIcon(Icons.lock_outline), findsNothing);
+      final hit = find.ancestor(
+          of: find.byIcon(Icons.push_pin_outlined),
+          matching: find.byType(Tooltip));
+      expect(tester.getSize(hit), const Size(48, 48));
+      await tester.tap(find.byIcon(Icons.push_pin_outlined));
+      await tester.pump();
+      expect(find.byIcon(Icons.push_pin), findsOneWidget);
+      expect(find.text('고정됨'), findsOneWidget);
+    });
+  });
+
+  group('wavDuration', () {
+    test('reads the length from the header', () {
+      final d = wavDuration(_wavHead(32000 * 83), 44 + 32000 * 83);
+      expect(d, const Duration(seconds: 83));
+    });
+
+    test('an interrupted file (size 0) is measured from the disk', () {
+      expect(wavDuration(_wavHead(0), 44 + 64000), const Duration(seconds: 2));
+    });
+
+    test('a size that overshoots the file is clamped', () {
+      expect(wavDuration(_wavHead(1 << 30), 44 + 32000),
+          const Duration(seconds: 1));
+    });
+
+    test('anything else is null', () {
+      expect(wavDuration(Uint8List(4), 4), isNull);
+      expect(wavDuration(Uint8List(44), 44), isNull);
+      final bad = _wavHead(100)..setRange(8, 12, 'AVI '.codeUnits);
+      expect(wavDuration(bad, 144), isNull);
+    });
+  });
+
+  group('recordings list', () {
+    late Directory dir;
+    const players = [
+      MethodChannel('xyz.luan/audioplayers'),
+      MethodChannel('xyz.luan/audioplayers.global'),
+    ];
+    setUp(() {
+      dir = Directory.systemTemp.createTempSync('echomic_rec');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(_audio, (call) async {
+        if (call.method == 'recordingsDir') return dir.path;
+        return null;
+      });
+      for (final c in players) {
+        messenger.setMockMethodCallHandler(c, (_) async => null);
+      }
+      messenger.setMockStreamHandler(
+          const EventChannel('xyz.luan/audioplayers.global/events'),
+          MockStreamHandler.inline(onListen: (_, __) {}));
+    });
+    tearDown(() {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      for (final c in players) {
+        messenger.setMockMethodCallHandler(c, null);
+      }
+      messenger.setMockStreamHandler(
+          const EventChannel('xyz.luan/audioplayers.global/events'), null);
+      try {
+        dir.deleteSync(recursive: true);
+      } on FileSystemException {
+        // Windows: the probe may still hold the file; the OS cleans temp.
+      }
+    });
+
+    testWidgets('shows the length and a one-tap share', (tester) async {
+      File('${dir.path}/echo_20260101_120000.wav').writeAsBytesSync(
+          [..._wavHead(32000 * 83), ...List.filled(32000 * 83, 0)]);
+      await tester.pumpWidget(const MaterialApp(home: RecordingsScreen()));
+      // Real file IO: give it wall-clock time. The player's own event channel
+      // has no host here, so its MissingPluginException is expected noise.
+      for (var i = 0;
+          i < 40 && find.textContaining('1:23').evaluate().isEmpty;
+          i++) {
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)));
+        await tester.pump();
+      }
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 100)));
+      await tester.pump();
+      while (tester.takeException() != null) {}
+      expect(find.byTooltip('공유'), findsOneWidget);
+      expect(find.textContaining('1:23'), findsOneWidget);
+
+      // The menu keeps only the rarely used actions.
+      await tester.tap(find.byTooltip('더 보기'));
+      await tester.pumpAndSettle();
+      expect(find.text('이름 바꾸기'), findsOneWidget);
+      expect(find.text('삭제'), findsOneWidget);
+      expect(find.text('공유'), findsNothing);
+    });
+  });
+}

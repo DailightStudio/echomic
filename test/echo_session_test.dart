@@ -79,7 +79,7 @@ void main() {
     nativeRoute = at;
     await send(tester, {'type': 'state', 'running': true});
     await tester.pump(const Duration(milliseconds: 10));
-    expect(find.text('정지'), findsWidgets);
+    expect(find.text('끝내기'), findsWidgets);
   }
 
   testWidgets('wired session stopped by unplug logs wired, not the speaker '
@@ -107,7 +107,7 @@ void main() {
     await send(tester, {'type': 'route', ...nativeRoute});
     await tester.pump(const Duration(milliseconds: 800));
 
-    await tester.tap(find.bySemanticsLabel('정지'));
+    await tester.tap(find.bySemanticsLabel('끝내기'));
     await tester.pump(const Duration(milliseconds: 10));
     await tester.pump(const Duration(seconds: 1));
 
