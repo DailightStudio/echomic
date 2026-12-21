@@ -11,37 +11,35 @@ import 'ui_colors.dart';
 
 /// Gate for a premium-only feature. True when Premium is entitled (owned or a
 /// rewarded trial still running by the clock); otherwise logs the gate, opens
-/// the sheet, and answers with the entitlement after it closes. Denies, with a
-/// log line, while a mic session is running: nothing full-screen may cover a
-/// live session (ads.dart), and the sheet can offer a rewarded ad.
+/// the sheet, and answers with the entitlement after it closes (false unless
+/// the user bought or earned it there). Works during a mic session as well: the
+/// sheet is for reading and buying, and its rewarded-ad button stays disabled
+/// then (an ad would play over the live mic; [RewardedUnlock.show] refuses too).
+///
+/// [label] names what was tapped (a style's name), for the sheet's headline.
 ///
 /// A trial ends on its own. A feature gated through here must keep listening
 /// to [Premium.active] and switch itself off when it turns false.
-Future<bool> requirePremium(BuildContext context, String feature) async {
+Future<bool> requirePremium(BuildContext context, String feature,
+    {String? label}) async {
   Premium.refresh(); // the expiry timer does not run while the device sleeps
   if (Premium.entitled) return true;
-  if (AudioEngine.instance.isRunning) {
-    debugPrint('premium gate "$feature" refused: mic session running');
-    return false;
-  }
   Analytics.premiumGate(feature);
-  await showPremiumSheet(context, feature: feature);
+  await showPremiumSheet(context, feature: feature, label: label);
   Premium.refresh();
   return Premium.entitled;
 }
 
-/// [feature] is what the user was reaching for ('menu' from the app bar).
-/// [watchAd] replaces the rewarded ad in tests.
+/// [feature] is what the user was reaching for ('menu' from the app bar);
+/// [label] its name, when it has one (a style). [watchAd] replaces the
+/// rewarded ad in tests.
 Future<void> showPremiumSheet(
   BuildContext context, {
   String feature = 'menu',
+  String? label,
   Future<bool> Function()? watchAd,
 }) async {
   if (Ads.removed.value || ModalRoute.isCurrentOf(context) == false) return;
-  if (AudioEngine.instance.isRunning) {
-    debugPrint('premium sheet refused: mic session running');
-    return;
-  }
   Analytics.iapShown();
   // A previous listing query may have run while the device was offline.
   if (Purchases.state.value == StoreState.unavailable) Purchases.init();
@@ -51,7 +49,8 @@ Future<void> showPremiumSheet(
     useSafeArea: true,
     backgroundColor: Theme.of(context).colorScheme.surfaceContainer,
     clipBehavior: Clip.antiAlias,
-    builder: (_) => PremiumSheet(feature: feature, watchAd: watchAd),
+    builder: (_) =>
+        PremiumSheet(feature: feature, label: label, watchAd: watchAd),
   );
   if (message == null || !context.mounted) return;
   ScaffoldMessenger.of(context)
@@ -60,9 +59,11 @@ Future<void> showPremiumSheet(
 }
 
 class PremiumSheet extends StatefulWidget {
-  const PremiumSheet({super.key, this.feature = 'menu', this.watchAd});
+  const PremiumSheet(
+      {super.key, this.feature = 'menu', this.label, this.watchAd});
 
   final String feature;
+  final String? label;
   final Future<bool> Function()? watchAd;
 
   @override
@@ -94,6 +95,18 @@ class _PremiumSheetState extends State<PremiumSheet> {
     }
   }
 
+  /// What the tapped thing is called in the headline; null for the app bar.
+  String? get _headline => switch (widget.feature) {
+        'style' => widget.label == null
+            ? '에코 스타일은 프리미엄이에요'
+            : '${widget.label} 스타일은 프리미엄이에요',
+        'tone' => '에코 음색 조절은 프리미엄이에요',
+        _ => null,
+      };
+
+  /// The ad would play over the live mic, so it waits for the session to end.
+  bool get _micLive => AudioEngine.instance.isRunning;
+
   @override
   void dispose() {
     Ads.removed.removeListener(_onEntitlement);
@@ -110,7 +123,7 @@ class _PremiumSheetState extends State<PremiumSheet> {
   }
 
   Future<void> _watch() async {
-    if (_watching) return;
+    if (_watching || _micLive) return;
     setState(() => _watching = true);
     final earned = await (widget.watchAd ?? RewardedUnlock.show)();
     if (!mounted) return;
@@ -172,6 +185,14 @@ class _PremiumSheetState extends State<PremiumSheet> {
                         style: tt.headlineSmall
                             ?.copyWith(fontWeight: FontWeight.bold)),
                   ),
+                  if (_headline != null) ...[
+                    const SizedBox(height: 10),
+                    Text(_headline!,
+                        key: const Key('premiumHeadline'),
+                        textAlign: TextAlign.center,
+                        style: tt.titleMedium?.copyWith(
+                            color: kPremium, fontWeight: FontWeight.w600)),
+                  ],
                   const SizedBox(height: 10),
                   Text(
                     '한 번만 결제하면 계속 쓸 수 있어요.',
@@ -182,7 +203,6 @@ class _PremiumSheetState extends State<PremiumSheet> {
                   const SizedBox(height: 18),
                   for (final line in _perks) _Perk(line),
                   for (final line in _trialPerks) _Perk(line),
-                  for (final line in _upcomingPerks) _Perk(line, upcoming: true),
                   const SizedBox(height: 22),
                   ValueListenableBuilder<StoreState>(
                     valueListenable: Purchases.state,
@@ -233,6 +253,17 @@ class _PremiumSheetState extends State<PremiumSheet> {
               ),
             ),
           ),
+        if (!loading && !ready && !pending)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: OutlinedButton.icon(
+              onPressed: Purchases.init,
+              icon: const Icon(Icons.refresh_rounded),
+              label: const Text('다시 시도'),
+              style: OutlinedButton.styleFrom(
+                  minimumSize: const Size.fromHeight(48)),
+            ),
+          ),
         FilledButton(
           onPressed: ready ? Purchases.buy : null,
           style: FilledButton.styleFrom(
@@ -270,7 +301,7 @@ class _PremiumSheetState extends State<PremiumSheet> {
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       OutlinedButton.icon(
-                        onPressed: _watching ? null : _watch,
+                        onPressed: _watching || _micLive ? null : _watch,
                         icon: const Icon(Icons.play_circle_outline_rounded),
                         label: const Text('광고 보고 15분 써 보기'),
                         style: OutlinedButton.styleFrom(
@@ -279,8 +310,10 @@ class _PremiumSheetState extends State<PremiumSheet> {
                       Padding(
                         padding: const EdgeInsets.only(top: 6),
                         child: Text(
-                          '광고를 보면 15분 동안 $_trialUnlocks 써 볼 수 있어요. '
-                          '배너 광고는 그대로 보이고, 광고 제거는 구매하면 적용돼요.',
+                          _micLive
+                              ? '노래를 끝낸 뒤에 광고를 볼 수 있어요. 광고 소리가 마이크로 들어가요.'
+                              : '광고를 보면 15분 동안 $_trialUnlocks 써 볼 수 있어요. '
+                                  '배너 광고는 그대로 보이고, 광고 제거는 구매하면 적용돼요.',
                           key: const Key('trialNote'),
                           textAlign: TextAlign.center,
                           style: theme.textTheme.bodySmall?.copyWith(
@@ -309,18 +342,10 @@ const _trialPerks = <String>[
 ];
 const _trialUnlocks = '에코 스타일 3가지와 에코 음색 조절을';
 
-/// Perks that ship today. Move the upcoming ones here only when their gate
-/// (long files) is released.
-/// Not released yet: shown as such so a purchase never promises them as live.
-const _upcomingPerks = <String>[
-  '긴 파일에도 에코 넣기 (최대 10분)',
-];
-
 class _Perk extends StatelessWidget {
-  const _Perk(this.text, {this.upcoming = false});
+  const _Perk(this.text);
 
   final String text;
-  final bool upcoming;
 
   @override
   Widget build(BuildContext context) {
@@ -329,13 +354,11 @@ class _Perk extends StatelessWidget {
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
         children: [
-          Icon(upcoming ? Icons.schedule_rounded : Icons.check_circle_rounded,
-              size: 20, color: upcoming ? cs.onSurfaceVariant : cs.primary),
+          Icon(Icons.check_circle_rounded, size: 20, color: cs.primary),
           const SizedBox(width: 12),
           Expanded(
-              child: Text(upcoming ? '$text · 곧 추가돼요' : text,
-                  style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                      color: upcoming ? cs.onSurfaceVariant : null))),
+              child:
+                  Text(text, style: Theme.of(context).textTheme.bodyLarge)),
         ],
       ),
     );
@@ -366,6 +389,7 @@ class PremiumAction extends StatelessWidget {
 
   Widget _button(BuildContext context, String tooltip) => IconButton(
         icon: const Icon(Icons.workspace_premium_rounded),
+        color: kPremium,
         tooltip: tooltip,
         onPressed: enabled ? () => showPremiumSheet(context) : null,
       );
@@ -401,17 +425,20 @@ class _TrialActionState extends State<_TrialAction> {
   Widget build(BuildContext context) {
     final left = Premium.trialLeft;
     final minutes = left == null ? 0 : (left.inSeconds + 59) ~/ 60;
-    final label = '$minutes분 남음';
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(label, style: Theme.of(context).textTheme.labelMedium),
-        IconButton(
-          icon: const Icon(Icons.workspace_premium_rounded),
-          tooltip: '프리미엄 · $label',
-          onPressed: widget.enabled ? () => showPremiumSheet(context) : null,
-        ),
-      ],
+    // The minutes ride on the crown as a badge, so the action keeps the width
+    // of one icon and the centred title is not crowded.
+    return IconButton(
+      icon: Badge(
+        label: Text('$minutes분'),
+        backgroundColor: kPremium,
+        textColor: kPremiumOn,
+        alignment: AlignmentDirectional.bottomEnd,
+        offset: const Offset(10, 8),
+        child: const Icon(Icons.workspace_premium_rounded),
+      ),
+      color: kPremium,
+      tooltip: '프리미엄 · $minutes분 남음',
+      onPressed: widget.enabled ? () => showPremiumSheet(context) : null,
     );
   }
 }

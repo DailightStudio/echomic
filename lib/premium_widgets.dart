@@ -1,0 +1,140 @@
+import 'package:flutter/material.dart';
+
+import 'ui_colors.dart';
+
+/// Gold crown plus "프리미엄", the one mark for "paid" (never a lock: a lock
+/// means "fixed on" elsewhere in the app).
+class PremiumPill extends StatelessWidget {
+  const PremiumPill({super.key});
+
+  @override
+  Widget build(BuildContext context) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: kPremium,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: const Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.workspace_premium_rounded, size: 14, color: kPremiumOn),
+            SizedBox(width: 3),
+            Text('프리미엄',
+                style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: kPremiumOn)),
+          ],
+        ),
+      );
+}
+
+/// A preset chip. [locked] (premium style, not entitled) gets a gold outline
+/// and crown; an entitled premium style keeps a small plain crown so the group
+/// still reads as "the premium ones"; [premium] false is a normal chip.
+class PremiumChip extends StatelessWidget {
+  const PremiumChip({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onSelected,
+    this.premium = false,
+    this.locked = false,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onSelected;
+  final bool premium;
+  final bool locked;
+
+  @override
+  Widget build(BuildContext context) {
+    final crown = premium
+        ? Padding(
+            padding: const EdgeInsets.only(right: 4),
+            child: Icon(Icons.workspace_premium_rounded,
+                size: locked ? 16 : 14,
+                color: locked ? kPremium : kPremium.withValues(alpha: 0.8),
+                semanticLabel: '프리미엄'),
+          )
+        : null;
+    return ChoiceChip(
+      showCheckmark: false,
+      visualDensity: VisualDensity.compact,
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      side: locked ? const BorderSide(color: kPremium, width: 1.2) : null,
+      label: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [if (crown != null) crown, Text(label)],
+      ),
+      selected: selected,
+      onSelected: (_) => onSelected(),
+    );
+  }
+}
+
+/// A premium slider the user does not own yet: the real track at 40% so it
+/// reads as "there, but not yours", a gold pill in place of the value, and a
+/// tap anywhere opens the Premium sheet.
+class LockedSlider extends StatelessWidget {
+  const LockedSlider({
+    super.key,
+    required this.label,
+    required this.value,
+    required this.min,
+    required this.max,
+    required this.onTap,
+  });
+
+  final String label;
+  final double value;
+  final double min;
+  final double max;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final tt = Theme.of(context).textTheme;
+    return Semantics(
+      button: true,
+      label: label,
+      value: '프리미엄 기능',
+      onTap: onTap,
+      excludeSemantics: true,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(child: Text(label, style: tt.bodyMedium)),
+                  const PremiumPill(),
+                ],
+              ),
+              Opacity(
+                opacity: 0.4,
+                child: SizedBox(
+                  height: 36,
+                  child: ExcludeSemantics(
+                    child: Slider(
+                      value: value,
+                      min: min,
+                      max: max,
+                      padding: const EdgeInsets.symmetric(horizontal: 9),
+                      onChanged: null,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
