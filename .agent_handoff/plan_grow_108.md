@@ -317,6 +317,21 @@ untouched.
 **Not verified.** I could not open the cited paper (PMC7545262) from this environment, so no number
 in this plan comes from it. Every gain figure below is a gate to be measured, not a citation.
 
+**Competitor reference (Echo Mic 1.8.8 APK, `.agent_handoff/competitor_echo_mic_apk.md` §1-2).**
+Their "Feedback guard" is a 1024-point FFT detector (peak 20 dB over the band mean, the 0.5x/1.5x/2x
+positions all at least 12 dB below the peak, the same bin held for 300 ms) that drops a Q 12, -24 dB
+peaking notch and cuts gain 2/3/5 dB per detection. No canceller and no frequency shift. This is the
+same family as main's `feedback_suppressor.h` (harmonic-series rejection at about -10 dB,
+`kNeighborRatio` at `:38-42`, `isHarmonicOfVoice` at `:316`; persistence 6 cycles at `:36`), so it is
+not a new technique for us. The differences are a longer persistence (300 ms against about 32 ms) and
+a peak-over-band-mean test. **It does not fix the pure-tone failure.** A pure tone or whistle has no
+harmonics, so it passes the harmonic test by construction and is classified as a howl; persistence
+only delays the false hit. The canceller choice above stands. The detector is adopted only as the
+evidence source of a fallback guard (step 15F) used when cut rule 1 applies.
+Structural point to keep: their DSP is Java `double` math on one blocking `AudioRecord`/`AudioTrack`
+thread with buffers of `minBuf` to `minBuf×4`. Ours stays native (Oboe / AVAudioEngine render block),
+and no step here moves DSP to Kotlin or Swift-side loops.
+
 ## Expected gain, and what gets cut
 - Sim (step 12, dense rooms): **+6 dB median added stable gain** over main's chain, at least +3 dB
   in every dense room. On the legacy 280-cell matrix, howling cells should drop from 105 to ≤ 35
@@ -329,6 +344,8 @@ in this plan comes from it. Every gain figure below is a gate to be measured, no
   1. Step 12, added stable gain < +3 dB median, or the distortion or pitch gate fails after tuning
      μ/taps/leak only: **stop at step 12**. Do not ship the canceller or the guard (the guard needs
      the canceller's estimate). Speaker mode keeps step 3's cap and step 4's hint. Report the numbers.
+     Then step 15F (fallback guard without the canceller) may be built; if its gates fail too, no
+     guard ships.
   2. Step 12 passes but the CPU gate fails: drop to 256 taps and re-run every gate. If it still fails,
      apply cut 1.
   3. Step 13 (delay estimator) fails: stop. The canceller is not wired with an unknown delay.
@@ -444,6 +461,12 @@ Files: `android/app/src/main/cpp/afc.h`, `tools/dsp_sim/speaker_sim.cpp`.
   3. No path (the `noPath` set): it never locks, or if it locks, `fbShareDb()` stays ≤ -20 dB.
   4. CPU: estimator µs/block ≤ 20% of the canceller's (reported, step 16 confirms).
 - Acceptance: ALL PASS, legacy section byte-identical.
+- Competitor reference (no change to this step): their latency test plays a 5 ms 2 kHz half-sine
+  burst at 0.7 and times the first crossing of a 2 kHz band-pass envelope over 4x the measured floor
+  (1 s timeout). It is a one-shot, audible, needs a quiet room, and cannot follow a delay jump after
+  an xrun or route change, which gate 2 requires. It is not adopted as a replacement or as a fallback
+  for cut rule 3: a canceller running on a stale one-shot delay is the failure cut rule 3 exists to
+  prevent.
 
 ## Step 14 — Shift amount for speaker mode (sim measurement + one constant)
 Files: `tools/dsp_sim/speaker_sim.cpp`, and **only if the result says so**
@@ -487,6 +510,49 @@ Files: new `android/app/src/main/cpp/speaker_guard.h`, `tools/dsp_sim/speaker_si
 - Tune kHotDbfs, the hot fraction, kLoopShareDb and the step size only. Do not touch
   `feedback_suppressor.h` or `afc.h`.
 - Acceptance: ALL PASS, legacy section byte-identical.
+- Competitor reference (trigger unchanged): their harmonic howl test is not added as a third
+  condition here. As an extra AND term it can only lower containment (a broadband or multi-resonance
+  runaway has no single lone peak) and adds no false-positive protection that `fbShareDb` does not
+  already give, because `fbShareDb` is tied to what the speaker actually played. As an OR term it
+  brings back the pure-tone and whistle false hits that sank bd2bd73. Their per-level "notch slots +
+  dB per detection" mapping is not adopted either: strength levels are cut (1.0.9 ranking #15).
+
+## Step 15F — [NATIVE] Fallback guard with a lone-tone detector (only if cut rule 1 applies)
+Files: new `android/app/src/main/cpp/speaker_guard.h`, `tools/dsp_sim/speaker_sim.cpp`.
+Build this **only** when step 12 hit cut rule 1 (no canceller). If step 12 passed, skip it.
+- `SpeakerGuard` exactly as step 15 (same API, mechanics and `process(buf, frames, ch, evidenceDb)`).
+  Only the evidence source changes: a new class `LoneToneDetector` in the same header, modelled on
+  the competitor's test, returns `evidenceDb()` = 0 while a lone tone is confirmed and -120 otherwise.
+  The guard keeps the step 15 AND: hot fraction ≥ 0.7 **and** evidence ≥ `kLoopShareDb`.
+- `LoneToneDetector` (own fixed arrays and own radix-2 FFT; do not include or edit
+  `feedback_suppressor.h`): mono input, 1024-point Hann frames without overlap; skip frames under
+  -45 dBFS rms; peak bin in 150 Hz-8 kHz; peak power ≥ 20 dB over the mean power of that band
+  excluding ±2 bins; max power within ±1 bin of 0.5x, 1.5x and 2x the peak each ≥ 12 dB below it
+  (positions outside the spectrum count as passing); the same bin ±1 for ceil(0.3·sr/1024)
+  consecutive frames. Non-finite input clears the state. One FFT per 1024 samples on the audio
+  thread, no allocation.
+- Sim placement: detector and guard in the post-master hook, before `comp.limit`, both fed the same
+  block. No canceller anywhere.
+- Gates (PASS/FAIL, nonzero exit on fail):
+  1. Containment: legacy howling cells ≤ 52/280 (fb 0.35) and ≤ 64/280 (fb 0.55), half of main's
+     105/129. Dense rooms at L = msg(main) + 3 dB: tail < -20 dBFS in ≥ 90% of runs.
+  2. Voice false positives: the `noPath` voice probes (peak .25 and .8, boost on/off,
+     karaoke/cave) and step 11's 8-harmonic held notes (196/262/392/523 Hz): events == 0 and trim
+     0 dB in every run.
+  3. Pure tones (the bd2bd73 failure case): `noPath` "held 440 Hz -20 dBFS", "whistle 1.5k -23 dBFS",
+     "held 440 Hz -6 dBFS", plus a new near-sinusoidal "oo" probe (f0 330 Hz then 660 Hz, 2nd
+     harmonic -15 dB, 3rd -25 dB, 3 s each). The harmonic test cannot reject these, so this gate
+     bounds the damage instead of requiring zero: trim never exceeds one step (4 dB), and the trim
+     is back to 0 dB within 15 s after the tone stops. Print the event count per probe.
+  4. NaN/Inf recovery and reopen: same as step 15 gate 3.
+  5. CPU (reported): detector µs/block against main's µs/block.
+- Tune the hot fraction, the 20 dB / 12 dB / 300 ms thresholds and the step size only. If gate 1 or
+  2 still fails, no guard ships (cut rule 1 stands).
+- If it passes: steps 16 and 17 wire the guard as written there, with the `afc_` / `fc_*` lines
+  replaced by the detector (`det_.process(buf, numFrames)` right before `guard_.process(...,
+  det_.evidenceDb())`). Device gate 1 of step 16 does not apply (no canceller to A/B); checks 2-6
+  do, plus: whistle a steady note near the phone for 5 s on speaker and note the trim (must be
+  ≤ 4 dB and recover).
 
 ## Step 16 — [NATIVE] Android: wire canceller + guard in speaker mode (replaces step 7)
 Files: `audio_engine.h`, `audio_engine.cpp`, `jni_bridge.cpp`,
@@ -565,12 +631,12 @@ Files: `ios/Runner/DspBridge.h`, `ios/Runner/DspBridge.mm`, `ios/Runner/AudioEng
 ## Shipping order and review notes
 - Ship anytime: 1 (ops/tool), 2, 3, 4, 10, all Dart/docs only.
 - Native, sequential: 5 (done) → 11 → 12 → 13 → 14 → 15 → 16 → 17. Steps 6, 7 and 8 are
-  superseded and must not be built. Step 9 ships with 16 even if 17 slips, because iOS simply
+  superseded and must not be built. Step 15F replaces 12-15 only under cut rule 1. Step 9 ships with 16 even if 17 slips, because iOS simply
   reports no howl count.
 - Stop points: after 12 (cut rule 1/2), after 13 (cut rule 3), at 16/17 device checks (cut rules
   5/6). Each stop leaves main in a shippable state, because 11-15 add no app wiring.
-- [NATIVE] steps that need DSP/realtime review: 5 (harness), 11, 12, 13, 15, 16, 17 (14 only if it
-  changes the app).
+- [NATIVE] steps that need DSP/realtime review: 5 (harness), 11, 12, 13, 15, 15F, 16, 17 (14 only if
+  it changes the app).
 - Unverified items to keep in mind: GA's documented Android-only scope of app_remove, the exact
   build behind App Store 1.0.2, App Store `ct`/`pt` tracking, whether share text survives per
   target, the contents of PMC7545262, how much the existing 8 Hz shift moves *perceived* sung

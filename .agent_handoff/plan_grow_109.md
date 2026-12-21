@@ -6,7 +6,8 @@ written and is untracked). Anchors below were read on that commit. Line numbers 
 and 9 land; every step names the function or symbol next to the line so the coder can re-anchor with
 one grep.
 
-Source: `.agent_handoff/competitor_echo_mic.md` (Play listing, scraped 2026-12-21).
+Source: `.agent_handoff/competitor_echo_mic.md` (Play listing, scraped 2026-12-21) and
+`.agent_handoff/competitor_echo_mic_apk.md` (APK 1.8.8 structure; "Competitor reference" notes below).
 1.0.8 (`.agent_handoff/plan_grow_108.md`) is not changed or duplicated here. Steps marked
 **[NATIVE]** touch the audio engine or its bridges; **[PAYMENT]** touch purchases, entitlement or ads.
 Both need a negative review (a reviewer looking specifically for what can break: realtime safety,
@@ -128,7 +129,18 @@ margin calibrated in the sim (separately for "speaker mode with AFC" and "plain 
 is stored per route + device name + system volume step and shown as a marker on the volume slider.
 It is advice, not a hard cap. Wired earphones skip the check (no acoustic loop).
 
-Cut rule: if 1.0.8 step 13 (delay estimator) is cut, the safe-gain check is cut too.
+Cut rule: if 1.0.8 step 13 (delay estimator) is cut, S1-S3 are cut and step S-R (ring-out
+fallback) is built instead.
+
+Competitor reference (APK §3): theirs is a ring-out. With the mic live and the user talking, it
+raises gain +1 dB every 1.5 s without a detection, lets its howl detector notch and cut on a hit,
+and stores (highest stable gain − 3 dB) per output type + product name. **Keep ours as the primary
+method.** It never makes the room howl, takes about 4 s instead of up to 1.5 s per dB of headroom
+(about 36 s from 0 to +24 dB), needs no speech from the user, and its error is bounded by sim gate
+S1-1. Ring-out has one real advantage: it needs no delay estimator or canceller, only a howl
+detector, and a detector error during ring-out (a voice or tone false hit) only lowers the result,
+which is the safe direction. That makes it the right fallback for the case where S1-S3 cannot
+exist, so it is added as step S-R rather than as a second button.
 
 #### Step S1 — [NATIVE] `gain_probe.h` + sim calibration (not wired)
 Files: new `android/app/src/main/cpp/gain_probe.h`, `android/app/src/main/cpp/afc.h` (additive
@@ -218,6 +230,28 @@ new `test/safe_gain_test.dart`.
 - Acceptance: `flutter analyze`; `flutter test test/safe_gain_test.dart` covers chainPeakDb for the
   karaoke preset on speaker vs. wired, safeMaster clamping, routeKey with empty name, stale volStep
   detection. `flutter test` passes.
+- Competitor reference: their key is output type + `productName` (ours adds the system volume step,
+  which theirs ignores although it changes the loop gain), and their "howls at the start gain → move
+  the speaker away" result maps to our "could not measure" text. No change.
+
+#### Step S-R — [NATIVE] Fallback: ring-out safe volume (only if 1.0.8 step 13 is cut)
+Files: `android/app/src/main/cpp/speaker_guard.h` (detector only), `audio_engine.h/.cpp`,
+`jni_bridge.cpp`, `AudioEnginePlugin.kt`, `tools/dsp_sim/speaker_sim.cpp`, then the S4 Dart files.
+Build only when S1-S3 are cut. Two coder runs: native + sim first, Dart second.
+- Detector: the `LoneToneDetector` specified in 1.0.8 step 15F (build that class and its gates 2-3
+  if 15F was not built). Run it on the speaker path at the 15F position and expose a monotonic
+  counter of confirmed tones as `"tone"` in the level map (same pattern as 1.0.8 step 16's `howl`).
+- Dart state machine in `safe_gain.dart` (pure, tested): start at the current master − 6 dB; every
+  1.5 s without a new `tone` count raise master by 1 dB (cap 1.0) and record it as stable; on a new
+  count drop master by 6 dB at once and finish. Result = last stable − 3 dB, clamped to
+  [0.05, 1.0]. A hit within the first 1.5 s gives "could not measure, move the phone away". Total cap
+  40 s. The dialog warns that the room will ring briefly. Speaker and Bluetooth only, as S4.
+- Sim gate (`speaker_sim.cpp`, same dense rooms × D × seeds as S1, voice source): run the state
+  machine in the sim with the detector on the chain output. (1) Safety: result ≤ msg(main) in
+  ≥ 95% of runs. (2) Ringing: total time with output above -20 dBFS that is not voice (tail
+  measure) ≤ 1 s per run. (3) No path: result is full volume.
+- S4's storage, marker and analytics are reused; `safe_result` gains `ringout_*` values so the two
+  methods stay separable in GA.
 
 ### Pitch score (free)
 
@@ -233,6 +267,9 @@ Files: new `lib/pitch_score.dart`, new `test/pitch_score_test.dart`.
 - Pure Dart, no Flutter imports. Tests: a synthetic perfectly-tuned melody scores ≥ 95, a melody 40
   cents off scores ≤ 40, a vibrato note is not punished more than 10 points versus straight, silence
   returns null, range reports the right note names.
+- Competitor reference (done step, note only): their score is the same shape (share of frames within
+  ±35 cents, steadiness from per-note standard deviation, range from notes held ≥ 0.2 s) on Java
+  YIN. Nothing to adopt.
 
 #### Step C2 — Dart: result card, best score, analytics
 Files: `lib/home_screen.dart`, `lib/analytics.dart`, new `test/pitch_score_home_test.dart`.
@@ -260,6 +297,12 @@ Files: new `lib/premium.dart`, `lib/main.dart`, new `test/premium_test.dart`.
 - `main.dart`: load after `Ads.loadEntitlement()`.
 - Tests: owned → active; grantTrial while owned → no-op; trial expires exactly at 15 min (fake
   clock); purchase during a trial keeps active and clears the trial; corrupt prefs value cleared.
+- Competitor reference (done step, note only): they store entitlement as one local
+  `premium_entitled` boolean, verified client-side, read directly by the ad SDK. Ours has the same
+  weakness: `Ads.grantRemoveAds` (`ads.dart:35-45`) sets the persisted `adsRemoved` flag and nothing
+  on main ever clears it (no `removed.value = false` in `lib/`), so a refunded purchase keeps Premium.
+  Not changed in 1.0.9 (no purchase data yet, and revoking on an empty store query risks taking a
+  paid entitlement away offline). Listed under unverified items.
 
 #### Step P2 — [PAYMENT] Dart: rewarded ad loader
 Files: `lib/ads.dart`, `lib/analytics.dart`, `test/ads_gate_test.dart`.
@@ -273,6 +316,10 @@ Files: `lib/ads.dart`, `lib/analytics.dart`, `test/ads_gate_test.dart`.
   {error_code}`.
 - Tests (extend `ads_gate_test.dart` style): no load when removed; earned callback grants; dismiss
   without reward does not grant.
+- Competitor reference (done step, note only): their rewarded ad unlocks **one feature for 10
+  minutes** (`ad_pass` key `until_ms:<feature>`, rejected if more than 10 min ahead), not "all
+  Premium for 15 minutes" as their listing says. Ours stays all Premium for 15 minutes with the banner
+  kept (owner decision 2026-12-21). Our 16-minute validity clamp is the same anti-clock-skew idea.
 
 #### Step P3 — [PAYMENT] Dart: Premium sheet and gate helper
 Files: `lib/remove_ads_sheet.dart` (rename to `lib/premium_sheet.dart`), `lib/home_screen.dart`,
@@ -341,7 +388,17 @@ Files: new `android/app/src/main/cpp/offline_fx.h`, new `tools/dsp_sim/offline_s
   frames)` (echo → reverb → limiter from `compressor.h`, in that order), `tailFrames()` (until the
   echo has decayed below -60 dB, max 4 s). No gain/boost/EQ/gate: the file is not a mic.
 - Small `WavWriter` (16-bit PCM, header patched on close) inside the same header; reuse nothing from
-  `recorder.h` (that one is realtime-threaded).
+  `recorder.h` (that one is realtime-threaded). It writes to a path the caller gives; F2/F3 pass a
+  temporary path outside the recordings directory and move the file in only after `close()`.
+- Competitor reference: their offline render is the live echo object run sample by sample, a 4 s
+  tail trimmed 50 ms after the last sample above -60 dB, a single gain-down to peak 0.89 when
+  needed, the whole file in a `float[]` in memory ("audio too large for memory" on long files), and
+  resampling to 44.1 kHz with a boxcar filter and linear interpolation. Ours keeps: chunked rendering
+  (no whole-file buffer), processing at the file's own sample rate (no resampler), and the limiter
+  instead of the post-render gain (a gain pass would need the whole output first). Adopted: writing
+  to a `.part`-style temporary file and renaming at the end (see F2/F3), because the recordings list
+  shows every `.wav` in the directory (`recordings_screen.dart:51-54`), so a half-written or crashed
+  `echo_*.wav` would otherwise appear, play and share as a broken file.
 - Sim: render a 2 s tone burst and a speech-like noise file; gates: output finite, peak ≤ limiter
   ceiling, tail length within bounds, deterministic (two runs byte-identical), feedback 0 + reverb 0
   equals input within limiter.
@@ -358,13 +415,14 @@ needed; prefer header-only).
   `MediaMetadataRetriever`) or null. No storage permission needed.
 - `render {uri, maxSeconds, delayMs, feedback, tone, reverbMix}` on a worker thread:
   `MediaExtractor` + `MediaCodec` to PCM, convert to float, up to `maxSeconds` of input, chunked
-  through JNI into `OfflineFx`, then the tail, written to `recordingsDir()/echo_<stem>.wav`
-  (reuse the unique-name logic at `AudioEnginePlugin.kt:197-201`). Progress and result via an
+  through JNI into `OfflineFx`, then the tail, written to `cacheDir/echo_render.tmp` and moved to
+  `recordingsDir()/echo_<stem>.wav` only after the writer closes (reuse the unique-name logic at
+  `AudioEnginePlugin.kt:197-201`). Progress and result via an
   EventChannel (`{type: progress, p}` / `{type: done, path}` / `{type: error, code}`), `cancel`
-  deletes the partial file. Refuse while the live engine is recording (free-space check as
+  and errors delete the temporary file; plugin start deletes a leftover one. Refuse while the live engine is recording (free-space check as
   `:193-196`).
 - Acceptance: `flutter build apk --debug`; manual: an MP3, an M4A and a WAV each render; cancel
-  leaves no file.
+  leaves no file; the recordings list opened during a render shows no `echo_` entry until done.
 
 #### Step F3 — [NATIVE] iOS: picker, decode, render
 Files: `ios/Runner/DspBridge.h`, `DspBridge.mm`, `ios/Runner/AudioEnginePlugin.swift`,
@@ -374,7 +432,9 @@ Files: `ios/Runner/DspBridge.h`, `DspBridge.mm`, `ios/Runner/AudioEnginePlugin.s
   `AudioEnginePlugin.swift`, registered in `AppDelegate.swift` the same way `AudioEnginePlugin` is,
   same channel name and event contract as F2. `UIDocumentPickerViewController(forOpeningContentTypes:
   [.audio], asCopy: true)`; decode with `AVAudioFile` reading in chunks in its processing format
-  (float), render through `ofx_*`, write WAV with `AVAudioFile` (linear PCM 16-bit settings).
+  (float), render through `ofx_*`, write WAV with `AVAudioFile` (linear PCM 16-bit settings) to
+  `NSTemporaryDirectory()` and move it into the recordings directory only when done (same reason as
+  F1; delete it on cancel or error).
   Files that cannot be opened (DRM) return `error {code: unreadable}`.
 - Acceptance: CI `ios` job; device check in section D.
 
@@ -456,6 +516,8 @@ deny by default when entitlement is unknown).
   section D check answers it; T_afc may need a device-measured offset).
 - Screen-off operation on current Android versions (claimed by the foreground service, not tested
   here).
+- Entitlement is a sticky local flag (`adsRemoved`), never revoked on refund; the competitor has the
+  same structure. Revisit with purchase data (see P1 note).
 - Whether install gap vs. the competitor is driven by features or by listing/ASO; nothing here
   measures that. Watch Play Console store-listing conversion before and after the D1/O5 update.
 
