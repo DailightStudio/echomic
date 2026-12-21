@@ -891,12 +891,26 @@ void main() {
       expect(t.positionMs, inInclusiveRange(900, 1000));
     }, timeout: _long);
 
+    /// The peak of the first audio the player's buffer got after a seek to [ms], a place inside the length it has
+    /// for the file (a DEBUG build reports it); -1: no audio within [waitMs].
+    Future<double> peakAfterSeek(int ms, {int waitMs = 10000}) async {
+      const audio = MethodChannel('com.dailightstudio.echomic/audio');
+      await MrPlayer.instance.seek(ms);
+      final sw = Stopwatch()..start();
+      while (sw.elapsedMilliseconds < waitMs) {
+        final s = (await audio.invokeMethod<Map<Object?, Object?>>('mrState'))!;
+        final peak = (s['firstPeak'] as num?)?.toDouble() ?? -1;
+        if (((s['positionMs'] as num).toInt() - ms).abs() <= 100 && peak > 0) return peak;
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      return -1;
+    }
+
     // Waveform round 7, item 4. Where a seek lands, told by the audio (the position the player reports is the one
     // it was asked for). The file is VBR, 64 kbps then 128, and its header says twice its length: a seek that maps
     // the time onto the bytes in a straight line, or by that header, lands seconds away. Each second of it has a
     // level of its own, 1.5 dB above the one before.
     test('a seek in an MP3 whose header overstates its length lands on that time of the audio', () async {
-      const audio = MethodChannel('com.dailightstudio.echomic/audio');
       _mrDir.createSync(recursive: true);
       final f = writeMp3('${_mrDir.path}/mr_marker.mp3', markerFrames(1000), claimed: 2000);
       files.add(f);
@@ -909,26 +923,13 @@ void main() {
       await mr.setDuration(f.path, r['durationMs'] as int);
       await lengthSettles(26122);
 
-      /// The peak of the first audio the player's buffer got after a seek to [ms]; -1: none within 10 s.
-      Future<double> peakAt(int ms) async {
-        await mr.seek(ms);
-        final sw = Stopwatch()..start();
-        while (sw.elapsedMilliseconds < 10000) {
-          final s = (await audio.invokeMethod<Map<Object?, Object?>>('mrState'))!;
-          final peak = (s['firstPeak'] as num?)?.toDouble() ?? -1;
-          if (((s['positionMs'] as num).toInt() - ms).abs() <= 100 && peak > 0) return peak;
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-        }
-        return -1;
-      }
-
       // second 0 is second 0 wherever in it a seek lands
-      final base = await peakAt(400);
+      final base = await peakAfterSeek(400);
       // forward, into the 128 kbps half, back, and near the end; .4: the first chunk stays inside the second
       const targets = [5400, 20400, 10400, 25400, 13400, 1400];
       final landed = <double>[];
       for (final ms in targets) {
-        final p = await peakAt(ms);
+        final p = await peakAfterSeek(ms);
         landed.add(p > 0 && base > 0 ? 4 * math.log(p / base) / math.ln2 : double.nan);
       }
       await mr.unload();
@@ -943,7 +944,9 @@ void main() {
 
     // Waveform round 7, item 3. Frames in the middle of a file that cannot be decoded are not its end: what was
     // read up to them is shown, and is not stored as the length of the file. (Or the decoder steps over them:
-    // then the file is whole.) What must not be is a file cut there and stored as complete.
+    // then the file is whole.) What must not be is a file cut there and stored as complete while there is audio
+    // after that place. Whether there is, the player says: loaded with no length given, it goes by the container's;
+    // it is seeked past that place (where the container has anything there).
     test('an MP3 with frames that cannot be decoded in its middle is not stored as ending there', () async {
       _mrDir.createSync(recursive: true);
       final rnd = math.Random(7);
@@ -959,19 +962,27 @@ void main() {
         'another_format': () => Uint8List(417)..setAll(0, [0xFF, 0xF3, 0x90, 0xC4]),
       };
       for (final k in kinds.entries) {
-        final f = writeMp3(
-            '${_mrDir.path}/peaks_bad_${k.key}.mp3',
-            [for (var i = 0; i < 1000; i++) i >= 500 && i < 510 ? k.value() : mp3Frame(gain: 190)],
-            claimed: 1000);
+        final frames = [for (var i = 0; i < 1000; i++) i >= 500 && i < 510 ? k.value() : mp3Frame(gain: 190)];
+        final f = writeMp3('${_mrDir.path}/peaks_bad_${k.key}.mp3', frames, claimed: 1000);
         files.add(f);
         final r = await ask({'path': f.path, 'count': 160});
         final again = await ask({'path': f.path, 'count': 160});
-        print('RESULT peaks bad middle (${k.key}): ${r['error'] ?? r['durationMs']} complete=${r['complete']} '
-            'again cached=${again['cached']}');
         expect(r['error'], isNull, reason: '${k.key}: $r');
+        final length = r['durationMs'] as int;
+        // the audio the player finds 3 s and 7 s past the place the peaks ended at (-1: none)
+        var container = -1;
+        final after = <double>[];
+        for (final ms in [length + 3000, length + 7000]) {
+          final loaded = await MrPlayer.instance.load(f.path);
+          container = loaded.durationMs ?? -1;
+          if (ms < container - 1000) after.add(await peakAfterSeek(ms, waitMs: 2000));
+          await MrPlayer.instance.unload();
+        }
+        print('RESULT peaks bad middle (${k.key}): $length complete=${r['complete']} again cached=${again['cached']} '
+            'container=$container audio after=$after');
         if (r['complete'] == true) {
-          expect(r['durationMs'] as int, greaterThan(25000),
-              reason: '${k.key}: cut at the bad frames (13.1 s) and stored as the whole file');
+          expect(after.where((p) => p > 0), isEmpty,
+              reason: '${k.key}: stored as $length ms long, and there is audio after that');
         } else {
           expect(again['cached'], isFalse, reason: k.key);
         }
