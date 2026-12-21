@@ -797,6 +797,21 @@ void main() {
       expect(deletedFiles(), ['/mr/b.mp3']);
     });
 
+    testWidgets('the more menu deletes with confirm and undo', (tester) async {
+      nativeFiles = [_file('a.mp3'), _file('b.mp3', title: 'Other')];
+      await pumpHome(tester);
+      await tester.tap(find.byKey(const Key('mrAdd')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('mrMore:/mr/b.mp3')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('삭제'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('mrDeleteConfirm')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('mrUndoBar')), findsOneWidget);
+      expect(find.text('Other'), findsNothing);
+    });
+
     testWidgets('a long press deletes too (no swipe needed), with undo',
         (tester) async {
       nativeFiles = [_file('a.mp3'), _file('b.mp3', title: 'Other')];
@@ -883,7 +898,8 @@ void main() {
           tester.widget<IconButton>(find.byKey(const Key('mrPlay')));
       expect(play().onPressed, isNull);
       expect(find.text('MR 볼륨'), findsOneWidget);
-      expect(find.text('00:00 / 01:30'), findsOneWidget);
+      expect(find.text('00:00'), findsOneWidget);
+      expect(find.text('01:30'), findsOneWidget);
 
       await startEngine(tester);
       expect(find.text('먼저 시작을 눌러 주세요'), findsNothing);
@@ -1293,13 +1309,13 @@ void main() {
       nativeFiles = [_file('a.mp3')];
       await pumpHome(tester);
       await loadFromRecent(tester);
-      expect(find.text('00:00 / 01:30'), findsOneWidget);
+      expect(find.text('00:00'), findsOneWidget);
 
       final slider = find.byType(Slider).first;
       final g = await tester.startGesture(tester.getCenter(slider));
       await g.moveBy(const Offset(40, 0));
       await tester.pump();
-      expect(find.text('00:00 / 01:30'), findsNothing); // thumb is mid-track
+      expect(find.text('00:00'), findsNothing); // thumb is mid-track
 
       await tester.tap(find.byKey(const Key('mrClose')));
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
@@ -1307,7 +1323,7 @@ void main() {
       expect(find.byKey(const Key('mrAdd')), findsOneWidget);
 
       await loadFromRecent(tester);
-      expect(find.text('00:00 / 01:30'), findsOneWidget,
+      expect(find.text('00:00'), findsOneWidget,
           reason: 'the new song starts at 0, not at the old drag position');
       await g.up();
     });

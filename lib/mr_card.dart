@@ -110,24 +110,20 @@ class _MrCardState extends State<_MrCard> {
             ),
           );
         }
-        return Card(
+        return Panel(
           key: const Key('mrCard'),
           margin: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text('MR', style: tt.titleMedium),
-                const SizedBox(height: 8),
-                if (_c.importing)
-                  _progress('MR을 가져오는 중…', onCancel: _c.cancelImport)
-                else if (_c.loading)
-                  _progress('불러오는 중…')
-                else
-                  ..._player(tt),
-              ],
-            ),
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (_c.importing)
+                _progress('MR을 가져오는 중…', onCancel: _c.cancelImport)
+              else if (_c.loading)
+                _progress('불러오는 중…')
+              else
+                ..._player(tt),
+            ],
           ),
         );
       },
@@ -169,21 +165,35 @@ class _MrCardState extends State<_MrCard> {
     return [
       Row(
         children: [
+          const _CoverTile(size: 52, radius: 14, colors: kCoverGradient),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('MR 반주', style: tt.bodySmall?.copyWith(color: _kLavender)),
+                Text(
+                  item.title.isEmpty ? '제목 없음' : item.title,
+                  key: const Key('mrTitle'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
           IconButton.filled(
             key: const Key('mrPlay'),
             tooltip: playing ? 'MR 일시정지' : 'MR 재생',
+            style: IconButton.styleFrom(
+              backgroundColor: const Color(0xFFE6D6FF),
+              foregroundColor: const Color(0xFF2A1E4A),
+              disabledBackgroundColor: const Color(0x33E6D6FF),
+              minimumSize: const Size(48, 48),
+            ),
             onPressed: _c.canPlay ? (playing ? _c.pause : _c.play) : null,
             icon: Icon(playing ? Icons.pause : Icons.play_arrow),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              item.title.isEmpty ? '제목 없음' : item.title,
-              key: const Key('mrTitle'),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: tt.bodyLarge,
-            ),
           ),
           IconButton(
             key: const Key('mrClose'),
@@ -201,27 +211,47 @@ class _MrCardState extends State<_MrCard> {
         Text('먼저 시작을 눌러 주세요',
             key: const Key('mrStartHint'),
             style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
-      // Said before the singer finds out at second 60 (an owner or a take that starts in a trial has no cap).
-      if (!Premium.entitled)
-        Text(kMrFreeCapNote,
-            key: const Key('mrFreeCapNote'),
-            style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
-      _SliderTile(
+      const SizedBox(height: 8),
+      Semantics(
         label: '재생 위치',
-        value: pos,
-        min: 0,
-        max: max,
-        valueLabel: '${formatMmSs(pos.round())} / ${formatMmSs(dur)}',
-        onChanged: dur > 0 && !broken
-            ? (v) => setState(() {
-                  _drag = v;
-                  _dragItem = item;
-                })
-            : null,
-        onChangeEnd: (v) {
-          setState(() => _drag = null);
-          _c.seek(v.round());
-        },
+        value: '${formatMmSs(pos.round())} / ${formatMmSs(dur)}',
+        child: SizedBox(
+          height: 48,
+          child: SliderTheme(
+            data: SliderTheme.of(context).copyWith(trackHeight: 4),
+            child: Slider(
+              value: pos,
+              min: 0,
+              max: max,
+              padding: const EdgeInsets.symmetric(horizontal: 9),
+              onChanged: dur > 0 && !broken
+                  ? (v) => setState(() {
+                        _drag = v;
+                        _dragItem = item;
+                      })
+                  : null,
+              onChangeEnd: (v) {
+                setState(() => _drag = null);
+                _c.seek(v.round());
+              },
+            ),
+          ),
+        ),
+      ),
+      ExcludeSemantics(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 9),
+          child: Row(
+            children: [
+              Text(formatMmSs(pos.round()),
+                  style: tt.bodySmall?.copyWith(
+                      color: _kLavender, fontWeight: FontWeight.w700)),
+              const Spacer(),
+              Text(formatMmSs(dur),
+                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+            ],
+          ),
+        ),
       ),
       _SliderTile(
         label: 'MR 볼륨',
@@ -232,6 +262,22 @@ class _MrCardState extends State<_MrCard> {
         onChanged: _c.setVolume,
         onChangeEnd: (_) => _c.saveVolume(),
       ),
+      // Said before the singer finds out at second 60 (an owner or a take that starts in a trial has no cap).
+      if (!Premium.entitled) ...[
+        const Divider(height: 16),
+        Row(
+          children: [
+            const ExcludeSemantics(
+                child: Icon(Icons.schedule_rounded, size: 18, color: kPremium)),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(kMrFreeCapNote,
+                  key: const Key('mrFreeCapNote'),
+                  style: tt.bodyMedium?.copyWith(color: kPremium)),
+            ),
+          ],
+        ),
+      ],
     ];
   }
 }
@@ -269,23 +315,53 @@ class _MrSheetState extends State<_MrSheet> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 4),
-              child: Text('MR 넣기', style: tt.titleMedium),
+              padding: const EdgeInsets.fromLTRB(20, 0, 12, 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Semantics(
+                      header: true,
+                      child: Text('MR 넣기',
+                          style: tt.headlineSmall
+                              ?.copyWith(fontWeight: FontWeight.w800)),
+                    ),
+                  ),
+                  const SheetCloseButton(),
+                ],
+              ),
             ),
-            ListTile(
-              key: const Key('mrPickFile'),
-              leading: const Icon(Icons.folder_open),
-              title: const Text('파일에서 고르기'),
-              onTap: () => Navigator.pop(context, _MrAction.pick),
-            ),
-            ListTile(
-              key: const Key('mrPickDevice'),
-              leading: const Icon(Icons.music_note),
-              title: const Text('내 폰 노래'),
-              onTap: () => Navigator.pop(context, _MrAction.device),
+            Panel(
+              padding: EdgeInsets.zero,
+              margin: const EdgeInsets.symmetric(horizontal: 16),
+              child: Material(
+                type: MaterialType.transparency,
+                borderRadius: BorderRadius.circular(kRadiusPanel),
+                clipBehavior: Clip.antiAlias,
+                child: Column(
+                  children: [
+                    ListTile(
+                      key: const Key('mrPickFile'),
+                      leading: const Icon(Icons.folder_open_outlined,
+                          color: _kLavender),
+                      title: const Text('파일에서 고르기'),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: () => Navigator.pop(context, _MrAction.pick),
+                    ),
+                    const Divider(height: 1, indent: 16, endIndent: 16),
+                    ListTile(
+                      key: const Key('mrPickDevice'),
+                      leading: const Icon(Icons.music_note_rounded,
+                          color: _kLavender),
+                      title: const Text('내 폰 노래'),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: () => Navigator.pop(context, _MrAction.device),
+                    ),
+                  ],
+                ),
+              ),
             ),
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
               child: Text('MR 파일은 이 폰 안에만 저장돼요',
                   style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
             ),
@@ -302,7 +378,8 @@ class _MrSheetState extends State<_MrSheet> {
             const Divider(height: 1),
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 12, 20, 4),
-              child: Text('최근 MR', style: tt.titleSmall),
+              child: Text('최근 MR',
+                  style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
             ),
             if (items.isEmpty)
               Padding(
@@ -380,12 +457,39 @@ class _MrSheetState extends State<_MrSheet> {
 
   Widget _row(BuildContext context, MrItem it) {
     final isLoaded = controller.loaded?.file == it.file;
+    final cs = Theme.of(context).colorScheme;
+    final idx = controller.library.items.indexOf(it);
     final tile = ListTile(
       key: ValueKey('mrItem:${it.file}'),
-      leading: Icon(isLoaded ? Icons.check_circle : Icons.audio_file),
+      leading: _CoverTile(
+        size: 48,
+        radius: 12,
+        colors: _kCoverPresets[(idx < 0 ? 0 : idx) % _kCoverPresets.length],
+        icon: isLoaded ? Icons.check_rounded : Icons.music_note_rounded,
+      ),
       title: Text(it.title.isEmpty ? '제목 없음' : it.title,
           maxLines: 1, overflow: TextOverflow.ellipsis),
       subtitle: Text(formatMmSs(it.durationMs)),
+      trailing: isLoaded
+          ? null
+          : PopupMenuButton<int>(
+              key: ValueKey('mrMore:${it.file}'),
+              tooltip: '더 보기',
+              icon: const Icon(Icons.more_vert_rounded),
+              itemBuilder: (_) => [
+                PopupMenuItem(
+                  value: 0,
+                  child: Row(
+                    children: [
+                      Icon(Icons.delete_outline_rounded, color: cs.error),
+                      const SizedBox(width: 12),
+                      Text('삭제', style: TextStyle(color: cs.error)),
+                    ],
+                  ),
+                ),
+              ],
+              onSelected: (_) => _confirmDelete(context, it),
+            ),
       onTap: () => Navigator.pop(context, it),
       onLongPress: controller.loaded?.file == it.file
           ? null
@@ -406,6 +510,46 @@ class _MrSheetState extends State<_MrSheet> {
       child: tile,
     );
   }
+}
+
+const Color _kLavender = Color(0xFFC9A8FF);
+
+const List<List<Color>> _kCoverPresets = [
+  kCoverGradient,
+  [Color(0xFF6C8EE0), Color(0xFF4A5BA8)],
+  [Color(0xFFF08A7A), Color(0xFFB5577A)],
+  [Color(0xFF3FB5A8), Color(0xFF3A6A9E)],
+];
+
+/// Gradient cover square (the mockups' album art) with a centred icon.
+class _CoverTile extends StatelessWidget {
+  const _CoverTile({
+    required this.size,
+    required this.radius,
+    required this.colors,
+    this.icon = Icons.album_rounded,
+  });
+
+  final double size;
+  final double radius;
+  final List<Color> colors;
+  final IconData icon;
+
+  @override
+  Widget build(BuildContext context) => ExcludeSemantics(
+        child: Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: colors),
+            borderRadius: BorderRadius.circular(radius),
+          ),
+          child: Icon(icon, color: Colors.white, size: size * 0.54),
+        ),
+      );
 }
 
 /// Phone songs (Android MediaStore), searchable by title or artist.
