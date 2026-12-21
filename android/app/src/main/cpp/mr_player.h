@@ -13,8 +13,13 @@
 //
 // Everything the audio thread owns is changed by the other threads only through two seqlocks
 // (ctlGen_ for prepare/load/unload, gen_ for seeks), so render never blocks, allocates or logs.
-// Contract: at most one prepare()/load()/unload() is issued per audio block (the resampler table is
-// double buffered); prepare() runs while the streams are stopped.
+// One-shot events (flush on load/unload, history clear on prepare) are generation counters, not
+// flags: any number of prepare()/load()/unload() calls between two audio blocks each take effect
+// (the audio thread applies the newest flush point once, and the history clear once).
+// Contract: prepare() runs while the streams are stopped; load()/unload() run with the producer
+// stopped. The resampler table is double buffered: while the audio thread is running, issue at most
+// one publish that re-plans it (a load/prepare with a new rate pair) per audio block; with the
+// streams stopped any number is fine.
 //
 // Position bookkeeping: the ring is indexed by an absolute, ever increasing stream index (head_).
 // A seek or load starts a new segment at idxBase_ (= head_ when it was issued); file frame of ring
@@ -40,6 +45,7 @@ public:
     static constexpr double kCutoff = 0.46;       // of min(fileRate, streamRate)
     static constexpr int kMaxRecDelayFrames = kHistFrames - 2 * kHistGuard;
     static constexpr int kStateNone = 0, kStatePaused = 1, kStatePlaying = 2, kStateEnded = 3;
+    static constexpr int kStateError = 4;         // loaded, but unplayable at the current stream rate
     static constexpr int kLoadOk = 0, kLoadUnsupportedRate = 1, kLoadBadArgs = 2;
 
     MrPlayer()
@@ -52,8 +58,8 @@ public:
 
     // ---- control thread ---------------------------------------------------------------------
     // Re-plans the resampler for the new stream rate, clears the history, keeps ring and position.
-    // Returns false when a loaded file is now above 2x the stream rate (the player then outputs
-    // silence until the next load).
+    // Returns false when a loaded file is now above 2x the stream rate: the player outputs silence and
+    // state() reports kStateError until a prepare() with a usable rate (or a new load/unload).
     bool prepare(int streamRate) {
         if (streamRate < 8000 || streamRate > 384000) return false;
         std::lock_guard<std::mutex> lk(ctlMtx_);
@@ -77,8 +83,9 @@ public:
         posFrames_.store(0, std::memory_order_relaxed);
         posMs_.store(0, std::memory_order_relaxed);
         loaded_.store(ctlLoaded_, std::memory_order_relaxed);
-        publish(true, false);
-        return ctlLoaded_ ? kLoadOk : kLoadUnsupportedRate;
+        const bool ok = publish(true, false);
+        releaseRing();
+        return (ctlLoaded_ && ok) ? kLoadOk : kLoadUnsupportedRate;
     }
 
     void unload() {
@@ -91,6 +98,7 @@ public:
         posMs_.store(0, std::memory_order_relaxed);
         durationMs_.store(0, std::memory_order_relaxed);
         publish(true, false);
+        releaseRing();
     }
 
     void setPlaying(bool p) { playing_.store(p, std::memory_order_relaxed); }
@@ -139,7 +147,8 @@ public:
     }
 
     void markEnd() {
-        endAt_.store(head_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        // release: a reader that sees this end position also sees the gen_ bump of the seek before it
+        endAt_.store(head_.load(std::memory_order_relaxed), std::memory_order_release);
         endGen_.store(gen_.load(std::memory_order_relaxed), std::memory_order_release);
     }
 
@@ -190,6 +199,7 @@ public:
     uint32_t underruns() const { return underruns_.load(std::memory_order_relaxed); }
     int state() const {
         if (!loaded_.load(std::memory_order_relaxed)) return kStateNone;
+        if (unsupp_.load(std::memory_order_relaxed)) return kStateError;
         if (ended_.load(std::memory_order_relaxed)) return kStateEnded;
         return playing_.load(std::memory_order_relaxed) ? kStatePlaying : kStatePaused;
     }
@@ -265,13 +275,25 @@ private:
         cfSr_.store(ctlSr_, std::memory_order_relaxed);
         cfTab_.store(tab, std::memory_order_relaxed);
         cfH_.store(H, std::memory_order_relaxed);
-        cfFlushAt_.store(head_.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        cfFlags_.store((flush ? 1 : 0) | (histClear ? 2 : 0), std::memory_order_relaxed);
-        if (flush) endGen_.store(~0u, std::memory_order_relaxed);
+        if (flush) {  // the flush point and generation move together; prepare() leaves them alone
+            cfFlushAt_.store(head_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            cfSeekGen_.store(gen_.load(std::memory_order_acquire) & ~1u, std::memory_order_relaxed);
+            cfFlushGen_.store(cfFlushGen_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            endGen_.store(~0u, std::memory_order_release);
+        }
+        if (histClear) cfHistGen_.store(cfHistGen_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         ctlGen_.store(g + 2, std::memory_order_release);
         ctlTab_ = tab;
         ctlH_ = H;
+        unsupp_.store(!ok, std::memory_order_relaxed);
         return ok;
+    }
+
+    // load()/unload() (producer stopped): everything pushed so far is dead, so give the producer the
+    // whole ring now instead of when the next block runs. A block still in flight may store an older
+    // tail afterwards; that only makes freeFrames() smaller (safe).
+    void releaseRing() {
+        tail_.store(head_.load(std::memory_order_relaxed), std::memory_order_release);
     }
 
     // ---- audio-thread side --------------------------------------------------------------------
@@ -298,7 +320,9 @@ private:
         const int tab = cfTab_.load(std::memory_order_relaxed);
         const int H = cfH_.load(std::memory_order_relaxed);
         const int64_t flushAt = cfFlushAt_.load(std::memory_order_relaxed);
-        const int flags = cfFlags_.load(std::memory_order_relaxed);
+        const uint32_t flushGen = cfFlushGen_.load(std::memory_order_relaxed);
+        const uint32_t histGen = cfHistGen_.load(std::memory_order_relaxed);
+        const uint32_t seekGen = cfSeekGen_.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         if (ctlGen_.load(std::memory_order_relaxed) != g1) return;  // retry next call
         seenCtl_ = g1;
@@ -310,17 +334,29 @@ private:
         if (!cIdentity_ && fr > 0 && sr > 0 && !unsupp) {
             tabUse_ = tab;
             H_ = H;
-            step_ = (uint64_t)((double)fr / (double)sr * 4294967296.0 + 0.5);
+            // exact rational step fr/sr in 32.32: floor plus a Bresenham remainder (no long-term drift)
+            const uint64_t num = (uint64_t)fr << 32;
+            step_ = num / (uint64_t)sr;
+            stepRem_ = num % (uint64_t)sr;
+            stepDen_ = (uint64_t)sr;
+            errAcc_ = 0;
         }
-        if (flags & 1) {
+        if (flushGen != seenFlush_) {  // newest flush point wins; older ones are covered by it
+            seenFlush_ = flushGen;
             rp_ = flushAt;
             frac_ = 0;
+            errAcc_ = 0;
             idxBase_ = flushAt;
             posBase_ = 0;
             cEnded_ = false;
+            ended_.store(false, std::memory_order_relaxed);
+            posFrames_.store(0, std::memory_order_relaxed);
+            posMs_.store(0, std::memory_order_relaxed);
+            seenSeek_ = seekGen;  // seeks issued before the load are void; later ones stay pending
             startDeclick();
         }
-        if (flags & 2) {
+        if (histGen != seenHist_) {
+            seenHist_ = histGen;
             histLo_.store(0, std::memory_order_relaxed);
             histHi_.store(0, std::memory_order_release);
         }
@@ -336,6 +372,7 @@ private:
         seenSeek_ = g1;
         rp_ = fa;
         frac_ = 0;
+        errAcc_ = 0;
         idxBase_ = fa;
         posBase_ = sp;
         cEnded_ = false;
@@ -369,7 +406,9 @@ private:
         float acc = 0.0f;
         for (int j = 0; j < nT; ++j) acc += (c0[j] + w * (c1[j] - c0[j])) * x[j];
         s = acc;
-        const uint64_t tt = (uint64_t)frac_ + step_;
+        uint64_t tt = (uint64_t)frac_ + step_;
+        errAcc_ += stepRem_;
+        if (errAcc_ >= stepDen_) { errAcc_ -= stepDen_; ++tt; }
         rp_ += (int64_t)(tt >> 32);
         frac_ = (uint32_t)tt;
         return kFetchOk;
@@ -383,7 +422,7 @@ private:
             syncSeek();
             const int64_t h = head_.load(std::memory_order_acquire);
             const uint32_t eg = endGen_.load(std::memory_order_acquire);
-            const int64_t e = (eg == seenSeek_) ? endAt_.load(std::memory_order_relaxed) : -1;
+            const int64_t e = (eg == seenSeek_) ? endAt_.load(std::memory_order_acquire) : -1;
             const uint32_t g = gen_.load(std::memory_order_acquire);
             if (g == seenSeek_ || g == seenSeek_ + 1) {  // +1: a seek is being set up, nothing new pushed yet
                 e_ = e;
@@ -467,8 +506,9 @@ private:
     // control -> consumer (seqlock ctlGen_)
     std::atomic<uint32_t> ctlGen_{0};
     std::atomic<bool> cfLoaded_{false}, cfUnsupp_{false};
-    std::atomic<int> cfFr_{0}, cfSr_{0}, cfTab_{0}, cfH_{0}, cfFlags_{0};
+    std::atomic<int> cfFr_{0}, cfSr_{0}, cfTab_{0}, cfH_{0};
     std::atomic<int64_t> cfFlushAt_{0};
+    std::atomic<uint32_t> cfFlushGen_{0}, cfHistGen_{0}, cfSeekGen_{0};  // one-shot events: counters
     std::mutex ctlMtx_;
     int ctlFr_ = 0, ctlSr_ = 0, ctlTab_ = 0, ctlH_ = 0;
     bool ctlLoaded_ = false;
@@ -479,16 +519,16 @@ private:
     std::atomic<int> recDelay_{0};
 
     // consumer -> everyone
-    std::atomic<bool> loaded_{false}, ended_{false};
+    std::atomic<bool> loaded_{false}, ended_{false}, unsupp_{false};
     std::atomic<int64_t> posFrames_{0}, posMs_{0}, durationFrames_{0}, durationMs_{0};
     std::atomic<uint32_t> underruns_{0};
     std::atomic<int64_t> histLo_{0}, histHi_{0};
 
     // consumer-owned
-    uint32_t seenCtl_ = 0, seenSeek_ = 0;
+    uint32_t seenCtl_ = 0, seenSeek_ = 0, seenFlush_ = 0, seenHist_ = 0;
     bool cLoaded_ = false, cUnsupp_ = false, cIdentity_ = false, cEnded_ = false;
     int cFr_ = 0, cSr_ = 0, tabUse_ = 0, H_ = 0, fadeN_ = 240, declick_ = 0;
-    uint64_t step_ = 0;
+    uint64_t step_ = 0, stepRem_ = 0, stepDen_ = 1, errAcc_ = 0;
     uint32_t frac_ = 0;
     int64_t rp_ = 0, idxBase_ = 0, posBase_ = 0, h_ = 0, e_ = -1;
     float g_ = 0.0f, vol_ = 1.0f, fadeStep_ = 1.0f / 240.0f, volCoef_ = 0.0f;

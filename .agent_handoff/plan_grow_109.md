@@ -603,7 +603,10 @@ Files: new `android/app/src/main/cpp/mr_player.h`, new `tools/dsp_sim/mr_sim.cpp
   `Compressor recLimiter_` (`compressor.h`: `prepare` `:10`, `limit` `:66`) for the recording mix.
 - Control thread: `prepare(int streamRate)` (re-plans the resampler, clears history, keeps ring and
   position); `load(int fileRate, int64_t durationFrames)` (resets everything, sets `loaded_`);
-  `unload()`; atomics `setPlaying(bool)`, `setVolume(float 0..1)` (20 ms smoothing),
+  `unload()`; flush (load/unload) and history clear (prepare) are generation counters in the
+  control seqlock, so several control calls before one audio block each take effect, and `load`/
+  `unload` hand the whole ring back to the producer at once (`freeFrames()` is full right after
+  `load` while stopped; the M4 prefill relies on it); atomics `setPlaying(bool)`, `setVolume(float 0..1)` (20 ms smoothing),
   `setRecordDelayFrames(int)`.
 - Producer (decoder thread): `int freeFrames()`; `int pushInterleaved(const float*, int frames,
   int ch)` (downmix Σ/ch, returns frames taken); `beginSeek(int64_t fileFrame)` (stores
@@ -620,7 +623,8 @@ Files: new `android/app/src/main/cpp/mr_player.h`, new `tools/dsp_sim/mr_sim.cpp
   `mixRecord(float* voice, int frames, int ch, int64_t t)` = voice += `readAt(t − D)`, then
   `recLimiter_.limit`. Callable from the iOS tap thread (single reader, reads only old history).
 - `int64_t positionMs()` (consumer-published atomic), `int state()` (0 none, 1 paused, 2 playing,
-  3 ended), `uint32_t underruns()`. Non-finite input is written as 0. No allocation, locks or logging
+  3 ended, 4 error = loaded but unplayable at the current stream rate after `prepare` returned false;
+  `prepare` with a usable rate recovers), `uint32_t underruns()`. Non-finite input is written as 0. No allocation, locks or logging
   in `render` / `readAt` / `pushInterleaved`.
 - Sim gates (PASS/FAIL, nonzero exit on fail):
   1. Equal rates, volume 1: output byte-identical to the input.
@@ -636,6 +640,14 @@ Files: new `android/app/src/main/cpp/mr_player.h`, new `tools/dsp_sim/mr_sim.cpp
   8. Two-thread stress, 60 s sim time: producer random chunk sizes and random seeks, consumer blocks
      96/192/1024; the ramp shows no reordering.
   9. CPU: µs per 192-frame block at 44.1→48 (reported).
+  10. play A → stop → load B (stopped) → prepare → play (0 or 3 paused blocks between): only B, from
+      its start, exact position; `freeFrames()` is the whole ring right after `load`.
+  11. Same after A ended (the end must not stick to B).
+  12. End of track: state Ended, position == length, zeros afterwards.
+  13. `prepare` that makes the file unsupported (96 kHz file, 44.1 kHz stream): returns false, state 4,
+      silence; recovers when prepared with a usable rate.
+  14. Load (twice) right after an unapplied seek: the newest file plays from 0; a later seek applies.
+  Gate 3 is now exact (rational 32.32 step with remainder): consumed == 600·44100.
 - Acceptance: `SRC=mr_sim.cpp sh tools/dsp_sim/run.sh` ALL PASS. No app files change.
 
 #### Step M2 — [NATIVE] Android: import plugin, share/open-with, device songs
@@ -682,7 +694,9 @@ level map only).
   `mrPositionMs`, `mrState`, `updateMrRecordDelay()`. `updateMrRecordDelay()` takes `lifecycleLock_`,
   computes D from the same stream latencies as `getLatencyMs` + `kMrSyncTrimMs`, clamps 0..500 ms,
   applies only when changed ≥ 10 ms.
-- `openStreams`: after `tuner_.prepare(...)` (`:162`) `mr_.prepare(sampleRate_);`; size `mrLive_`
+- `openStreams`: after `tuner_.prepare(...)` (`:162`) `mr_.prepare(sampleRate_);` (handle the false
+  return: the file is above 2x the stream rate, `mr_.state()` becomes 4; emit `{type: mr, error:
+  unsupportedRate}` and let the UI offer unload); size `mrLive_`
   and `recMix_` like `scratch_` (`:169-170`); after `speakerAecActive_.store(aec)` (`:189`) set the
   initial D through a no-lock helper (the lock is already held there).
 - `runDsp`, current `:281-283`:
@@ -691,7 +705,10 @@ level map only).
       recorder_.push(buf, sampleCount);
   ```
   becomes:
-  - If `!mr_.loaded()`: exactly these two lines (earphone and speaker paths stay bit-exact).
+  - If the MR is idle: exactly these two lines (earphone and speaker paths stay bit-exact). "Idle"
+    is not `!mr_.loaded()`: after `unload()` the player still fades out / declicks for up to 5 ms,
+    so keep the render branch while a fade is active (add `MrPlayer::rendering()` or hold the branch
+    for ~10 ms after the state drops to 0), otherwise unload clicks.
   - Else: (1) compute the meter RMS on `buf` now (voice only); (2) `mr_.render(mrLive_.data(),
     numFrames, channels, renderFrames_)`; (3) copy `buf` → `recMix_`, `mr_.mixRecord(recMix_.data(),
     numFrames, channels, renderFrames_)`, `recorder_.push(recMix_.data(), sampleCount)` (returns at
@@ -724,7 +741,10 @@ Files: new `kotlin/.../PcmDecoder.kt`, new `kotlin/.../MrTransport.kt`, `AudioEn
 - `MrTransport`: one thread `mr-decode` (`THREAD_PRIORITY_AUDIO`) with a command queue (seek/unload).
   Loop: if `nativeMrFreeFrames() ≥ 4096` decode and push through a reused direct `ByteBuffer`, else
   sleep 20 ms. Seek → `decoder.seekTo` then `nativeMrBeginSeek`. EOF → `nativeMrMarkEnd`.
-  `load(path)` opens, `nativeMrLoad`, prefills 1 s, returns `{durationMs}`.
+  `load(path)` is itself a command on the `mr-decode` queue: stop the old decoder (no push can
+  follow), `nativeMrLoad` (resets the ring, `freeFrames()` is full), open the new decoder, decode.
+  The 1 s prefill is non-blocking (never waits on `freeFrames()`); `{durationMs}` is returned after
+  the open, not after the prefill. `nativeMrLoad` may return 1 (unsupported rate): surface it.
 - `AudioEnginePlugin.kt` methods: `mrSupported` (true), `mrLoad {path}`, `mrUnload`, `mrPlay` (false
   if the engine is not running), `mrPause`, `mrSeek {ms}`, `mrVolume {v}`. The `"stop"` case (`:126`)
   also calls `nativeMrSetPlaying(false)` and abandons focus. Polling loop (`:217-270`): every 20th
@@ -765,7 +785,9 @@ file, which would need a pbxproj change), `ios/Runner/SceneDelegate.swift`, `ios
 Files: `ios/Runner/DspBridge.h`, `DspBridge.mm`, `AudioEngine.swift`, `AudioEnginePlugin.swift`.
 - Bridge: mirror the `pc_*` block (`DspBridge.h:14-24`, relative include pattern in `DspBridge.mm`) as
   `mr_create/destroy/prepare/load/unload/set_playing/set_volume/set_record_delay/begin_seek/
-  free_frames/push/mark_end/render/mix_record/position_ms/state`.
+  free_frames/push/mark_end/render/mix_record/position_ms/state`. `mr_prepare` and `mr_load` return
+  their status (false / 1 = file above 2x the stream rate): the plugin surfaces it, and state 4 is
+  shown like an unreadable file.
 - `AudioEngine.swift`:
   - Next to `tuner` (`:174`): `private let mr: OpaquePointer = mr_create()`,
     `private let preLimitMix = AVAudioMixerNode()`, `private var mrNode: AVAudioSourceNode?`.

@@ -12,6 +12,13 @@
 //  7. readAt(t - D) equals the render output D frames earlier for D in {0, 1, 480, 14400}; out-of-window zeros.
 //  8. Two-thread stress, 60 s sim time, random chunk sizes / seeks / block sizes: ramp never reorders.
 //  9. CPU per 192-frame block at 44.1->48 (reported).
+// 10. play A -> stop -> load B (stopped) -> prepare -> play: only B, from its start, exact position
+//     (0 or 3 paused blocks between load and play, identity and resampled); freeFrames() is the whole
+//     ring right after load while stopped.
+// 11. same after A ENDED (the end must not stick to B).
+// 12. end of track: state Ended, position == length, zeros afterwards.
+// 13. prepare() that makes the file unsupported: returns false, state Error, silence; recovers on a good rate.
+// 14. load (twice) right after a seek that the audio thread has not applied yet: the newest file plays from 0.
 // Exit code != 0 if any gate fails.
 #include <algorithm>
 #include <atomic>
@@ -175,7 +182,7 @@ static void gate3() {
         worstMs = std::max<int64_t>(worstMs, std::llabs(r.p->positionMs() - elapsedMs));
     }
     int64_t consumed = r.p->positionFrames();
-    gate("3", "600 s 44.1->48 consumes 26460000 +-1", std::llabs(consumed - totalIn) <= 1 && worstMs <= 1,
+    gate("3", "600 s 44.1->48 consumes exactly 26460000", consumed == totalIn && worstMs <= 1,
          "consumed %lld (delta %lld), worst positionMs error %lld ms", (long long)consumed,
          (long long)(consumed - totalIn), (long long)worstMs);
 }
@@ -450,8 +457,165 @@ static void gate9() {
          sum / us.size(), us[us.size() / 2], us[us.size() * 99 / 100], us.back());
 }
 
+
+// ---- gates 10-14 -------------------------------------------------------------------------------
+static float sigA(int64_t n) { return (float)(0.2 + 0.1 * triReal((double)n)); }          // always > 0.2
+static float sigB(int64_t n) { return (float)-triReal((double)n); }                       // always < 0
+static double sigBR(double n) { return -triReal(n); }
+
+// B just started playing: out holds only B from its start (no A leak, exact values, exact position).
+static bool checkB(const std::vector<float>& out, int fr, int sr, MrPlayer& p, const char* label) {
+    const int fade = (int)(0.005 * sr + 0.5);
+    const double ratio = (double)fr / sr;
+    bool ok = true;
+    for (size_t k = 0; k < out.size(); ++k) if (out[k] > 1e-6f) ok = false;   // any A sample is > 0.2
+    double worst = 0;
+    const size_t n = out.size();
+    for (size_t m = fade + 20; m < n; ++m)
+        worst = std::max(worst, std::fabs((double)out[m] - sigBR((double)m * ratio)));
+    const double tol = (fr == sr) ? 1e-6 : 1.5e-3;
+    if (worst > tol) ok = false;
+    const int64_t expect = (int64_t)std::floor((double)n * ratio);
+    const int64_t pos = p.positionFrames();
+    if (std::llabs(pos - expect) > 2) ok = false;
+    if (p.state() != MrPlayer::kStatePlaying) ok = false;
+    printf("   %s: ok=%d err %.2e (tol %.0e) pos %lld expect %lld state %d\n", label, ok, worst, tol,
+           (long long)pos, (long long)expect, p.state());
+    return ok;
+}
+
+// mode 0: stop mid-file; mode 1: let A end, then stop.
+static bool swapCase(int mode, int frA, int frB, int sr, int pausedBlocks) {
+    Rig r(frA, sr, sigA, mode ? 6000 : 400000);
+    r.p->setPlaying(true);
+    std::vector<float> out;
+    int guard = 0;
+    if (mode) {
+        r.fill();
+        r.p->markEnd();
+        while (r.p->state() != MrPlayer::kStateEnded && guard++ < 400) r.block(out, 192);
+        if (r.p->state() != MrPlayer::kStateEnded) return false;
+    } else {
+        for (int i = 0; i < 30; ++i) r.block(out, 192);
+    }
+    r.p->setPlaying(false);
+    for (int i = 0; i < 4; ++i) r.block(out, 192);          // fade-out done, ring still holds A
+    r.next = 0; r.limit = 400000; r.gen = sigB;             // producer stopped; start B
+    bool ok = r.p->load(frB, 400000) == MrPlayer::kLoadOk;
+    const int fa = r.p->freeFrames();
+    if (fa != MrPlayer::kRingFrames) ok = false;
+    r.p->prepare(sr);                                       // the call that used to erase the flush
+    for (int i = 0; i < pausedBlocks; ++i) r.block(out, 192);
+    out.clear();
+    for (int i = 0; i < 40; ++i) r.block(out, 192);         // paused: zeros, ring refills with B
+    for (float v : out) if (v != 0.0f) ok = false;
+    if (r.p->state() != MrPlayer::kStatePaused) ok = false;
+    r.p->setPlaying(true);
+    out.clear();
+    for (int i = 0; i < 40; ++i) r.block(out, 192);
+    char nm[96];
+    snprintf(nm, sizeof nm, "%s A %d -> B %d @%d, %d paused blocks, freeFrames %d", mode ? "ended" : "playing", frA, frB, sr,
+             pausedBlocks, fa);
+    return checkB(out, frB, sr, *r.p, nm) && ok;
+}
+static void gate10_11() {
+    struct C { int a, b, sr; } cs[3] = {{48000, 48000, 48000}, {44100, 44100, 48000}, {48000, 44100, 48000}};
+    for (int mode = 0; mode < 2; ++mode) {
+        bool ok = true;
+        for (auto c : cs)
+            for (int pb : {0, 3}) ok = swapCase(mode, c.a, c.b, c.sr, pb) && ok;
+        gate(mode ? "11" : "10", mode ? "A ended -> stop -> load B -> prepare -> play plays only B"
+                                      : "A playing -> stop -> load B -> prepare -> play plays only B",
+             ok, "6 cases, freeFrames == %d right after load", MrPlayer::kRingFrames);
+    }
+}
+
+static void gate12() {
+    bool ok = true; long long p1 = 0, p2 = 0;
+    struct C { int fr, sr; } cs[2] = {{48000, 48000}, {44100, 48000}};
+    for (auto c : cs) {
+        const int64_t len = 20000;
+        Rig r(c.fr, c.sr, signalF, len);
+        r.p->setPlaying(true);
+        r.fill();
+        r.p->markEnd();
+        std::vector<float> out;
+        for (int i = 0; i < 130; ++i) r.block(out, 192);
+        if (r.p->state() != MrPlayer::kStateEnded) ok = false;
+        const int64_t pos = r.p->positionFrames();
+        if (c.fr == c.sr ? pos != len : std::llabs(pos - len) > 2) { ok = false; puts("   pos"); }
+        if (c.fr == c.sr) p1 = pos; else p2 = pos;
+        if (r.p->positionMs() != pos * 1000 / c.fr) { ok = false; puts("   ms"); }
+        for (size_t k = out.size() - 5 * 192; k < out.size(); ++k) if (out[k] != 0.0f) { ok = false; puts("   tail"); break; }
+        // the resampler zero-pads past the last frame, so the last ~H output samples of a file that ends
+        // at a non-zero level ring by a few percent; the end ramp itself is smooth
+        if (maxStep(out, 0, out.size()) > 0.05f) ok = false;
+        for (int i = 0; i < 5; ++i) r.block(out, 192);
+        if (r.p->positionFrames() != pos || r.p->state() != MrPlayer::kStateEnded) ok = false;
+    }
+    gate("12", "end of track: state Ended, position == length, silence", ok, "pos %lld (48k), %lld (44.1k) of 20000", p1, p2);
+}
+
+static void gate13() {
+    bool ok = true;
+    Rig r(96000, 48000, signalF, 1000000);                  // exactly 2x: supported
+    r.p->setPlaying(true);
+    std::vector<float> out;
+    for (int i = 0; i < 20; ++i) r.block(out, 192);
+    if (r.p->state() != MrPlayer::kStatePlaying) ok = false;
+    r.p->setPlaying(false);
+    const bool prep = r.p->prepare(44100);                  // 96000 > 2 * 44100: unsupported
+    r.p->setPlaying(true);
+    out.clear();
+    for (int i = 0; i < 20; ++i) r.block(out, 192);
+    const int st = r.p->state();
+    if (prep || st != MrPlayer::kStateError) ok = false;
+    for (size_t k = 10 * 192; k < out.size(); ++k) if (out[k] != 0.0f) ok = false;   // after the 5 ms fade-out
+    if (maxStep(out, 0, out.size()) > 0.01f) ok = false;
+    const int64_t pos = r.p->positionFrames();
+    r.p->prepare(48000);                                    // back to a usable rate: recovers
+    const int st2 = r.p->state();
+    out.clear();
+    for (int i = 0; i < 20; ++i) r.block(out, 192);
+    float peak = 0; for (float v : out) peak = std::max(peak, std::fabs(v));
+    if (st2 != MrPlayer::kStatePlaying || peak < 0.05f || r.p->positionFrames() <= pos) ok = false;
+    gate("13", "prepare making file unsupported -> Error state, silence, recovers", ok,
+         "prepare=%d state %d (Error=%d), after recovery state %d peak %.2f", (int)prep, st, MrPlayer::kStateError, st2, peak);
+}
+
+static void gate14() {
+    bool ok = true;
+    Rig r(48000, 48000, sigA, 400000);
+    r.p->setPlaying(true);
+    std::vector<float> out;
+    for (int i = 0; i < 30; ++i) r.block(out, 192);
+    r.p->setPlaying(false);
+    for (int i = 0; i < 4; ++i) r.block(out, 192);
+    r.p->beginSeek(150000);                                 // not applied yet ...
+    r.p->load(44100, 400000);                               // ... load B, then C right away
+    r.p->prepare(48000);
+    r.p->load(48000, 400000);
+    r.next = 0; r.limit = 400000; r.gen = sigB;
+    const int fa = r.p->freeFrames();
+    if (fa != MrPlayer::kRingFrames) ok = false;
+    r.p->prepare(48000);
+    r.p->setPlaying(true);
+    out.clear();
+    for (int i = 0; i < 40; ++i) r.block(out, 192);
+    ok = checkB(out, 48000, 48000, *r.p, "seek pending, load, prepare, load, prepare, play") && ok;
+    // a seek issued after the load still applies
+    r.p->beginSeek(100000);
+    r.next = 100000;
+    out.clear();
+    for (int i = 0; i < 40; ++i) r.block(out, 192);
+    bool seekOk = r.p->positionFrames() > 100000 && r.p->positionFrames() < 100000 + 40 * 192 + 400;
+    printf("   seek after load: pos %lld ok=%d\n", (long long)r.p->positionFrames(), seekOk);
+    gate("14", "load after an unapplied seek / double load: newest file from 0, later seek still applies", ok && seekOk);
+}
+
 int main() {
     gate1(); gate2(); gate3(); gate4(); gate5(); gate6(); gate7(); gate8(); gate9();
+    gate10_11(); gate12(); gate13(); gate14();
     printf(g_fail ? "FAILED: %d gate(s)\n" : "ALL PASS\n", g_fail);
     return g_fail ? 1 : 0;
 }
