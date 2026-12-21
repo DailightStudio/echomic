@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'ads.dart';
 import 'analytics.dart';
 import 'audio_engine.dart';
+import 'mr.dart';
 import 'premium.dart';
 import 'purchases.dart';
 import 'ui_colors.dart';
@@ -77,7 +78,7 @@ class _PremiumSheetState extends State<PremiumSheet> {
 
   bool get _canWatch =>
       Ads.enabled &&
-      _trialPerks.isNotEmpty && // nothing to unlock, nothing to offer
+      _trialPerks().isNotEmpty && // nothing to unlock, nothing to offer
       !Premium.active.value &&
       RewardedUnlock.available.value;
 
@@ -102,6 +103,7 @@ class _PremiumSheetState extends State<PremiumSheet> {
             : '${widget.label} 스타일은 프리미엄이에요',
         'tone' => '에코 음색 조절은 프리미엄이에요',
         'file_echo' => '파일 전체에 에코 넣기는 프리미엄이에요',
+        'mr_rec' => '반주가 들어간 녹음을 $kMrFreeRecordSeconds초 넘게 저장하려면 프리미엄이 필요해요',
         _ => null,
       };
 
@@ -129,7 +131,7 @@ class _PremiumSheetState extends State<PremiumSheet> {
     final earned = await (widget.watchAd ?? RewardedUnlock.show)();
     if (!mounted) return;
     setState(() => _watching = false);
-    if (earned) _finish('15분 동안 $_trialUnlocks 쓸 수 있어요.');
+    if (earned) _finish('15분 동안 ${_trialUnlocks()} 쓸 수 있어요.');
   }
 
   void _finish(String message) {
@@ -203,7 +205,7 @@ class _PremiumSheetState extends State<PremiumSheet> {
                   ),
                   const SizedBox(height: 18),
                   for (final line in _perks) _Perk(line),
-                  for (final line in _trialPerks) _Perk(line),
+                  for (final line in _trialPerks()) _Perk(line),
                   const SizedBox(height: 22),
                   ValueListenableBuilder<StoreState>(
                     valueListenable: Purchases.state,
@@ -313,7 +315,7 @@ class _PremiumSheetState extends State<PremiumSheet> {
                         child: Text(
                           _micLive
                               ? '노래를 끝낸 뒤에 광고를 볼 수 있어요. 광고 소리가 마이크로 들어가요.'
-                              : '광고를 보면 15분 동안 $_trialUnlocks 써 볼 수 있어요. '
+                              : '광고를 보면 15분 동안 ${_trialUnlocks()} 써 볼 수 있어요. '
                                   '배너 광고는 그대로 보이고, 광고 제거는 구매하면 적용돼요.',
                           key: const Key('trialNote'),
                           textAlign: TextAlign.center,
@@ -337,11 +339,16 @@ const _perks = <String>[
 
 /// Perks that ship today and that the 15-minute trial unlocks too. Keep
 /// [_trialUnlocks] (the sentence the button and the toast use) in step.
-const _trialPerks = <String>[
-  '에코 스타일 3가지 추가',
-  '에코 음색 조절',
-];
-const _trialUnlocks = '에코 스타일 3가지와 에코 음색 조절을';
+/// The MR perk is listed only where the MR exists ([MrController.available]).
+List<String> _trialPerks() => [
+      '에코 스타일 3가지 추가',
+      '에코 음색 조절',
+      if (MrController.available) '반주가 들어간 녹음 $kMrFreeRecordSeconds초 넘게 저장',
+    ];
+
+String _trialUnlocks() => MrController.available
+    ? '에코 스타일 3가지와 에코 음색 조절, 긴 반주 녹음을'
+    : '에코 스타일 3가지와 에코 음색 조절을';
 
 class _Perk extends StatelessWidget {
   const _Perk(this.text);

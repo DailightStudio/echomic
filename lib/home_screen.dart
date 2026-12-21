@@ -124,6 +124,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _busy = false;
   bool _recording = false;
   DateTime? _recStart;
+  // A stop for the MR free cap is on its way: native reports it as a user stop, the reason is ours.
+  bool _mrCapStop = false;
   // Momentary auto-tune: on while the pad is pressed or the latch is set.
   bool _tunePressed = false;
   bool _tuneLatched = false;
@@ -213,13 +215,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             }
             final recStart = _recStart;
             if (recStart != null) {
-              _recSeconds.value = DateTime.now().difference(recStart).inSeconds;
+              final elapsed = sessionClock().difference(recStart);
+              _recSeconds.value = elapsed.inSeconds;
+              _checkMrFreeCap(elapsed);
             }
           } else if (type == 'record') {
             final rec = event['recording'] as bool? ?? false;
             _SavedTake? saved;
             if (!rec && _recording) {
-              final reason = event['reason'] as String? ?? 'unknown';
+              var reason = event['reason'] as String? ?? 'unknown';
+              if (_mrCapStop && reason == 'user') reason = kMrFreeCapReason;
               final path = event['path'] as String?;
               final durationMs = (event['durationMs'] as num?)?.toInt() ?? 0;
               Analytics.recordStop(reason, durationMs, mr: _mr.playedInTake);
@@ -236,11 +241,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               // is a blip (then the file is deleted and there is nothing to share).
               if (!failed || (path != null && durationMs >= _kMinKeptTakeMs)) {
                 saved = _SavedTake(path, durationMs,
-                    capped: reason == 'cap', failure: failed ? reason : null);
+                    reason: reason, failure: failed ? reason : null);
               }
+              if (reason == kMrFreeCapReason) _mrFreeCapNotice();
             }
+            _mrCapStop = false;
             if (rec && !_recording) {
-              _recStart = DateTime.now();
+              _recStart = sessionClock();
             }
             _mr.setRecording(rec);
             if (!rec) _recStart = null;
@@ -703,6 +710,37 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               echoSelected: selected,
               echoRunning: _running,
             )));
+  }
+
+  /// The take has run [elapsed] and the MR played in it: without Premium it is cut here, saved as it is.
+  /// The MR and the monitoring keep running; only the recording stops.
+  void _checkMrFreeCap(Duration elapsed) {
+    if (_mrCapStop ||
+        !mrFreeCapReached(
+            mrPlayed: _mr.playedInTake,
+            elapsed: elapsed,
+            entitled: Premium.entitled)) {
+      return;
+    }
+    Premium.refresh(); // a trial that just ended: lock icons follow
+    _mrCapStop = true;
+    _engine.stopRecording().catchError((Object e) {
+      debugPrint('mr free cap stop failed: $e');
+      _mrCapStop = false;
+    });
+  }
+
+  void _mrFreeCapNotice() {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: const Text(kMrFreeCapMessage),
+        duration: const Duration(seconds: 8),
+        action: SnackBarAction(
+          label: '프리미엄',
+          onPressed: () => requirePremium(context, 'mr_rec'),
+        ),
+      ));
   }
 
   /// The take stopped on a write error (disk full, or another failure): say so, and
@@ -2192,10 +2230,12 @@ String recordingFailedMessage(String reason, {required bool kept}) {
 /// when a write error cut it short (`no_space` | `error`), else null.
 class _SavedTake {
   const _SavedTake(this.path, this.durationMs,
-      {required this.capped, this.failure});
+      {required this.reason, this.failure});
   final String? path;
   final int durationMs;
-  final bool capped;
+
+  /// The stop reason (`user`, `cap`, `mr_free_cap`, ...): says why a take is shorter than the singer sang.
+  final String reason;
   final String? failure;
 }
 
@@ -2247,9 +2287,11 @@ class _SavedCard extends StatelessWidget {
                           ? '저장 공간이 부족해 중단됐어요'
                           : take.failure != null
                               ? '오류로 중단됐어요'
-                              : take.capped
-                                  ? '최대 시간에 도달해 저장했어요'
-                                  : '이 기기에만 저장됐어요',
+                              : switch (take.reason) {
+                                  'cap' => '최대 시간에 도달해 저장했어요',
+                                  kMrFreeCapReason => kMrFreeCapMessage,
+                                  _ => '이 기기에만 저장됐어요',
+                                },
                       style:
                           tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
                 ],

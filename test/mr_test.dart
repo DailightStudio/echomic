@@ -259,9 +259,25 @@ void main() {
 
   tearDown(() {
     Analytics.logTap = null;
+    sessionClock = DateTime.now;
+    MrController.available = false;
     Premium.reset();
     Ads.removed.value = false;
     removeChannels();
+  });
+
+  group('MR free cap rule', () {
+    const sec = Duration(seconds: 1);
+    test('cut only when the MR played, the take is 60 s and not entitled', () {
+      bool cut(bool mr, int s, bool ent) => mrFreeCapReached(
+          mrPlayed: mr, elapsed: sec * s, entitled: ent);
+      expect(kMrFreeRecordSeconds, 60);
+      expect(cut(true, 59, false), isFalse);
+      expect(cut(true, 60, false), isTrue);
+      expect(cut(true, 600, false), isTrue);
+      expect(cut(false, 600, false), isFalse, reason: 'voice only is free');
+      expect(cut(true, 600, true), isFalse, reason: 'Premium or a trial');
+    });
   });
 
   group('MrController', () {
@@ -754,6 +770,163 @@ void main() {
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
       await tester.pump();
       expect(logged['record_stop']!['mr'], 1);
+    });
+
+
+    // ---- free cap: a saved take with the MR in it stops at 60 s without Premium ----
+    group('free cap', () {
+      late DateTime now;
+      final t0 = DateTime(2026, 12, 21, 12);
+
+      void moveTo(int seconds) => now = t0.add(Duration(seconds: seconds));
+      int stopCalls() =>
+          audioCalls.where((c) => c.method == 'stopRecording').length;
+
+      Future<void> send(WidgetTester tester, Map<String, Object?> e) async {
+        engineSink!.success(e);
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump();
+      }
+
+      // An engine level event 50 ms apart carries the MR transport.
+      Future<void> level(WidgetTester tester, int seconds,
+          {int mrState = 2}) async {
+        moveTo(seconds);
+        await send(tester,
+            {'type': 'level', 'rms': 0.1, 'mrState': mrState, 'mrPos': seconds * 1000});
+      }
+
+      Future<void> playMr(WidgetTester tester) async {
+        await tester.tap(find.byKey(const Key('mrPlay')));
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump();
+      }
+
+      Future<void> startTake(WidgetTester tester, {bool mrPlaying = true}) async {
+        nativeFiles = [_file('a.mp3')];
+        await pumpHome(tester);
+        await loadFromRecent(tester);
+        await startEngine(tester);
+        if (mrPlaying) await playMr(tester);
+        moveTo(0);
+        await send(tester, {'type': 'record', 'recording': true});
+      }
+
+      Future<void> nativeStop(WidgetTester tester, int ms,
+          {String reason = 'user'}) async {
+        await send(tester, {
+          'type': 'record',
+          'recording': false,
+          'reason': reason,
+          'durationMs': ms,
+          'path': '/r.m4a',
+        });
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      }
+
+      setUp(() {
+        now = t0;
+        sessionClock = () => now;
+      });
+
+      testWidgets('a take with the MR is stopped and saved at 60 s',
+          (tester) async {
+        await startTake(tester);
+        await level(tester, 30);
+        await level(tester, 59);
+        expect(stopCalls(), 0);
+        expect(find.byType(SnackBar), findsNothing);
+
+        await level(tester, 60);
+        expect(stopCalls(), 1);
+        await level(tester, 61); // a second level event before the stop lands
+        expect(stopCalls(), 1, reason: 'one stop, not one per event');
+
+        await nativeStop(tester, 60400);
+        expect(logged['record_stop'],
+            {'reason': 'mr_free_cap', 'duration_s': 60, 'mr': 1});
+        expect(find.text(kMrFreeCapMessage), findsNWidgets(2),
+            reason: 'snackbar and the saved card');
+        expect(find.text('반주가 들어간 녹음은 무료로 60초까지 저장돼요'),
+            findsNWidgets(2));
+        expect(find.text('녹음 저장됨 · 1:00'), findsOneWidget);
+        expect(find.byKey(const Key('savedCard')), findsOneWidget);
+        // a normal save: counts for the review prompt, not a failure
+        expect(logged.containsKey('save_fail'), isFalse);
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getInt('engSavedRecordings'), 1);
+        // the MR keeps playing: nothing was sent to pause it
+        expect(audioCalls.map((c) => c.method), isNot(contains('mrPause')));
+      });
+
+      testWidgets('the 프리미엄 action logs the gate and opens the sheet',
+          (tester) async {
+        await startTake(tester);
+        await level(tester, 61);
+        await nativeStop(tester, 60400);
+        await tester.pump(const Duration(milliseconds: 500)); // the bar slides in
+        await tester.tap(find.widgetWithText(SnackBarAction, '프리미엄'));
+        await tester.pump();
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(logged['premium_gate'], {'feature': 'mr_rec'});
+        expect(find.byKey(const Key('premiumHeadline')), findsOneWidget);
+        expect(find.textContaining('60초 넘게 저장하려면'), findsOneWidget);
+        // this device has an MR: the perk is listed, and the trial sentence names it
+        expect(find.text('반주가 들어간 녹음 60초 넘게 저장'), findsOneWidget);
+      });
+
+      testWidgets('voice only is not cut, a late MR start cuts at once',
+          (tester) async {
+        await startTake(tester, mrPlaying: false);
+        await level(tester, 90, mrState: 1);
+        expect(stopCalls(), 0);
+        await playMr(tester);
+        expect(stopCalls(), 0, reason: 'the next level event decides');
+        await level(tester, 91);
+        expect(stopCalls(), 1);
+        await nativeStop(tester, 91000);
+        expect(logged['record_stop']!['reason'], 'mr_free_cap');
+        expect(logged['record_stop']!['mr'], 1);
+      });
+
+      testWidgets('an owner is never cut', (tester) async {
+        Ads.removed.value = true;
+        await startTake(tester);
+        await level(tester, 61);
+        await level(tester, 300);
+        expect(stopCalls(), 0);
+        await nativeStop(tester, 300000);
+        expect(logged['record_stop']!['reason'], 'user');
+        expect(find.text(kMrFreeCapMessage), findsNothing);
+      });
+
+      testWidgets('buying during the take lifts the cap', (tester) async {
+        await startTake(tester);
+        await level(tester, 40);
+        Ads.removed.value = true;
+        await level(tester, 61);
+        expect(stopCalls(), 0);
+      });
+
+      testWidgets('a trial that ended mid-take no longer protects it',
+          (tester) async {
+        final base = DateTime(2026, 12, 21, 12);
+        var wall = base;
+        Premium.now = () => wall;
+        var mono = Duration.zero;
+        Premium.uptime = () => mono;
+        addTearDown(Premium.reset);
+        await Premium.load();
+        await Premium.grantTrial(const Duration(minutes: 15));
+        await startTake(tester);
+        await level(tester, 61);
+        expect(stopCalls(), 0, reason: 'trial running: entitled');
+        wall = base.add(const Duration(minutes: 16));
+        mono = const Duration(minutes: 16);
+        await level(tester, 62);
+        expect(stopCalls(), 1);
+      });
     });
 
     testWidgets('a seek drag does not outlive its song', (tester) async {

@@ -16,6 +16,28 @@ const double kMrDefaultVolume = 0.8;
 /// Above this many bytes in app storage the picker sheet suggests deleting.
 const int kMrSizeHintBytes = 1024 * 1024 * 1024;
 
+/// A take in which the MR played is saved only this long without Premium. Singing along (playback, seek,
+/// volume, monitoring) stays free and unlimited: only the saved recording is cut. Not shared with
+/// `kFileEchoFreeSeconds` (file echo's free input length): two products that may be priced apart.
+const int kMrFreeRecordSeconds = 60;
+
+/// Stop reason of a take cut at [kMrFreeRecordSeconds] (`record_stop.reason`).
+const String kMrFreeCapReason = 'mr_free_cap';
+
+/// What the user is told when a take was cut at [kMrFreeRecordSeconds].
+const String kMrFreeCapMessage =
+    '반주가 들어간 녹음은 무료로 $kMrFreeRecordSeconds초까지 저장돼요';
+
+/// True when the take in progress has to be cut now: the MR played in it, it is [elapsed] long and the user
+/// is not entitled to Premium (an owner, or a trial still running by the clock).
+bool mrFreeCapReached(
+        {required bool mrPlayed,
+        required Duration elapsed,
+        required bool entitled}) =>
+    mrPlayed &&
+    !entitled &&
+    elapsed >= const Duration(seconds: kMrFreeRecordSeconds);
+
 /// "mm:ss"; minutes are not wrapped at 60 (a 75 minute file is "75:00").
 String formatMmSs(int ms) {
   final total = (ms < 0 ? 0 : ms) ~/ 1000;
@@ -212,6 +234,10 @@ enum MrSrc { pick, device, share, open }
 /// engine events go through [onMrEvent]; share / open-with imports arrive on
 /// the import event channel.
 class MrController extends ChangeNotifier {
+  /// The engine can play an MR on this device (set by [init]). The Premium sheet lists the MR perk only then
+  /// (iOS keeps the MR hidden in release builds until its spike passes).
+  static bool available = false;
+
   MrController({MrLibrary? library, MrPlayer? player, MrImport? importer})
       : library = library ?? MrLibrary(),
         _player = player ?? MrPlayer.instance,
@@ -279,6 +305,7 @@ class MrController extends ChangeNotifier {
       debugPrint('mr import events: $e');
     });
     supported = true; // the card shows only once everything is set up
+    available = true;
     notifyListeners();
   }
 

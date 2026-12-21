@@ -48,10 +48,11 @@ iOS 는 ATT 를 묻지 않고 비맞춤 광고만 요청합니다. 문의: wjs92
 ## 1.0.9 프리미엄 + 보상형 광고 + MR + 파일에 에코 넣기 (예정)
 - 텍스트 원본: docs/privacy.html, store/listing.json(설명·출시 노트·심사 메모), store/iap.json(프리미엄). 모두 이 커밋에서 갱신
 - 프리미엄: 기존 `remove_ads`(비소모성 1회 구매, ₩3,300)를 스토어 표시명만 "프리미엄"으로 바꿔 재사용. 코드의 productId 는 그대로. 가격은 사장님이 콘솔에서 확정(iap.json krw 는 현재 값 유지)
-- 포함: 광고 제거, 에코 스타일 3종(빈티지·터널·우주), 에코 음색 조절, 파일에 에코 넣기 10분까지(무료 60초). 구독 아님
+- 포함: 광고 제거, 에코 스타일 3종(빈티지·터널·우주), 에코 음색 조절, 파일에 에코 넣기 10분까지(무료 60초), MR 이 들어간 녹음 60초 넘게 저장(무료는 처음 60초까지, MR 을 틀고 노래하는 것 자체는 무료·무제한). 구독 아님
 - 보상형 광고: 광고 시청 시 프리미엄 기능(광고 제거 제외) 15분. 구매자에게는 제안하지 않음. AdMob 보상형 광고 단위 echomic_rewarded_trial(리워드 15 minutes)을 12-21 Android·iOS 둘 다 만들어 lib/ads.dart 에 넣음
 - MR 가져오기: 파일 선택, 공유·열기, 기기 음악 목록. 가져온 파일은 앱 전용 폴더에만 복사, 전송 없음. 권한: Android READ_MEDIA_AUDIO(Android 12 이하는 READ_EXTERNAL_STORAGE, 음악 목록을 열 때만 요청), iOS NSAppleMusicUsageDescription("내 기기 음악 라이브러리에서 반주(MR)로 쓸 곡을 골라 가져오기 위해 접근합니다.", ios/Runner/Info.plist)
 - iOS MR 은 기기 확인 전까지 릴리스 빌드에서 숨김. iOS 제출 시점에 MR 이 켜져 있지 않으면 ios 설명·출시 노트·심사 메모에서 MR 문장을 빼고 제출할 것(listing.json 은 두 스토어 공용이라 Android 기준으로 MR 을 적었음)
+- MR 녹음 무료 상한(12-21 사장님 결정): 프리미엄(체험 포함)이 없으면 MR 이 재생된 녹음은 60초에서 멈추고 그때까지 저장, 안내 + 프리미엄 버튼, 이벤트 premium_gate {feature: mr_rec}, record_stop reason mr_free_cap. iOS MR 이 꺼진 채 제출하면 이 문장도 ios 설명·심사 메모에서 뺄 것(앱 안 프리미엄 시트도 MR 이 없는 기기에서는 이 항목을 숨김)
 - 파일에 에코 넣기: 고른 파일은 기기 안에서만 처리, 결과는 녹음 목록에 echo_ 접두로 저장, 임시 파일은 완료·취소 시 삭제
 - 저장 공간 부족: 녹음·파일 에코 모두 원인을 안내하고 `save_fail {source, reason}` 기록
 - 이벤트 추가: save_fail, pitch_score, mr_import, mr_play, file_echo, rewarded_offer, rewarded_shown, rewarded_earned, rewarded_fail, premium_gate (기존 iap_* 는 그대로)

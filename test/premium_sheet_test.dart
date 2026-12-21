@@ -4,6 +4,7 @@ import 'package:echomic/ads.dart';
 import 'package:echomic/analytics.dart';
 import 'package:echomic/audio_engine.dart';
 import 'package:echomic/main.dart';
+import 'package:echomic/mr.dart';
 import 'package:echomic/purchases.dart';
 import 'package:echomic/premium.dart';
 import 'package:echomic/premium_sheet.dart';
@@ -434,6 +435,26 @@ void main() {
     expect(find.textContaining('곧 추가돼요'), findsNothing);
     expect(find.textContaining('긴 파일'), findsNothing);
     expect(find.byIcon(Icons.check_circle_rounded), findsNWidgets(3));
+  });
+
+  testWidgets('the MR recording perk is listed only where an MR exists',
+      (tester) async {
+    addTearDown(() => MrController.available = false);
+    RewardedUnlock.available.value = true;
+    MrController.available = true;
+    await openSheet(tester);
+    expect(find.text('반주가 들어간 녹음 60초 넘게 저장'), findsOneWidget);
+    expect(find.byIcon(Icons.check_circle_rounded), findsNWidgets(4));
+    final note = tester.widget<Text>(find.byKey(const Key('trialNote'))).data!;
+    expect(note, contains('긴 반주 녹음'));
+  });
+
+  testWidgets('the mr_rec gate has its own headline', (tester) async {
+    await tester.pumpWidget(const MaterialApp(
+        home: Scaffold(body: PremiumSheet(feature: 'mr_rec'))));
+    expect(find.byKey(const Key('premiumHeadline')), findsOneWidget);
+    expect(find.text('반주가 들어간 녹음을 60초 넘게 저장하려면 프리미엄이 필요해요'),
+        findsOneWidget);
   });
 
   testWidgets('the rewarded button appears when a trial ends under the sheet',
