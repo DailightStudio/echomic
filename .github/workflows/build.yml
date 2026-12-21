@@ -33,6 +33,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          # Reuse ~/.gradle caches so a Maven Central 429 or a plugin-portal
+          # blip does not fail the build (runs 50584785517, 50704987476).
+          cache: gradle
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
