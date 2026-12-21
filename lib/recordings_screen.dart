@@ -3,9 +3,9 @@ import 'dart:io';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
-import 'package:share_plus/share_plus.dart';
 
 import 'analytics.dart';
+import 'recording_share.dart';
 import 'audio_engine.dart';
 import 'ui_colors.dart';
 
@@ -140,9 +140,7 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
 
   Future<void> _share(File f) async {
     try {
-      final result =
-          await SharePlus.instance.share(ShareParams(files: [XFile(f.path)]));
-      Analytics.recordingShare('list', result.status.name);
+      await shareRecording(f.path, 'list');
     } catch (_) {
       if (mounted) _snack('공유할 수 없습니다.');
     }

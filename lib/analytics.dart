@@ -140,9 +140,11 @@ class Analytics {
       'record_stop', {'reason': reason, 'duration_s': durationMs ~/ 1000});
   static void recordingPlay() => _log('recording_play', {});
 
-  /// [from]: 'list' | 'post_record'; [result]: ShareResultStatus.name.
-  static void recordingShare(String from, String result) =>
-      _log('recording_share', {'share_from': from, 'share_result': result});
+  /// [from]: 'list' | 'post_record'; [result]: ShareResultStatus.name;
+  /// [target]: app picked in the share sheet (see shareTarget).
+  static void recordingShare(String from, String result, String target) => _log(
+      'recording_share',
+      {'share_from': from, 'share_result': result, 'share_target': target});
   static void recordingRename() => _log('recording_rename', {});
   static void recordingDelete() => _log('recording_delete', {});
   static void adInterstitialShown() => _log('ad_interstitial_shown', {});

@@ -6,12 +6,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
-import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'ads.dart';
 import 'analytics.dart';
+import 'recording_share.dart';
 import 'audio_engine.dart';
 import 'echo_session.dart';
 import 'engagement.dart';
@@ -534,9 +534,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _shareRecording(String path) async {
     try {
-      final result =
-          await SharePlus.instance.share(ShareParams(files: [XFile(path)]));
-      Analytics.recordingShare('post_record', result.status.name);
+      await shareRecording(path, 'post_record');
     } catch (e) {
       debugPrint('share failed: $e');
       if (mounted) {
