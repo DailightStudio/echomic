@@ -242,6 +242,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               );
               setState(() {
                 _running = false;
+                _speakerAec = false;
                 _session = null;
                 _latencyMs = null;
                 _status = byUser ? '정지됨' : '멈춤';
@@ -310,6 +311,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _applyRoute(RouteInfo info) {
     if (!mounted) return;
+    final wasSpeakerOut = _output == AudioOutput.speaker;
     final wasSpeakerAec = _speakerAec;
     setState(() {
       _output = info.output;
@@ -317,11 +319,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _speakerAec = info.speakerAec;
       if (_running) _status = _runningStatus();
     });
-    if (info.speakerAec != wasSpeakerAec) _sendFeedback();
+    if (info.speakerAec != wasSpeakerAec ||
+        (info.output == AudioOutput.speaker) != wasSpeakerOut) {
+      _sendFeedback();
+    }
   }
 
+  // Capped whenever the sound comes out of the phone speaker, whether or not
+  // speaker mode (AEC) is on: the loop gain is what howls.
+  bool get _onSpeaker => _output == AudioOutput.speaker;
+
   Future<void> _sendFeedback() =>
-      _engine.setEchoFeedback(effectiveFeedback(_echoFeedback, _speakerAec));
+      _engine.setEchoFeedback(effectiveFeedback(_echoFeedback, _onSpeaker));
 
   // [since]: the _routeEvents count when this read was asked for; defaults to
   // now. Delayed reads pass the count from when they were scheduled.
@@ -337,7 +346,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       // show the phone speaker. The stop has to log the route the session ran
       // on. A route event schedules its own read, which settles it later.
       if (_routeEvents == asked) {
-        _session?.captureRoute(info.output, info.speakerAec);
+        final session = _session;
+        if (session != null) {
+          session.captureRoute(info.output, info.speakerAec);
+          Analytics.routeSettled(info.output);
+        }
       }
       return info;
     } catch (e) {
@@ -875,8 +888,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               value: _echoFeedback,
                               min: 0.0,
                               max: 0.8,
-                              valueLabel: _speakerAec &&
-                                      _echoFeedback > kSpeakerMaxFeedback
+                              valueLabel: _onSpeaker &&
+                                      (_echoFeedback * 100).round() >
+                                          (kSpeakerMaxFeedback * 100).round()
                                   ? '${(_echoFeedback * 100).round()}% (스피커 모드 최대 ${(kSpeakerMaxFeedback * 100).round()}%)'
                                   : '${(_echoFeedback * 100).round()}%',
                               onChanged: (v) {

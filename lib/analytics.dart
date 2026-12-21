@@ -63,6 +63,11 @@ class Analytics {
     _bumpEchoSessions();
   }
 
+  /// The running session's route settled on [output] (mid-session unplug or
+  /// plug): keeps last_output on what the user actually ended up using.
+  static void routeSettled(AudioOutput output) =>
+      _setUserProp('last_output', output.name);
+
   static Future<void> _bumpEchoSessions() async {
     try {
       const key = 'echoSessionCount';

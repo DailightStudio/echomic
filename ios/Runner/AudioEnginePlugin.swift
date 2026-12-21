@@ -19,6 +19,7 @@ final class AudioEnginePlugin: NSObject {
     private var expectedRunning = false
     // Last recording state reported to Dart; a flip emits a 'record' event.
     private var lastRecording = false
+    private var lastSpeakerAecActive = false
 
     static func register(with messenger: FlutterBinaryMessenger) {
         let channel = FlutterMethodChannel(name: channelName,
@@ -171,11 +172,15 @@ final class AudioEnginePlugin: NSObject {
         routeObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            guard let self = self, let sink = self.eventSink else { return }
-            var event: [String: Any] = ["type": "route"]
-            for (k, v) in self.engine.routeInfo() { event[k] = v }
-            sink(event)
+            self?.pushRoute()
         }
+    }
+
+    private func pushRoute() {
+        guard let sink = eventSink else { return }
+        var event: [String: Any] = ["type": "route"]
+        for (k, v) in engine.routeInfo() { event[k] = v }
+        sink(event)
     }
 
     private func stopRouteEvents() {
@@ -195,6 +200,13 @@ final class AudioEnginePlugin: NSObject {
                 if !running, let reason = self.engine.lastStopReason { event["reason"] = reason }
                 sink(event)
                 self.expectedRunning = running
+            }
+            // Speaker mode flipped (live reconfigure finished): same 'route'
+            // event, so the UI re-applies the speaker feedback cap.
+            let aec = running && self.engine.speakerAecActive
+            if aec != self.lastSpeakerAecActive {
+                self.lastSpeakerAecActive = aec
+                self.pushRoute()
             }
             // 레벨 이벤트 (Float -> Double: StandardMessageCodec 는 Double 만 직렬화)
             if running {

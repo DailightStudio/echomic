@@ -39,6 +39,11 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
     private var lastRecording = false
     private var lastRecordingPath: String? = null
 
+    // Speaker mode as the poll loop last saw it. Native switches mode on its
+    // own thread ~300 ms after a route change and sends nothing when done, so
+    // a flip here emits the 'route' event the UI needs to re-apply the cap.
+    private var lastSpeakerAecActive = false
+
     // Fires just before the active output route disappears (e.g. wired
     // headset unplugged) and audio would otherwise fall back to the
     // built-in speaker -- switch to speaker (AEC) mode, or with the policy
@@ -209,6 +214,7 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
 
     private fun startPolling() {
         stopPolling()  // ensure a single polling loop even on repeated onListen
+        lastSpeakerAecActive = false
         pollingHandler = android.os.Handler(android.os.Looper.getMainLooper())
         val runnable = object : Runnable {
             override fun run() {
@@ -220,6 +226,12 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
                     // reconnect) without going through stop(): the FGS
                     // notification would otherwise outlive the engine.
                     endSession(reason = "engine")
+                }
+                // Mode switch finished: tell the UI (same 'route' event).
+                val aecActive = running && nativeIsSpeakerAecActive()
+                if (aecActive != lastSpeakerAecActive) {
+                    lastSpeakerAecActive = aecActive
+                    emitRoute()
                 }
                 // 레벨 이벤트
                 if (running) {
@@ -344,6 +356,13 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
         return info
     }
 
+    private fun emitRoute() {
+        val sink = eventSink ?: return
+        val event = mutableMapOf<String, Any>("type" to "route")
+        event.putAll(routeInfo())
+        sink.success(event)
+    }
+
     private fun registerDeviceCallback() {
         if (deviceCallback != null) return
         val am = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -352,10 +371,7 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
             override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>?) = pushRoute()
             private fun pushRoute() {
                 applyDesiredMode()
-                val sink = eventSink ?: return
-                val event = mutableMapOf<String, Any>("type" to "route")
-                event.putAll(routeInfo())
-                sink.success(event)
+                emitRoute()
             }
         }
         am.registerAudioDeviceCallback(cb, android.os.Handler(android.os.Looper.getMainLooper()))

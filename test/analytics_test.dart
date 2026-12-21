@@ -38,5 +38,16 @@ void main() {
       expect(props['last_output'], 'speaker');
       expect(events, contains('echo_start'));
     });
+
+    test('routeSettled moves last_output without logging an event', () {
+      final events = <String>[];
+      final props = <String, String>{};
+      Analytics.logTap = (name, params) => events.add(name);
+      Analytics.propTap = (name, value) => props[name] = value;
+      Analytics.echoStart(AudioOutput.wired, false);
+      Analytics.routeSettled(AudioOutput.speaker);
+      expect(props['last_output'], 'speaker');
+      expect(events, ['echo_start']);
+    });
   });
 }
