@@ -66,6 +66,14 @@ Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeSetEchoFeedback(
     }
 }
 
+JNIEXPORT void JNICALL
+Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeSetEchoTone(
+    JNIEnv * /*env*/, jobject /*thiz*/, jfloat tone) {
+    if (gEngine) {
+        gEngine->setEchoTone(static_cast<float>(tone));
+    }
+}
+
 JNIEXPORT jfloat JNICALL
 Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeGetRmsLevel(JNIEnv * /*env*/,
                                                                      jobject /*thiz*/) {

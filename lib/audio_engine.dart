@@ -75,6 +75,11 @@ class AudioEngine {
     await _channel.invokeMethod<void>('setEchoFeedback', {'feedback': feedback});
   }
 
+  /// Echo tone (0.0 = off/bright .. 1.0 = darkest repeats, ~1.8 kHz corner).
+  Future<void> setEchoTone(double tone) async {
+    await _channel.invokeMethod<void>('setEchoTone', {'tone': tone});
+  }
+
   /// Reverb wet/dry mix (0.0 dry .. 1.0 fully wet).
   Future<void> setReverbMix(double mix) async {
     await _channel.invokeMethod<void>('setReverbMix', {'mix': mix});

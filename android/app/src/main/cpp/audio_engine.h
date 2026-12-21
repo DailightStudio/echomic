@@ -52,6 +52,7 @@ public:
     void setBoost(bool enabled)       { boost_.store(enabled); }
     void setEchoDelay(float delayMs) { echo_.setDelayMs(delayMs); }
     void setEchoFeedback(float feedback) { echo_.setFeedback(feedback); }
+    void setEchoTone(float tone) { echo_.setTone(tone); }
     void setReverbWet(float wet)      { reverb_.setWet(wet); }
     void setMasterGain(float gain)    { masterGain_.store(gain); }
     void setGateThreshold(float db)         { gate_.setThresholdDb(db); }

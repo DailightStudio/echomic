@@ -143,6 +143,11 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
                 nativeSetEchoFeedback(feedback)
                 result.success(null)
             }
+            "setEchoTone" -> {
+                val tone = (call.argument<Double>("tone") ?: 0.0).toFloat()
+                nativeSetEchoTone(tone)
+                result.success(null)
+            }
             "setReverbMix" -> {
                 val wet = (call.argument<Double>("mix") ?: 0.0).toFloat()
                 nativeSetReverbWet(wet)
@@ -398,6 +403,7 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
     private external fun nativeSetGain(gain: Float)
     private external fun nativeSetEchoDelay(delayMs: Float)
     private external fun nativeSetEchoFeedback(feedback: Float)
+    private external fun nativeSetEchoTone(tone: Float)
     private external fun nativeGetRmsLevel(): Float
     private external fun nativeIsRunning(): Boolean
     private external fun nativeGetLatencyMs(): Double
