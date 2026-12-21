@@ -26,6 +26,28 @@
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>노래하는 목소리를 마이크로 받아 에코를 입혀 실시간으로 들려주기 위해 마이크를 사용합니다.</string>
+	<key>NSAppleMusicUsageDescription</key>
+	<string>내 기기 음악 라이브러리에서 반주(MR)로 쓸 곡을 골라 가져오기 위해 접근합니다.</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Audio</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.mp3</string>
+				<string>public.mpeg-4-audio</string>
+				<string>com.microsoft.waveform-audio</string>
+				<string>public.aiff-audio</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<false/>
 	<key>NSCameraUsageDescription</key>
 	<string>에코마이크는 카메라를 사용하지 않습니다. 마이크 소리를 받는 기능이 카메라와 같은 시스템 모듈을 써서 이 항목이 필요합니다.</string>
 	<key>GADApplicationIdentifier</key>
