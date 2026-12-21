@@ -435,6 +435,7 @@ final class MrTransport {
         queue.async { [self] in
             let ok = gate {
                 closeSource()
+                setDuration(0)  // state reads none: no stale duration (Android resets it too)
                 mr_unload(mr)
             }
             done(ok)
