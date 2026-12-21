@@ -54,35 +54,51 @@ class GradientButton extends StatelessWidget {
         Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (icon != null) ...[Icon(icon, size: 20), const SizedBox(width: 8)],
+            if (icon != null) ...[
+              Icon(icon, size: 20),
+              const SizedBox(width: 8)
+            ],
             Flexible(child: Text(label!, textAlign: TextAlign.center)),
           ],
         );
     final radius = BorderRadius.circular(kRadiusButton);
+    // The gradient is a DecoratedBox inside the Opacity (an Ink paints on the
+    // ancestor Material: it ignored the fade, and did not scroll with a sheet).
+    // The transparent Material keeps the splash above the gradient.
     return Opacity(
       opacity: onPressed == null ? 0.4 : 1,
-      child: Ink(
+      child: DecoratedBox(
         decoration: BoxDecoration(
           gradient: LinearGradient(colors: colors),
           borderRadius: radius,
         ),
-        child: FilledButton(
-          style: FilledButton.styleFrom(
-            backgroundColor: Colors.transparent,
-            disabledBackgroundColor: Colors.transparent,
-            foregroundColor: foreground,
-            disabledForegroundColor: foreground,
-            shadowColor: Colors.transparent,
-            shape: RoundedRectangleBorder(borderRadius: radius),
-            textStyle: const TextStyle(fontWeight: FontWeight.w700),
+        child: Material(
+          type: MaterialType.transparency,
+          borderRadius: radius,
+          clipBehavior: Clip.antiAlias,
+          child: FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Colors.transparent,
+              disabledBackgroundColor: Colors.transparent,
+              foregroundColor: foreground,
+              disabledForegroundColor: foreground,
+              shadowColor: Colors.transparent,
+              shape: RoundedRectangleBorder(borderRadius: radius),
+              textStyle: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+            onPressed: onPressed,
+            child: content,
           ),
-          onPressed: onPressed,
-          child: content,
         ),
       ),
     );
   }
 }
+
+/// A fixed column width ([base] dp at normal text size) that grows with the
+/// text scale, up to 1.5x, so labels in slider rows wrap instead of clipping.
+double scaledWidth(BuildContext context, double base) =>
+    MediaQuery.textScalerOf(context).scale(base).clamp(base, base * 1.5);
 
 /// Logo mark plus the app name, left-aligned in the app bar.
 class AppLogo extends StatelessWidget {
@@ -101,11 +117,16 @@ class AppLogo extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 8),
-          Text('에코마이크',
-              style: Theme.of(context)
-                  .textTheme
-                  .titleLarge
-                  ?.copyWith(fontWeight: FontWeight.w700)),
+          // Shrinks (then ellipsizes) beside the app bar actions at large text sizes.
+          Flexible(
+            child: Text('에코마이크',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context)
+                    .textTheme
+                    .titleLarge
+                    ?.copyWith(fontWeight: FontWeight.w700)),
+          ),
         ],
       );
 }
@@ -119,7 +140,8 @@ class SheetCloseButton extends StatelessWidget {
         tooltip: '닫기',
         icon: const Icon(Icons.close_rounded),
         style: IconButton.styleFrom(
-          backgroundColor: Theme.of(context).colorScheme.surfaceContainerHighest,
+          backgroundColor:
+              Theme.of(context).colorScheme.surfaceContainerHighest,
           fixedSize: const Size(40, 40),
         ),
         onPressed: () => Navigator.of(context).maybePop(),

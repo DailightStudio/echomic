@@ -52,6 +52,16 @@ class EchomicApp extends StatelessWidget {
           side: const BorderSide(color: kPanelBorder),
         ),
       ),
+      // Menus lift off the page: a lighter surface, a hairline and a shadow.
+      popupMenuTheme: PopupMenuThemeData(
+        color: cs.surfaceContainerHighest,
+        elevation: 8,
+        shadowColor: Colors.black,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: const BorderSide(color: Color(0x1FFFFFFF)),
+        ),
+      ),
       snackBarTheme: SnackBarThemeData(
         behavior: SnackBarBehavior.floating,
         backgroundColor: cs.surfaceContainerHighest,

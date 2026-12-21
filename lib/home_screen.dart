@@ -1196,14 +1196,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             // live. The compact stage holds the "마이크 사용 중" pill and sits
             // outside the scroll view, so it stays visible for the whole session.
             if (_running)
-              _LiveStage(
-                  recording: _recording,
-                  status: _status,
-                  output: _output,
-                  latencyMs: _latency.ms(_output, _latencyMs, aec: _speakerAec),
-                  latency:
-                      _latency.label(_output, _latencyMs, aec: _speakerAec),
-                  level: _rmsLevel),
+              _pinnedChrome(
+                _LiveStage(
+                    recording: _recording,
+                    status: _status,
+                    output: _output,
+                    latencyMs:
+                        _latency.ms(_output, _latencyMs, aec: _speakerAec),
+                    latency:
+                        _latency.label(_output, _latencyMs, aec: _speakerAec),
+                    level: _rmsLevel),
+              ),
             Expanded(
               child: SingleChildScrollView(
                 padding: const EdgeInsets.only(bottom: 16),
@@ -1380,11 +1383,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     ),
                     const SizedBox(height: 12),
                     // Fine-tuning most singers never need; kept out of the first screen.
+                    // 4 + the tile's 16 = the 20 dp inset of the effect rows above.
                     Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
                       child: Column(
                         children: [
-                          const Divider(indent: 12, endIndent: 12),
+                          const Divider(indent: 16, endIndent: 16),
                           ExpansionTile(
                             leading: const Icon(Icons.tune),
                             title: const Text('고급 설정'),
@@ -1538,46 +1542,52 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               ),
             ),
             if (_saved != null)
-              _SavedCard(
+              _pinnedChrome(_SavedCard(
                 take: _saved!,
                 running: _running,
                 onShare: () => _shareRecording(_saved!.path!),
                 onOpenList: _openRecordings,
                 onDismiss: () => setState(() => _saved = null),
                 onPremium: () => requirePremium(context, 'mr_rec'),
-              ),
-            _ControlDeck(
-              header: _running
-                  ? _PinnedMix(
-                      volume: _masterVolume,
-                      echo: _echoFeedback,
-                      capNote: _capActive
-                          ? '스피커에서는 에코 반복이 최대 ${(kSpeakerMaxFeedback * 100).round()}%예요'
-                          : null,
-                      onVolume: _onVolume,
-                      onEcho: _onEchoFeedback,
-                      onChangeEnd: () => _savePrefs(),
-                    )
-                  : null,
-              running: _running,
-              busy: _busy,
-              recording: _recording,
-              recSeconds: _recSeconds,
-              // The limit is shown as soon as an MR is loaded, before it is played: an MR started after 60 s
-              // cuts the take at once.
-              freeCapped: () =>
-                  _mr.loaded != null && !_takeEntitled && !Premium.entitled,
-              tuneOn: _tuneOn,
-              tuneLatched: _tuneLatched,
-              onToggle: _toggle,
-              onRecord: _toggleRecording,
-              onTunePressed: (down) => _setTune(pressed: down),
-              onTuneLatchChanged: (on) => _setTune(latched: on),
-            ),
-            // AdMob: keep the banner well clear of the Start/Stop button so a
-            // thumb aimed at the button cannot land on the ad (~49dp gap).
+              )),
+            // Keyed: the saved card appears above it when a take ends, and an
+            // unkeyed deck is rebuilt then (the record button's State with it).
+            _pinnedChrome(
+                key: const Key('controlDeck'),
+                _ControlDeck(
+                  header: _running
+                      ? _PinnedMix(
+                          volume: _masterVolume,
+                          echo: _echoFeedback,
+                          capNote: _capActive
+                              ? '스피커에서는 에코 반복이 최대 ${(kSpeakerMaxFeedback * 100).round()}%예요'
+                              : null,
+                          onVolume: _onVolume,
+                          onEcho: _onEchoFeedback,
+                          onChangeEnd: () => _savePrefs(),
+                        )
+                      : null,
+                  running: _running,
+                  busy: _busy,
+                  recording: _recording,
+                  recSeconds: _recSeconds,
+                  // The limit is shown as soon as an MR is loaded, before it is played: an MR started after 60 s
+                  // cuts the take at once.
+                  freeCapped: () =>
+                      _mr.loaded != null && !_takeEntitled && !Premium.entitled,
+                  tuneOn: _tuneOn,
+                  tuneLatched: _tuneLatched,
+                  onToggle: _toggle,
+                  onRecord: _toggleRecording,
+                  onTunePressed: (down) => _setTune(pressed: down),
+                  onTuneLatchChanged: (on) => _setTune(latched: on),
+                )),
+            // AdMob: keep the banner clear of the Start/Stop button so a thumb
+            // aimed at the button cannot land on the ad. The deck's captions and
+            // padding plus the banner slot's own margin already give that gap, so
+            // only a small spacer here (24 dp made a dead band above the ad).
             const Divider(height: 1),
-            const SizedBox(height: 24),
+            const SizedBox(height: 8),
             const AdBanner(),
           ],
         ),
@@ -1585,6 +1595,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 }
+
+/// The chrome outside the scroll view (live card, saved take, control deck) has
+/// no room to grow: past this scale it stops following the system text size so
+/// the Start button and the ad slot always fit a 640 dp phone. The scrolling
+/// content above keeps the full scale.
+const double kPinnedTextScaleMax = 1.3;
+
+Widget _pinnedChrome(Widget child, {Key? key}) => Builder(
+      key: key,
+      builder: (context) => MediaQuery.withClampedTextScaling(
+        maxScaleFactor: kPinnedTextScaleMax,
+        child: child,
+      ),
+    );
 
 class _SliderTile extends StatelessWidget {
   const _SliderTile({
@@ -1609,32 +1633,38 @@ class _SliderTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final tt = Theme.of(context).textTheme;
     final enabled = onChanged != null;
-    // One 48dp row: label, slider, value. TalkBack otherwise reads a bare
-    // "slider, 35%" with no name.
-    return SizedBox(
-      height: 48,
+    // One row (48dp at least, taller when the text is scaled up): label,
+    // slider, value. TalkBack otherwise reads a bare "slider, 35%" with no name.
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 48),
       child: Row(
         children: [
           SizedBox(
-            width: 88,
-            child: Text(label, style: tt.bodyMedium, maxLines: 2),
+            width: scaledWidth(context, 88),
+            child: Text(label,
+                style: tt.bodyMedium,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis),
           ),
           Expanded(
             child: Semantics(
               label: label,
               value: valueLabel,
-              child: Slider(
-                value: value,
-                min: min,
-                max: max,
-                padding: const EdgeInsets.symmetric(horizontal: 9),
-                onChanged: onChanged,
-                onChangeEnd: onChangeEnd,
+              child: SizedBox(
+                height: 48,
+                child: Slider(
+                  value: value,
+                  min: min,
+                  max: max,
+                  padding: const EdgeInsets.symmetric(horizontal: 9),
+                  onChanged: onChanged,
+                  onChangeEnd: onChangeEnd,
+                ),
               ),
             ),
           ),
           SizedBox(
-            width: 64,
+            width: scaledWidth(context, 64),
             child: Text(
               valueLabel,
               textAlign: TextAlign.end,
@@ -1733,7 +1763,7 @@ class _ControlDeck extends StatelessWidget {
         );
 
     return Container(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+      padding: const EdgeInsets.fromLTRB(20, 14, 20, 12),
       decoration: BoxDecoration(
         color: cs.surfaceContainerHigh,
         borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
@@ -1752,49 +1782,51 @@ class _ControlDeck extends StatelessWidget {
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              // One builder for both states: a different widget type here
+              // would rebuild the record button's State when recording toggles.
               Expanded(
-                child: !recording
-                    ? column(
+                child: ValueListenableBuilder<int>(
+                  valueListenable: recSeconds,
+                  builder: (context, sec, _) {
+                    if (!recording) {
+                      return column(
                         recordButton,
                         ExcludeSemantics(child: label('녹음', enabled: running)),
                         running ? null : '시작 후 가능',
-                      )
+                      );
+                    }
                     // The countdown is read per tick; the MR can start mid-take.
-                    : ValueListenableBuilder<int>(
-                        valueListenable: recSeconds,
-                        builder: (context, sec, _) {
-                          final capped = freeCapped();
-                          final left = (kMrFreeRecordSeconds - sec)
-                              .clamp(0, kMrFreeRecordSeconds);
-                          const timeStyle = TextStyle(
-                            fontSize: 15,
-                            fontFeatures: [FontFeature.tabularFigures()],
-                          );
-                          return column(
-                            recordButton,
-                            ExcludeSemantics(
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Text(_m(sec),
-                                      style: timeStyle.copyWith(
-                                          color: kRec,
-                                          fontWeight: FontWeight.w800)),
-                                  if (capped) ...[
-                                    const SizedBox(width: 4),
-                                    Text('/ ${_m(kMrFreeRecordSeconds)}',
-                                        style: timeStyle.copyWith(
-                                            color: cs.onSurface,
-                                            fontWeight: FontWeight.w600)),
-                                  ],
-                                ],
-                              ),
-                            ),
-                            capped ? '$left초 남음' : null,
-                            subColor: kRec,
-                          );
-                        },
+                    final capped = freeCapped();
+                    final left = (kMrFreeRecordSeconds - sec)
+                        .clamp(0, kMrFreeRecordSeconds);
+                    const timeStyle = TextStyle(
+                      fontSize: 15,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    );
+                    return column(
+                      recordButton,
+                      ExcludeSemantics(
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(_m(sec),
+                                style: timeStyle.copyWith(
+                                    color: kRec, fontWeight: FontWeight.w800)),
+                            if (capped) ...[
+                              const SizedBox(width: 4),
+                              Text('/ ${_m(kMrFreeRecordSeconds)}',
+                                  style: timeStyle.copyWith(
+                                      color: cs.onSurface,
+                                      fontWeight: FontWeight.w600)),
+                            ],
+                          ],
+                        ),
                       ),
+                      capped ? '$left초 남음' : null,
+                      subColor: kRec,
+                    );
+                  },
+                ),
               ),
               Expanded(
                 child: column(
@@ -2240,9 +2272,13 @@ class _StageHeader extends StatelessWidget {
     final tt = Theme.of(context).textTheme;
     final cs = Theme.of(context).colorScheme;
     const lavender = Color(0xFFC9A8FF);
-    return SizedBox(
-      height: 180,
+    final failed = _stageFailedTitle(status);
+    // At least 180 dp, taller when large text needs it. The text sits in the
+    // flow (bottom-start) so it is never clipped; the art hangs off the top-right.
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 180),
       child: Stack(
+        alignment: AlignmentDirectional.bottomStart,
         children: [
           Positioned(
             right: 0,
@@ -2255,10 +2291,8 @@ class _StageHeader extends StatelessWidget {
               fallback: heroFallback(),
             ),
           ),
-          Positioned(
-            left: 20,
-            right: 150,
-            bottom: 16,
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 8, 150, 16),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -2268,14 +2302,16 @@ class _StageHeader extends StatelessWidget {
                     Container(
                       width: 6,
                       height: 6,
-                      decoration: const BoxDecoration(
-                          color: kNeonA, shape: BoxShape.circle),
+                      decoration: BoxDecoration(
+                          color: failed != null ? cs.error : kNeonA,
+                          shape: BoxShape.circle),
                     ),
                     const SizedBox(width: 6),
                     Flexible(
                       child: Text(
                         status == '대기 중' ? '마이크 대기 중' : status,
-                        style: tt.bodySmall?.copyWith(color: lavender),
+                        style: tt.bodySmall?.copyWith(
+                            color: failed != null ? cs.error : lavender),
                       ),
                     ),
                   ],
@@ -2284,7 +2320,7 @@ class _StageHeader extends StatelessWidget {
                 Semantics(
                   header: true,
                   child: Text(
-                    again ? '다시 불러 볼까요?' : '노래할 준비 됐나요?',
+                    failed ?? (again ? '다시 불러 볼까요?' : '노래할 준비 됐나요?'),
                     style:
                         tt.headlineSmall?.copyWith(fontWeight: FontWeight.w800),
                   ),
@@ -2303,6 +2339,15 @@ class _StageHeader extends StatelessWidget {
     );
   }
 }
+
+/// The hero title when the last start failed (the title must not cheer "ready"
+/// above an error line), else null.
+String? _stageFailedTitle(String status) => switch (status) {
+      '권한 필요' => '마이크 권한이 필요해요',
+      '시작 못 함' => '시작하지 못했어요',
+      '연결 오류' => '연결에 문제가 있어요',
+      _ => null,
+    };
 
 /// The live card while the mic is live: eyebrow, route + latency, level meter.
 /// Pinned above the scroll view so the effects and the deck stay on screen.
@@ -2362,11 +2407,15 @@ class _LiveStage extends StatelessWidget {
         children: [
           Icon(Icons.timer_outlined, size: 14, color: text),
           const SizedBox(width: 4),
-          Text(
-            latency!,
-            key: const Key('latencyChip'),
-            style: TextStyle(
-                color: text, fontSize: 12, fontWeight: FontWeight.w700),
+          Flexible(
+            child: Text(
+              latency!,
+              key: const Key('latencyChip'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                  color: text, fontSize: 12, fontWeight: FontWeight.w700),
+            ),
           ),
         ],
       ),
@@ -2376,6 +2425,7 @@ class _LiveStage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final bigText = MediaQuery.textScalerOf(context).scale(14) > 14 * 1.2;
     return Panel(
       key: const Key('liveStage'),
       margin: const EdgeInsets.fromLTRB(16, 4, 16, 8),
@@ -2401,12 +2451,22 @@ class _LiveStage extends StatelessWidget {
                       ?.copyWith(fontWeight: FontWeight.w700),
                 ),
               ),
-              if (latency != null) ...[
+              if (latency != null && !bigText) ...[
                 const SizedBox(width: 8),
                 _latencyPill(context),
               ],
             ],
           ),
+          // Large text: the pill gets a line of its own instead of squeezing
+          // the status (or overflowing the card).
+          if (latency != null && bigText)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: _latencyPill(context),
+              ),
+            ),
           const SizedBox(height: 8),
           _LevelMeter(level: level),
         ],
@@ -2559,7 +2619,7 @@ class _SavedCard extends StatelessWidget {
     final time = take.durationMs > 0 ? ' · ${_clock(take.durationMs)}' : '';
     return Panel(
       key: const Key('savedCard'),
-      margin: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 12),
       padding: const EdgeInsets.fromLTRB(16, 4, 4, 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -2644,17 +2704,23 @@ class _PinnedMix extends StatelessWidget {
   final ValueChanged<double> onEcho;
   final VoidCallback onChangeEnd;
 
+  /// One label + slider + value row; the same fixed label and value columns in
+  /// both rows keep the two tracks the same length.
   Widget _mini(BuildContext context, String label, double value, double max,
       ValueChanged<double> onChanged) {
     final tt = Theme.of(context).textTheme;
-    return Expanded(
-      child: Row(
-        children: [
-          Text(label, style: tt.labelLarge),
-          Expanded(
-            child: Semantics(
-              label: label,
-              value: '${(value * 100).round()}%',
+    return Row(
+      children: [
+        SizedBox(
+          width: scaledWidth(context, 36),
+          child: Text(label, style: tt.labelLarge, maxLines: 1),
+        ),
+        Expanded(
+          child: Semantics(
+            label: label,
+            value: '${(value * 100).round()}%',
+            child: SizedBox(
+              height: 48,
               child: Slider(
                 value: value,
                 max: max,
@@ -2664,16 +2730,16 @@ class _PinnedMix extends StatelessWidget {
               ),
             ),
           ),
-          SizedBox(
-            width: 44,
-            child: Text('${(value * 100).round()}%',
-                textAlign: TextAlign.end,
-                style: tt.labelLarge?.copyWith(
-                    fontWeight: FontWeight.w700,
-                    color: const Color(0xFFC9A8FF))),
-          ),
-        ],
-      ),
+        ),
+        SizedBox(
+          width: scaledWidth(context, 44),
+          child: Text('${(value * 100).round()}%',
+              textAlign: TextAlign.end,
+              maxLines: 1,
+              style: tt.labelLarge?.copyWith(
+                  fontWeight: FontWeight.w700, color: const Color(0xFFC9A8FF))),
+        ),
+      ],
     );
   }
 
@@ -2687,16 +2753,21 @@ class _PinnedMix extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          SizedBox(
-            height: 48,
-            child: Row(
-              children: [
-                _mini(context, '볼륨', volume, 1.0, onVolume),
-                const SizedBox(width: 8),
-                _mini(context, '에코', echo, 0.8, onEcho),
-              ],
+          // Large text: one row per slider; side by side would leave tracks of a few dp.
+          if (MediaQuery.textScalerOf(context).scale(14) > 14 * 1.3) ...[
+            _mini(context, '볼륨', volume, 1.0, onVolume),
+            _mini(context, '에코', echo, 0.8, onEcho),
+          ] else
+            SizedBox(
+              height: 48,
+              child: Row(
+                children: [
+                  Expanded(child: _mini(context, '볼륨', volume, 1.0, onVolume)),
+                  const SizedBox(width: 16),
+                  Expanded(child: _mini(context, '에코', echo, 0.8, onEcho)),
+                ],
+              ),
             ),
-          ),
           if (capNote != null)
             Padding(
               padding: const EdgeInsets.only(bottom: 6),
@@ -2739,8 +2810,11 @@ class PitchScoreSheet extends StatelessWidget {
           child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(label),
-              Text(value, style: tt.titleMedium),
+              Flexible(child: Text(label)),
+              const SizedBox(width: 12),
+              Flexible(
+                  child: Text(value,
+                      textAlign: TextAlign.end, style: tt.titleMedium)),
             ],
           ),
         );
@@ -2793,18 +2867,25 @@ class PitchScoreSheet extends StatelessWidget {
               dimension: 200,
               child: CustomPaint(
                 painter: _ScoreRingPainter(score.total / 100),
+                // Scales down instead of overflowing the ring ("100" at large text).
                 child: Center(
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.baseline,
-                    textBaseline: TextBaseline.alphabetic,
-                    children: [
-                      Text('${score.total}',
-                          key: const Key('pitchScoreTotal'),
-                          style: tt.displayLarge
-                              ?.copyWith(fontWeight: FontWeight.w800)),
-                      Text('점', style: tt.titleMedium),
-                    ],
+                  child: Padding(
+                    padding: const EdgeInsets.all(28),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.baseline,
+                        textBaseline: TextBaseline.alphabetic,
+                        children: [
+                          Text('${score.total}',
+                              key: const Key('pitchScoreTotal'),
+                              style: tt.displayLarge
+                                  ?.copyWith(fontWeight: FontWeight.w800)),
+                          Text('점', style: tt.titleMedium),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ),

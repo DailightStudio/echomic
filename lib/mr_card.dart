@@ -189,7 +189,7 @@ class _MrCardState extends State<_MrCard> {
             style: IconButton.styleFrom(
               backgroundColor: const Color(0xFFE6D6FF),
               foregroundColor: const Color(0xFF2A1E4A),
-              disabledBackgroundColor: const Color(0x33E6D6FF),
+              disabledBackgroundColor: kMrPlayDisabled,
               minimumSize: const Size(48, 48),
             ),
             onPressed: _c.canPlay ? (playing ? _c.pause : _c.play) : null,
@@ -310,94 +310,100 @@ class _MrSheetState extends State<_MrSheet> {
       listenable: controller,
       builder: (context, _) {
         final items = controller.library.items;
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 0, 12, 8),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Semantics(
-                      header: true,
-                      child: Text('MR 넣기',
-                          style: tt.headlineSmall
-                              ?.copyWith(fontWeight: FontWeight.w800)),
+        // useSafeArea only covers the top: keep the last line off the gesture bar.
+        return SafeArea(
+            top: false,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 12, 8),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Semantics(
+                          header: true,
+                          child: Text('MR 넣기',
+                              style: tt.headlineSmall
+                                  ?.copyWith(fontWeight: FontWeight.w800)),
+                        ),
+                      ),
+                      const SheetCloseButton(),
+                    ],
+                  ),
+                ),
+                Panel(
+                  padding: EdgeInsets.zero,
+                  margin: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Material(
+                    type: MaterialType.transparency,
+                    borderRadius: BorderRadius.circular(kRadiusPanel),
+                    clipBehavior: Clip.antiAlias,
+                    child: Column(
+                      children: [
+                        ListTile(
+                          key: const Key('mrPickFile'),
+                          leading: const Icon(Icons.folder_open_outlined,
+                              color: _kLavender),
+                          title: const Text('파일에서 고르기'),
+                          trailing: const Icon(Icons.chevron_right_rounded),
+                          onTap: () => Navigator.pop(context, _MrAction.pick),
+                        ),
+                        const Divider(height: 1, indent: 16, endIndent: 16),
+                        ListTile(
+                          key: const Key('mrPickDevice'),
+                          leading: const Icon(Icons.music_note_rounded,
+                              color: _kLavender),
+                          title: const Text('내 폰 노래'),
+                          trailing: const Icon(Icons.chevron_right_rounded),
+                          onTap: () => Navigator.pop(context, _MrAction.device),
+                        ),
+                      ],
                     ),
                   ),
-                  const SheetCloseButton(),
-                ],
-              ),
-            ),
-            Panel(
-              padding: EdgeInsets.zero,
-              margin: const EdgeInsets.symmetric(horizontal: 16),
-              child: Material(
-                type: MaterialType.transparency,
-                borderRadius: BorderRadius.circular(kRadiusPanel),
-                clipBehavior: Clip.antiAlias,
-                child: Column(
-                  children: [
-                    ListTile(
-                      key: const Key('mrPickFile'),
-                      leading: const Icon(Icons.folder_open_outlined,
-                          color: _kLavender),
-                      title: const Text('파일에서 고르기'),
-                      trailing: const Icon(Icons.chevron_right_rounded),
-                      onTap: () => Navigator.pop(context, _MrAction.pick),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
+                  child: Text('MR 파일은 이 폰 안에만 저장돼요',
+                      style:
+                          tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+                ),
+                if (controller.library.overSizeHint)
+                  Padding(
+                    key: const Key('mrSizeHint'),
+                    padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                    child: Text(
+                      '저장된 MR이 ${(controller.library.totalBytes / (1 << 30)).toStringAsFixed(1)} GB예요. '
+                      '안 쓰는 MR은 옆으로 밀어서 지워 주세요',
+                      style: tt.bodySmall?.copyWith(color: cs.error),
                     ),
-                    const Divider(height: 1, indent: 16, endIndent: 16),
-                    ListTile(
-                      key: const Key('mrPickDevice'),
-                      leading: const Icon(Icons.music_note_rounded,
-                          color: _kLavender),
-                      title: const Text('내 폰 노래'),
-                      trailing: const Icon(Icons.chevron_right_rounded),
-                      onTap: () => Navigator.pop(context, _MrAction.device),
+                  ),
+                const Divider(height: 1, indent: 20, endIndent: 20),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 4),
+                  child: Text('최근 MR',
+                      style: tt.titleMedium
+                          ?.copyWith(fontWeight: FontWeight.w700)),
+                ),
+                if (items.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+                    child: Text('아직 불러온 MR이 없어요',
+                        style: tt.bodyMedium
+                            ?.copyWith(color: cs.onSurfaceVariant)),
+                  )
+                else
+                  Flexible(
+                    child: ListView(
+                      shrinkWrap: true,
+                      children: [for (final it in items) _row(context, it)],
                     ),
-                  ],
-                ),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
-              child: Text('MR 파일은 이 폰 안에만 저장돼요',
-                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
-            ),
-            if (controller.library.overSizeHint)
-              Padding(
-                key: const Key('mrSizeHint'),
-                padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-                child: Text(
-                  '저장된 MR이 ${(controller.library.totalBytes / (1 << 30)).toStringAsFixed(1)} GB예요. '
-                  '안 쓰는 MR은 옆으로 밀어서 지워 주세요',
-                  style: tt.bodySmall?.copyWith(color: cs.error),
-                ),
-              ),
-            const Divider(height: 1),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 12, 20, 4),
-              child: Text('최근 MR',
-                  style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
-            ),
-            if (items.isEmpty)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
-                child: Text('아직 불러온 MR이 없어요',
-                    style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant)),
-              )
-            else
-              Flexible(
-                child: ListView(
-                  shrinkWrap: true,
-                  children: [for (final it in items) _row(context, it)],
-                ),
-              ),
-            if (controller.pendingDelete != null)
-              _undoBar(context, controller.pendingDelete!),
-          ],
-        );
+                  ),
+                if (controller.pendingDelete != null)
+                  _undoBar(context, controller.pendingDelete!),
+              ],
+            ));
       },
     );
   }
@@ -458,13 +464,12 @@ class _MrSheetState extends State<_MrSheet> {
   Widget _row(BuildContext context, MrItem it) {
     final isLoaded = controller.loaded?.file == it.file;
     final cs = Theme.of(context).colorScheme;
-    final idx = controller.library.items.indexOf(it);
     final tile = ListTile(
       key: ValueKey('mrItem:${it.file}'),
       leading: _CoverTile(
         size: 48,
         radius: 12,
-        colors: _kCoverPresets[(idx < 0 ? 0 : idx) % _kCoverPresets.length],
+        colors: mrCoverColors(it.file),
         icon: isLoaded ? Icons.check_rounded : Icons.music_note_rounded,
       ),
       title: Text(it.title.isEmpty ? '제목 없음' : it.title,
@@ -520,6 +525,17 @@ const List<List<Color>> _kCoverPresets = [
   [Color(0xFFF08A7A), Color(0xFFB5577A)],
   [Color(0xFF3FB5A8), Color(0xFF3A6A9E)],
 ];
+
+/// The cover colours of an MR: picked by a stable hash of its [file], not its
+/// place in the list, so deleting another MR does not recolour the rest.
+@visibleForTesting
+List<Color> mrCoverColors(String file) {
+  var h = 0;
+  for (final c in file.codeUnits) {
+    h = (h * 31 + c) & 0x7fffffff;
+  }
+  return _kCoverPresets[h % _kCoverPresets.length];
+}
 
 /// Gradient cover square (the mockups' album art) with a centred icon.
 class _CoverTile extends StatelessWidget {

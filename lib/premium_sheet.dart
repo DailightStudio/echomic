@@ -50,6 +50,9 @@ Future<void> showPremiumSheet(
     isScrollControlled: true,
     useSafeArea: true,
     backgroundColor: Theme.of(context).colorScheme.surfaceContainer,
+    // The sheet draws its own handle inside the warm glow: the built-in strip
+    // was a flat band with a hard edge above the gradient.
+    showDragHandle: false,
     clipBehavior: Clip.antiAlias,
     builder: (_) =>
         PremiumSheet(feature: feature, label: label, watchAd: watchAd),
@@ -237,7 +240,7 @@ class _PremiumSheetState extends State<PremiumSheet> {
               ),
             ),
             Padding(
-              padding: EdgeInsets.fromLTRB(24, compact ? 28 : 36, 24, 16),
+              padding: EdgeInsets.fromLTRB(24, compact ? 28 : 36, 24, 24),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -291,6 +294,23 @@ class _PremiumSheetState extends State<PremiumSheet> {
                     builder: (context, state, _) => _actions(context, state),
                   ),
                 ],
+              ),
+            ),
+            Positioned(
+              top: 10,
+              left: 0,
+              right: 0,
+              child: Center(
+                child: ExcludeSemantics(
+                  child: Container(
+                    width: 32,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: cs.onSurfaceVariant.withValues(alpha: 0.4),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
               ),
             ),
             const Positioned(top: 8, right: 12, child: SheetCloseButton()),
@@ -382,8 +402,8 @@ class _PremiumSheetState extends State<PremiumSheet> {
                         child: Text(
                           _micLive
                               ? '노래를 끝낸 뒤에 광고를 볼 수 있어요. 광고 소리가 마이크로 들어가요.'
-                              : '광고를 보면 15분 동안 ${_trialUnlocks()} 써 볼 수 있어요. '
-                                  '배너 광고는 그대로 보이고, 광고 제거는 구매하면 적용돼요.',
+                              : '광고를 보면 15분 동안 ${_trialUnlocks()} 써 볼 수 있어요.\n'
+                                  '배너 광고는 그대로 보여요. 광고 제거는 구매하면 적용돼요.',
                           key: const Key('trialNote'),
                           textAlign: TextAlign.center,
                           style: theme.textTheme.bodySmall?.copyWith(
@@ -397,6 +417,9 @@ class _PremiumSheetState extends State<PremiumSheet> {
         const SizedBox(height: 6),
         TextButton(
           onPressed: ready || pending ? _restore : null,
+          // Readable grey (the default disabled/low-emphasis colour was too faint).
+          style: TextButton.styleFrom(
+              foregroundColor: theme.colorScheme.onSurfaceVariant),
           child: const Text('구매 복원',
               style: TextStyle(decoration: TextDecoration.underline)),
         ),

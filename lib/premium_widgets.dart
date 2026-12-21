@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'ui_colors.dart';
+import 'ui_kit.dart';
 
 /// Gold crown plus "프리미엄", the one mark for "paid" (never a lock: a lock
 /// means "fixed on" elsewhere in the app).
@@ -15,9 +16,7 @@ class PremiumPill extends StatelessWidget {
           SizedBox(width: 3),
           Text('프리미엄',
               style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
-                  color: kPremium)),
+                  fontSize: 12, fontWeight: FontWeight.w700, color: kPremium)),
         ],
       );
 }
@@ -47,9 +46,7 @@ class PremiumChip extends StatelessWidget {
         ? Padding(
             padding: const EdgeInsets.only(right: 4),
             child: Icon(Icons.workspace_premium_outlined,
-                size: locked ? 16 : 14,
-                color: kPremium,
-                semanticLabel: '프리미엄'),
+                size: locked ? 16 : 14, color: kPremium, semanticLabel: '프리미엄'),
           )
         : null;
     return ChoiceChip(
@@ -79,8 +76,9 @@ class PremiumChip extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           if (crown != null) crown,
-          Text(label,
-              style: premium ? const TextStyle(color: kPremium) : null),
+          Text(label, style: premium ? const TextStyle(color: kPremium) : null),
+          // Mirrors the avatar slot on the left so the label sits in the middle.
+          const SizedBox(width: 16),
         ],
       ),
       selected: selected,
@@ -120,23 +118,36 @@ class LockedSlider extends StatelessWidget {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
-        child: SizedBox(
-          height: 48,
+        child: ConstrainedBox(
+          // Grows with the text scale instead of clipping the label.
+          constraints: const BoxConstraints(minHeight: 48),
           child: Row(
             children: [
               SizedBox(
-                width: 88,
-                child: Text(label, style: tt.bodyMedium, maxLines: 2),
+                width: scaledWidth(context, 88),
+                child: Text(label,
+                    style: tt.bodyMedium,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis),
               ),
               Expanded(
-                child: Opacity(
-                  opacity: 0.4,
-                  child: Slider(
-                    value: value,
-                    min: min,
-                    max: max,
-                    padding: const EdgeInsets.symmetric(horizontal: 9),
-                    onChanged: null,
+                // Muted but visible: the theme's disabled colours are nearly
+                // invisible on the stage.
+                child: SliderTheme(
+                  data: SliderTheme.of(context).copyWith(
+                    disabledActiveTrackColor: kNeonA.withValues(alpha: 0.6),
+                    disabledInactiveTrackColor: kTrackOff,
+                    disabledThumbColor: const Color(0xFFB7A8D6),
+                  ),
+                  child: SizedBox(
+                    height: 48,
+                    child: Slider(
+                      value: value,
+                      min: min,
+                      max: max,
+                      padding: const EdgeInsets.symmetric(horizontal: 9),
+                      onChanged: null,
+                    ),
                   ),
                 ),
               ),

@@ -6,7 +6,8 @@ const Color kNeonB = Color(0xFFFF4FA3); // pink: start gradient end, meter glow
 const Color kRec = Color(0xFFFF3B5C); // record
 const Color kTune = Color(0xFF2EE6D6); // auto-tune pad
 const Color kStageBg = Color(0xFF0E0B14);
-const Color kPremium = Color(0xFFFFC857); // gold: crowns, premium pills, trial badge
+const Color kPremium =
+    Color(0xFFFFC857); // gold: crowns, premium pills, trial badge
 const Color kPremiumOn = Color(0xFF2A1E00); // text/icons on a gold fill
 const Color kLive = kRec; // "mic is live" pill
 
@@ -15,13 +16,15 @@ const Color kPanel = Color(0xFF211E2A);
 const Color kPanelBorder = Color(0x0FFFFFFF); // white 6%
 const Color kChipFill = Color(0xFF262231);
 const Color kChipSelected = Color(0xFF442868);
-const Color kTrackOff = Color(0xFF40394D);
+// Inactive tracks and meter segments: at least 3:1 against kPanel, kStageBg and the deck.
+const Color kTrackOff = Color(0xFF726B8C);
 const Color kPremiumTint = Color(0xFF31261F);
 const List<Color> kPremiumGradient = [Color(0xFFFFDA88), Color(0xFFFFBF59)];
 const List<Color> kNeonGradient = [kNeonA, kNeonB];
 const Color kFastFill = Color(0xFF163633);
 const Color kSlowFill = Color(0xFF392822);
-const Color kNeutralLine = Color(0xFF5A4F7A);
+const Color kNeutralLine = Color(0xFF7B6EA6); // >= 3:1 on kPanel
+const Color kMrPlayDisabled = Color(0x80E6D6FF); // MR play button, disabled; >= 3:1 on kPanel
 const Color kWatchFill = Color(0xFF322A44);
 const List<Color> kCoverGradient = [Color(0xFFD879B9), Color(0xFF582B94)];
 const double kRadiusPanel = 24;

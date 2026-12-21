@@ -9,6 +9,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'consent_mock.dart';
+
 const _audio = MethodChannel('com.dailightstudio.echomic/audio');
 const _events = EventChannel('com.dailightstudio.echomic/events');
 const _permissions = MethodChannel('flutter.baseflow.com/permissions/methods');
@@ -27,6 +29,7 @@ void main() {
   }
 
   setUp(() {
+    mockConsent();
     calls.clear();
     sink = null;
     onEngineStart = null;
@@ -54,6 +57,7 @@ void main() {
   });
 
   tearDown(() {
+    unmockConsent();
     Premium.reset();
     Ads.removed.value = false;
     final messenger =

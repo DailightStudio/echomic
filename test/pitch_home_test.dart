@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'consent_mock.dart';
+
 const _audio = MethodChannel('com.dailightstudio.echomic/audio');
 const _events = EventChannel('com.dailightstudio.echomic/events');
 
@@ -21,6 +23,7 @@ void main() {
   var nativeRoute = <String, Object?>{};
 
   setUp(() {
+    mockConsent();
     calls.clear();
     nativeRoute = {};
     SharedPreferences.setMockInitialValues({'guideShown': true});
@@ -52,6 +55,7 @@ void main() {
   });
 
   tearDown(() {
+    unmockConsent();
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(_audio, null);
