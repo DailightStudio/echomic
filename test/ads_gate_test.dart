@@ -1,4 +1,6 @@
 import 'package:echomic/ads.dart';
+import 'package:echomic/analytics.dart';
+import 'package:echomic/premium.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,7 +13,11 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUp(() => SharedPreferences.setMockInitialValues({}));
-  tearDown(() => Ads.removed.value = false);
+  tearDown(() {
+    Ads.removed.value = false;
+    Premium.reset();
+    Analytics.logTap = null;
+  });
 
   test('ads are enabled when no entitlement is saved', () async {
     await Ads.loadEntitlement();
@@ -38,6 +44,39 @@ void main() {
         await StopInterstitial.maybeShow(const Duration(minutes: 5)), isFalse);
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.getInt('adSessions'), 3);
+  });
+
+  test('rewarded: no load, no show and no grant when ads are removed', () async {
+    Ads.removed.value = true;
+    await RewardedUnlock.preload();
+    expect(RewardedUnlock.ready, isFalse);
+    expect(await RewardedUnlock.show(), isFalse);
+    expect(Premium.active.value, isFalse);
+  });
+
+  test('rewarded: earned callback grants a trial and logs once', () async {
+    final events = <String>[];
+    Analytics.logTap = (name, _) => events.add(name);
+    await Premium.load();
+    final round = RewardedRound();
+    await round.earned();
+    await round.earned();
+    expect(Premium.active.value, isTrue);
+    expect(Premium.trialLeft, isNotNull);
+    expect(round.dismissed(), isTrue);
+    expect(events, ['rewarded_earned']);
+  });
+
+  test('rewarded: dismiss or failure without reward grants nothing', () async {
+    final events = <String>[];
+    Analytics.logTap = (name, p) => events.add(name);
+    await Premium.load();
+    final round = RewardedRound();
+    expect(round.dismissed(), isFalse);
+    round.failed('show_3');
+    expect(Premium.active.value, isFalse);
+    expect(Premium.trialLeft, isNull);
+    expect(events, ['rewarded_fail']);
   });
 
   testWidgets('banner has no ad or reserved space when removed',

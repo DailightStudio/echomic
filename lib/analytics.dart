@@ -149,6 +149,14 @@ class Analytics {
   static void recordingDelete() => _log('recording_delete', {});
   static void adInterstitialShown() => _log('ad_interstitial_shown', {});
 
+  /// [feature]: what the user wanted when the rewarded offer was shown.
+  static void rewardedOffer(String feature) =>
+      _log('rewarded_offer', {'feature': feature});
+  static void rewardedShown() => _log('rewarded_shown', {});
+  static void rewardedEarned() => _log('rewarded_earned', {});
+  static void rewardedFail(String code) =>
+      _log('rewarded_fail', {'error_code': code});
+
   static void iapShown() => _log('iap_shown', {});
   static void iapStart() => _log('iap_start', {});
   static void iapSuccess() => _log('iap_success', {});

@@ -7,6 +7,7 @@ import 'package:google_mobile_ads/google_mobile_ads.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'analytics.dart';
+import 'premium.dart';
 
 /// AdMob setup: consent (UMP) first, then SDK init. A banner while singing and
 /// one interstitial after Stop ([StopInterstitial]) — nothing full-screen ever
@@ -34,6 +35,7 @@ class Ads {
   static Future<void> grantRemoveAds() async {
     removed.value = true;
     StopInterstitial._discard();
+    RewardedUnlock._discard();
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool(_removedKey, true);
@@ -52,6 +54,14 @@ class Ads {
   static const _testBannerIos = 'ca-app-pub-3940256099942544/2435281174';
   static const _testInterstitialAndroid = 'ca-app-pub-3940256099942544/1033173712';
   static const _testInterstitialIos = 'ca-app-pub-3940256099942544/4411468910';
+  // Rewarded units are not created in AdMob yet (console step O.2). Until the
+  // IDs are filled in, release builds have no rewarded ad: the unit id is empty
+  // and RewardedUnlock stays unavailable. Never ship a test id in release.
+  static const _rewardedAndroid = '';
+  static const _rewardedIos = '';
+  // Google's published rewarded test units (google_mobile_ads example app).
+  static const _testRewardedAndroid = 'ca-app-pub-3940256099942544/5224354917';
+  static const _testRewardedIos = 'ca-app-pub-3940256099942544/1712485313';
 
   static String _pick(String ios, String android, String testIos, String testAndroid) =>
       kReleaseMode ? (Platform.isIOS ? ios : android) : (Platform.isIOS ? testIos : testAndroid);
@@ -60,6 +70,8 @@ class Ads {
       _pick(_bannerIos, _bannerAndroid, _testBannerIos, _testBannerAndroid);
   static String get interstitialUnitId => _pick(
       _interstitialIos, _interstitialAndroid, _testInterstitialIos, _testInterstitialAndroid);
+  static String get rewardedUnitId =>
+      _pick(_rewardedIos, _rewardedAndroid, _testRewardedIos, _testRewardedAndroid);
 
   /// iOS never shows the ATT prompt, so ads are requested non-personalized
   /// there (no tracking to declare in the App Store privacy label).
@@ -314,4 +326,125 @@ class StopInterstitial {
     ad.show();
     return true;
   }
+}
+
+/// Rewarded video that unlocks Premium features for [Premium.trialLength].
+/// The banner stays. Never offered to owners: every entry point returns early
+/// when ads are off. The trial is granted only from the SDK's earned-reward
+/// callback, never on dismiss or failure.
+class RewardedUnlock {
+  RewardedUnlock._();
+
+  static RewardedAd? _ad;
+  static bool _loading = false;
+  static bool _showing = false;
+
+  static void _discard() {
+    _ad?.dispose();
+    _ad = null;
+  }
+
+  /// A loaded ad is ready for [show].
+  static bool get ready => Ads.enabled && _ad != null;
+
+  static Future<void> preload() async {
+    final unitId = Ads.rewardedUnitId;
+    if (!Ads.enabled || unitId.isEmpty) return;
+    if (_ad != null || _loading || _showing) return;
+    _loading = true;
+    try {
+      await Ads.init();
+      if (!Ads.enabled || !await ConsentInformation.instance.canRequestAds()) {
+        _loading = false;
+        return;
+      }
+      if (!Ads.enabled) {
+        _loading = false;
+        return;
+      }
+      await RewardedAd.load(
+        adUnitId: unitId,
+        request: Ads.request,
+        rewardedAdLoadCallback: RewardedAdLoadCallback(
+          onAdLoaded: (ad) {
+            _loading = false;
+            if (!Ads.enabled) {
+              ad.dispose();
+              return;
+            }
+            _ad = ad;
+          },
+          onAdFailedToLoad: (err) {
+            _loading = false;
+            debugPrint('rewarded failed: $err');
+            Analytics.rewardedFail('load_${err.code}');
+          },
+        ),
+      );
+    } catch (e) {
+      _loading = false;
+      debugPrint('rewarded preload failed: $e');
+    }
+  }
+
+  /// Shows the loaded ad. Completes when it closes; true when the reward was
+  /// earned and the trial granted. False when owned, nothing loaded, another ad
+  /// is in flight, or the user closed it early.
+  static Future<bool> show() async {
+    if (!Ads.enabled || _showing) return false;
+    final ad = _ad;
+    if (ad == null) {
+      preload();
+      return false;
+    }
+    _ad = null;
+    _showing = true;
+    final round = RewardedRound();
+    final done = Completer<bool>();
+    ad.fullScreenContentCallback = FullScreenContentCallback(
+      onAdShowedFullScreenContent: (_) => Analytics.rewardedShown(),
+      onAdDismissedFullScreenContent: (ad) {
+        ad.dispose();
+        _showing = false;
+        preload();
+        if (!done.isCompleted) done.complete(round.dismissed());
+      },
+      onAdFailedToShowFullScreenContent: (ad, err) {
+        ad.dispose();
+        _showing = false;
+        round.failed('show_${err.code}');
+        preload();
+        if (!done.isCompleted) done.complete(false);
+      },
+    );
+    try {
+      await ad.show(onUserEarnedReward: (_, __) => round.earned());
+    } catch (e) {
+      debugPrint('rewarded show failed: $e');
+      ad.dispose();
+      _showing = false;
+      round.failed('show_exception');
+      if (!done.isCompleted) done.complete(false);
+    }
+    return done.future;
+  }
+}
+
+/// State of one rewarded showing. Split out of [RewardedUnlock.show] so the
+/// grant rule (only on the earned callback) is testable without the SDK.
+@visibleForTesting
+class RewardedRound {
+  bool _earned = false;
+
+  /// The SDK's earned-reward callback: the only place a trial is granted.
+  Future<void> earned() async {
+    if (_earned) return;
+    _earned = true;
+    if (await Premium.grantTrial(Premium.trialLength)) Analytics.rewardedEarned();
+  }
+
+  /// The ad closed. Returns whether the reward had been earned.
+  bool dismissed() => _earned;
+
+  void failed(String code) => Analytics.rewardedFail(code);
 }
