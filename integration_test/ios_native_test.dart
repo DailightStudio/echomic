@@ -969,20 +969,27 @@ void main() {
         final again = await ask({'path': f.path, 'count': 160});
         expect(r['error'], isNull, reason: '${k.key}: $r');
         final length = r['durationMs'] as int;
-        // the audio the player finds 3 s and 7 s past the place the peaks ended at (-1: none)
+        // the audio the player finds 3 s and 7 s past the place the peaks ended at (-1: none), and its state then:
+        // "none" is a player that gave up, a read failed where the file has more audio
         var container = -1;
         final after = <double>[];
+        final states = <MrPlayState>[];
         for (final ms in [length + 3000, length + 7000]) {
           final loaded = await MrPlayer.instance.load(f.path);
           container = loaded.durationMs ?? -1;
-          if (ms < container - 1000) after.add(await peakAfterSeek(ms, waitMs: 2000));
+          if (ms < container - 1000) {
+            after.add(await peakAfterSeek(ms, waitMs: 2000));
+            states.add((await MrPlayer.instance.state()).state);
+          }
           await MrPlayer.instance.unload();
         }
         print('RESULT peaks bad middle (${k.key}): $length complete=${r['complete']} again cached=${again['cached']} '
-            'container=$container audio after=$after');
+            'container=$container audio after=$after player=${[for (final s in states) s.name]}');
         if (r['complete'] == true) {
           expect(after.where((p) => p > 0), isEmpty,
               reason: '${k.key}: stored as $length ms long, and there is audio after that');
+          expect(states.where((s) => s != MrPlayState.paused), isEmpty,
+              reason: '${k.key}: stored as $length ms long, and a read after that failed');
         } else {
           expect(again['cached'], isFalse, reason: k.key);
         }
