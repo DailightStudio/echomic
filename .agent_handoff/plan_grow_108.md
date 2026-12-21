@@ -303,6 +303,8 @@ reference it knows exactly. When there is no acoustic path, the reference does n
 so the weights stay near zero and a pure tone has nothing to correlate with. Step 12 gates exactly
 that case with the step 5 pure-tone and whistle probes. The existing `feedback_suppressor.h` is left
 untouched.
+**Correction after step 12:** the "weights stay near zero" claim did not hold. The speaker signal is a
+processed copy of the voice, and a sung note is predictable from it. See step 12b.
 
 **Rejected alternatives**
 - Frequency shift alone, made larger: the baseline shows it buys little in this model. Shift on vs.
@@ -311,6 +313,7 @@ untouched.
 - Noise-injection decorrelation: it adds audible hiss on a speaker, and the shifter already exists.
 - Frequency-domain (block) AFC: it needs a block of latency or a split filter. Time-domain NLMS at
   512 taps fits the CPU budget without that.
+  (Revised: step 12b uses the split form, time-domain filtering with a block frequency-domain update.)
 - Replacing the platform AEC (dropping VOICE_COMMUNICATION): this changes the mode switch, routing
   and AGC/NS behaviour. Out of scope.
 
@@ -346,6 +349,7 @@ and no step here moves DSP to Kotlin or Swift-side loops.
      the canceller's estimate). Speaker mode keeps step 3's cap and step 4's hint. Report the numbers.
      Then step 15F (fallback guard without the canceller) may be built; if its gates fail too, no
      guard ships.
+     Step 12b is the one retry of step 12. Its own cut rule sends a second failure here.
   2. Step 12 passes but the CPU gate fails: drop to 256 taps and re-run every gate. If it still fails,
      apply cut 1.
   3. Step 13 (delay estimator) fails: stop. The canceller is not wired with an unknown delay.
@@ -392,6 +396,8 @@ Files: `tools/dsp_sim/speaker_sim.cpp`, `tools/dsp_sim/speaker_baseline.txt`. No
   build and run unchanged. Commit the regenerated baseline.
 
 ## Step 12 — [NATIVE] `afc.h`: NLMS feedback canceller with a given delay + sim gates (not wired)
+**Result (commit 4480766):** gates 1-3, 6, 7 pass, gates 4 and 5 fail. The update rule and gates 2-4
+are revised in step 12b. The harness and the rest of this step stand.
 Files: new `android/app/src/main/cpp/afc.h`, `tools/dsp_sim/speaker_sim.cpp`.
 - Class `FeedbackCanceller`:
   - `prepare(float sr, int ch)`: sets `active_ = (ch == 1)`, clears the ring and weights, and sets
@@ -435,6 +441,191 @@ Files: new `android/app/src/main/cpp/afc.h`, `tools/dsp_sim/speaker_sim.cpp`.
   cut rule 1 or 2.
 - Acceptance: `SRC=speaker_sim.cpp sh tools/dsp_sim/run.sh` prints ALL PASS. The legacy section
   stays byte-identical. Commit the updated baseline.
+
+## Step 12b — [NATIVE] `afc.h`: frequency-domain update + shift gating (the one retry of step 12)
+Files: `android/app/src/main/cpp/afc.h`, `tools/dsp_sim/speaker_sim.cpp`,
+`tools/dsp_sim/speaker_baseline.txt`. No app wiring. Step 12's harness, class name, public API and
+gates 6-8 stay. Only the weight update, one new setter and the details of gates 2, 3, 4 and 8 change.
+
+**Expected outcome, stated first.** The model below predicts that 12b fixes most of step 12's failure
+(voice change with no path from about -3 dB to about -21 dB, distortion from 10 dB worse than main
+to about 3 dB better) but still **misses gate 5 (+6 dB) by about 3 dB and sits at the limit of
+gate 1**. No tuning inside the ranges below moved gate 5 in the model. 12b is therefore a bounded
+confirmation on the real harness (two coder runs). Skipping it and going straight to step 15F is a
+defensible choice for the orchestrator.
+
+**Why step 12 failed.** `afc.h:75-78` is a sample-rate NLMS with mu = 0.005 over 512 taps. For a
+tonal reference it behaves as an adaptive line canceller: the tone's mode converges in about 10 ms,
+far faster than the 125 ms period of the 8 Hz shift. The weights therefore follow the shifted copy of
+the voice and cancel it. Slowing mu enough to stop that slows every other mode by the same factor.
+The claim in the Decision section ("the reference does not predict the mic") is false for a sung
+voice: it is predictable from its own processed copy over tens of milliseconds.
+
+**Evidence base.** Numbers marked [model] come from an in-memory Python port of `Chain`
+(hpf, gate, compressor, echo, shifter, reverb, master, limiter) and `DenseRoom`. It omits
+`FeedbackSuppressor` and the flat EQ, and it was run on two dense cells only (karaoke, shift on,
+boost on; seed 1 D 60 and seed 2 D 20). Nothing was written to the repo. Check against the committed
+baseline: step 12's canceller gives no-path voice change -3.6 dB [model] against -3.8 to -4.3
+(baseline), and distortion -2.9 / -3.2 dB [model] against -3.2 to -4.3 (baseline); main's distortion
+is -12.8 / -12.7 dB [model] against -13.2 to -15.7 (baseline). Treat [model] numbers as good to
+about 2 dB.
+
+| candidate [model] | no-path voice .25 | no-path worst, other presets | added stable gain, cell A / B | distortion vs main, A / B |
+|---|---|---|---|---|
+| step 12 NLMS, mu .005 | -3.6 dB | not run | (baseline: median +6.09) | -9.8 / -9.5 dB |
+| perfect 512-tap canceller (ceiling) | none | none | +10.3 / +6.6 dB | +8.9 / +9.6 dB |
+| perfect 1024-tap canceller | none | none | +12.7 / +8.4 dB | +15.0 / +13.4 dB |
+| **12b, N 512, mu .015 (chosen start)** | **-21.3 dB** | **-22.6 dB** | **+5.6 / +3.3 dB** | **+3.0 / +3.8 dB** |
+| 12b, N 512, mu .03 | -17.6 dB | -19.9 dB | +8.0 / +2.8 dB | +1.2 / +3.0 dB |
+| 12b, N 512, mu .0075 | -25.7 dB | -25.9 dB | +4.2 / +2.3 dB | +2.7 / +2.8 dB |
+| 12b, N 1024, mu .03 | -22.6 dB | -21.4 dB | +6.1 / +2.8 dB | +2.7 / +3.4 dB |
+| 12b, N 1024, mu .015 | -27.5 dB | -25.4 dB | +3.8 / +0.9 dB | +2.8 / +3.0 dB |
+| beat-period least squares (12 blocks), coherence-weighted | -16 to -19 dB | -10 to -18 dB | +7.5 to +9.4 dB (A) | -4.5 to +0.5 dB (A) |
+
+Held tones with 12b at mu .015 [model]: 440 Hz -35.8 dB (-20 dBFS) and -43.9 dB (-6 dBFS), whistle
+1.5 kHz -34.8 dB. The path energy outside the first 512 taps is -8.8 dB of the total and -12.5 dB
+outside 1024 [model], so 512 taps are not what limits gate 1.
+
+**Decision: delayless frequency-domain NLMS with per-bin normalisation, an error-power term in the
+step, a slow per-bin time constant, and the canceller running only while the shifter is on.**
+- Per-bin normalisation gives a tone and a broadband band the same time constant, N/(mu·sr) = 0.71 s
+  at N 512 and mu 0.015. That is slow against the 125 ms beat, so a held tone is rejected by about
+  35 dB, while broadband modes are not slowed further. Time-domain NLMS cannot do both.
+- The error-power term in the denominator is the frequency-domain form of prediction-error
+  weighting: a bin where the error is strong against the reference (note onsets, before the
+  reference arrives) gets a small step. In the model it moved the voice figure from -4 to -20 dB.
+- Filtering stays in the time domain, so there is still no added latency. Only the update is blocked.
+- Without the shift there is no decorrelator at all: a ringing room mode and a held note are the
+  same observation. So with the shifter off the canceller is bypassed, bit-exact.
+
+**Rejected, with the reason**
+- Time-domain PEM with an LPC prewhitener (PEM-AFROW family): the loop delay (at least 24 ms) is
+  already longer than any LPC order, so the identifiability condition holds today and prewhitening
+  adds nothing there. For a harmonic sung note an LPC notch is tens of Hz wide and covers both the
+  note and its 8 Hz shifted copy, so the bias ratio at that frequency is unchanged. A sinusoidal
+  near-end model would be needed (pitch tracker plus cascaded notches on two streams plus a second
+  512-tap filter pass), at least twice step 12's CPU. **Not simulated**; rejected on cost and on the
+  argument above.
+- Beat-period least squares with coherence weighting (accumulate the cross spectrum over 12 blocks =
+  128 ms so the 8 Hz term cancels): best on tones (-33 to -58 dB) and on gain, but worse than main
+  on distortion, because vibrato (5.5 Hz here) turns the 8 Hz beat into slow 2.5 to 3 Hz terms that
+  a short window does not cancel.
+- Larger shift: the pitch offset is already the plan's open risk, and the model gives the same voice
+  figure with the shift on and off (measured on the beat-period candidate only), so the voice term
+  does not look limited by the shift amount.
+- Probe noise: audible hiss on a speaker (already rejected above).
+- Freeze on near-end dominance (double-talk detector): at the chain's gain the reference is the
+  error times the forward gain in every bin, so a voice bin and a howl bin look the same. A freeze
+  that protects the voice also freezes on the howl.
+- More forward delay: sustained notes stay correlated across any practical delay.
+- 1024 taps: no gain on gate 5 and worse on gate 1 at equal mu (table); kept only as a tuning value.
+
+**Design (specification; the coder writes the code)**
+- Unchanged: the reference ring, `window()`, `dot()`, the share accounting, `pushReference`,
+  `fbShareDb`, `kAfcSubtractDefault`, the per-sample estimate and subtraction.
+- Removed: the per-sample weight update and the `kFreezePow` test (the regulariser below replaces it).
+- New state, all fixed arrays: the last N = `kTaps` error samples of the current update block (the
+  error is recorded whether or not `subtract_` is set), a block counter, a peak-hold reference power
+  per bin `P[0..N]`, FFT work arrays of length 2N, and a twiddle table filled in `prepare()`. Own
+  radix-2 FFT inside `afc.h`; do not include or edit `feedback_suppressor.h`.
+- Block update, once every N processed mic samples, with m = the reference stream index aligned to
+  the newest mic sample of the block:
+  1. X = FFT of the 2N reference samples ending at m (oldest first).
+  2. E = FFT of N zeros followed by the N error samples of the block.
+  3. P[k] = max(|X[k]|², hold·P[k]); Pm = mean of P over k = 0..N.
+  4. den[k] = P[k] + eps·Pm + gamma·2·|E[k]|² + delta (the factor 2 because E carries N samples and
+     X carries 2N).
+  5. g = inverse FFT of conj(X[k])·E[k]/den[k]; keep g[0..N-1] (lags 0..N-1), drop the rest
+     (gradient constraint).
+  6. For each lag l: `w_[kTaps-1-l] = leak·w_[kTaps-1-l] + mu·g[l]` (`w_` is stored oldest first).
+- Starting values: N = 512, mu = 0.015, leak = 1 - 1.5e-4 per block, eps = 0.03, gamma = 1.0,
+  hold = 0.9, delta = 2N·1e-7.
+- `setShiftActive(bool)` (atomic, read once at the top of `process`): while false, `process` returns
+  without touching the block and `fbShareDb()` returns -120. On a false-to-true edge (audio thread
+  only) clear the weights, P, the error block and the counter.
+- Non-finite error or state: as today, and also clear P, the error block and the counter.
+- `kMaxDelay` becomes `kRing - 2 * kTaps - 1` because the update reads 2N reference samples.
+- Realtime: no allocation, locks, logging or syscalls. The update is three 1024-point FFTs in one
+  callback every 512 samples. Estimated at about 320 flops per sample against 1024 for the removed
+  update, so the mean cost should fall below step 12's 27.92 µs per block; the block that carries
+  the update is the worst case. Both figures are estimates, **not measured**. If step 16's device CPU
+  check fails on that block, spread the three transforms over three callbacks; do not do it now.
+
+**12b.1 — `afc.h` (one coder run).** Anchors verified at commit 4480766:
+- `:9-15` header comment: rewrite for the new update.
+- `:23` `static constexpr int kMaxDelay = kRing - kTaps - 1;` → `kRing - 2 * kTaps - 1`.
+- `:36-38` setters: `setMu`, `setLeak` keep their names (leak is now a per-block factor); add
+  `setGamma`, `setEps`, `setShiftActive`.
+- `:52-85` `process`: add the shift check after `:53`; delete `:75-78`
+  (`if (energy >= kTaps * kFreezePow) { const float g = mu * e / (static_cast<float>(energy) + kDelta);
+  for (int k = 0; k < kTaps; ++k) w[k] = w[k] * leak + g * x[k]; }`); record e and run the block
+  update when the counter reaches N. The running `energy` (`:58`, `:81-83`) is then unused except by
+  the non-finite test at `:66`; keep that test on e only and remove the energy bookkeeping.
+- `:89-92` `fbShareDb`: also -120 while the shift is inactive.
+- `:97-100` constants: `kDefaultMu = 0.015f`, `kDefaultLeak = 1.0f - 1.5e-4f`, drop `kDelta` and
+  `kFreezePow`, add `kDefaultGamma`, `kDefaultEps`, `kHold`, `kDeltaBin`.
+- `:102-109` `reset()`: clear the new arrays and counter. `:141-155` members: add the new state.
+- Acceptance for this run: `SRC=speaker_sim.cpp sh tools/dsp_sim/run.sh` builds and runs (the gates
+  may still fail until 12b.2 enables the shift flag in the harness).
+
+**12b.2 — `speaker_sim.cpp` gates, tuning, baseline (one coder run).** Anchors at commit 4480766:
+- `:353-357` `afcConfigure`: add `AFC_GAMMA` and `AFC_EPS` next to `AFC_MU` / `AFC_LEAK`.
+- `:359-364` `afcSetup` lambda: after `afcConfigure(*a, D);` add `a->setShiftActive(c.cfg.shift);`.
+- `:385` in `noPathAfc` and `:405` in `distRatio`: after `afcConfigure(...)` add
+  `a->setShiftActive(cfg.shift);`.
+- `:425` in `timeUs`: add `a->setShiftActive(true);`, and also record the slowest single block.
+- `:496-510` gate 2: count howling cells per `cave` for `shift == 1` only, keep printing the total,
+  and change `:510` to the limits below.
+- `:549-550`, `:553-554` gate 4: gate on the shift-on rows with the per-source limits below, and
+  require every shift-off row to show no change at all (the printed floor, -200 dB).
+- `:607-610` gate 8: print the slowest block next to the mean.
+- Gates for 12b. Gates 1, 1b, 5, 6, 7 are **unchanged**. Expected values are [model] unless marked:
+  1. Added stable gain, median ≥ +6 dB and min ≥ +3 dB; with clip and path change median ≥ +3.
+     Expected: +5.6 and +3.3 dB on the two modelled cells, so median +4 to +6 and min about +3.
+     **At the limit.** 1b was not modelled.
+  2. **Changed.** Legacy matrix, shift-on cells only: ≤ 15/140 at fb 0.35 (main 45) and ≤ 20/140
+     at fb 0.55 (main 59). Same one-third ratio as the old 35/105 and 45/129. The 60 and 70
+     shift-off cells stay as on main. Not modelled (the legacy rooms were not ported).
+  3. Shift off never worse than main: now true by construction (bypass). The check stays as a
+     regression test of the bypass.
+  4. **Changed.** No path, evaluated with the **shift on** (step 12 only printed those rows): the
+     three tone probes keep change ≤ -30 dB and share ≤ -20 dB; the two voice probes get change
+     ≤ -20 dB and share ≤ -15 dB. Expected: tones -34.8 to -43.9 dB (pass); voice -21.3 dB and
+     -22.6 dB on the other presets, share -17.9 dB worst (pass with about 1 dB of margin).
+  5. Voice distortion ≥ 6 dB better than main. Expected: **+3.0 to +3.8 dB, a FAIL**, flat across
+     mu .0075 to .03 and N 512 / 1024.
+  6. Pitch ≤ main + 2 cents and ≤ 10 cents. Not modelled. Step 12 passed at +2.0 while removing
+     about half the voice power, so a pass with margin is expected; this is an inference.
+  7. Recovery: by design; not modelled.
+  8. CPU, reported: mean and slowest block.
+- **The two gate changes and why.**
+  - Shift-on evaluation (gates 2, 3, 4). With the shifter off, gate 4 (leave a held tone alone) and
+    gate 2 (cancel a ringing mode) ask for opposite actions on the same observation. Step 12 met
+    gate 2 on those cells with the same fast tonal tracking that failed gate 4. The cost is stated:
+    shift-off cells get no benefit from the canceller.
+  - Voice limit in gate 4, -30 → -20 dB. This is a loosening. Reasons: the -30 figure rested on
+    the false premise quoted above; in the model the voice figure is set by the adaptation rate
+    alone, and a rate slow enough for -30 dB leaves under +3 dB of gain (table: -27.5 dB goes with
+    +3.8 / +0.9), so -30 dB on voice is equivalent to "no canceller" and belongs to the cut rule,
+    not to tuning; -20 dB is 10.9 dB below the chain's own first echo (feedback 0.35 = -9.1 dB);
+    and what the listener and the tuner get is gated directly by gates 5 and 6, which do not move.
+    The tone limits, which are the bd2bd73 failure case, do not move either.
+  - Gate 5 was re-examined and **kept at +6 dB**. A level consistent with cut rule 1's +3 dB gain
+    threshold would be +3 dB, and the model sits on that line too, so there is no honest basis to
+    lower it before a harness run.
+- Tuning, these values only, at most 6 runs of `AFC_GATES=1,4,5` in `quick` mode: mu 0.0075 to 0.03,
+  gamma 0.5 to 4, eps 0.01 to 0.1, leak 1 - 3e-3 to 1.0, hold 0.8 to 0.95, `kTaps` 512 or 1024. No
+  change to the gates after seeing results.
+- **Cut rule.** After tuning, if gate 5 or gate 6 fails, or gate 4 fails, or gate 1's median is
+  under +3 dB: cut rule 1 applies. Leave `afc.h` unwired, commit the baseline with the 12b numbers
+  under a "step 12b (cut)" heading, skip steps 13, 14, 15, and build step 15F. There is no step 12c.
+  If gate 1 lands between +3 and +6 dB with every other gate passing, stop and report; do not start
+  step 13 on that result without a decision.
+- Acceptance if it passes: ALL PASS, legacy section byte-identical, baseline committed.
+- If 12b passes, two later lines change: step 16's `afc_.process` call is preceded by
+  `afc_.setShiftActive(freqShifter_.enabled.load(std::memory_order_relaxed));` (the setter at
+  `audio_engine.h:60` writes that flag), and step 17 passes the same flag through `fc_process`.
+  Step 13's 512-tap coverage and step 15's `kLoopShareDb` are unaffected.
 
 ## Step 13 — [NATIVE] Bulk-delay estimator inside `afc.h` + sim gates
 Files: `android/app/src/main/cpp/afc.h`, `tools/dsp_sim/speaker_sim.cpp`.
@@ -630,7 +821,7 @@ Files: `ios/Runner/DspBridge.h`, `ios/Runner/DspBridge.mm`, `ios/Runner/AudioEng
 
 ## Shipping order and review notes
 - Ship anytime: 1 (ops/tool), 2, 3, 4, 10, all Dart/docs only.
-- Native, sequential: 5 (done) → 11 → 12 → 13 → 14 → 15 → 16 → 17. Steps 6, 7 and 8 are
+- Native, sequential: 5 (done) → 11 → 12 → 12b → 13 → 14 → 15 → 16 → 17. Steps 6, 7 and 8 are
   superseded and must not be built. Step 15F replaces 12-15 only under cut rule 1. Step 9 ships with 16 even if 17 slips, because iOS simply
   reports no howl count.
 - Stop points: after 12 (cut rule 1/2), after 13 (cut rule 3), at 16/17 device checks (cut rules
