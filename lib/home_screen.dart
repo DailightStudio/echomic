@@ -2371,7 +2371,7 @@ class PitchScoreSheet extends StatelessWidget {
             ],
           ),
         );
-    return SingleChildScrollView(
+    final sheet = SingleChildScrollView(
       key: const Key('pitchScoreSheet'),
       padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
       child: Column(
@@ -2406,5 +2406,110 @@ class PitchScoreSheet extends StatelessWidget {
         ],
       ),
     );
+    // A new best is celebrated once; with reduced motion the text line is all there is.
+    if (!isNewBest || MediaQuery.disableAnimationsOf(context)) return sheet;
+    return Stack(children: [
+      sheet,
+      const Positioned.fill(
+        child: IgnorePointer(
+          child: ExcludeSemantics(child: PitchConfetti(key: Key('pitchConfetti'))),
+        ),
+      ),
+    ]);
   }
+}
+
+/// Opacity of a confetti piece at [progress] 0..1 of the burst: full for the
+/// first 65%, then fading out.
+@visibleForTesting
+double confettiAlpha(double progress) =>
+    progress <= 0.65 ? 1.0 : ((1 - progress) / 0.35).clamp(0.0, 1.0);
+
+/// One burst of confetti over the score sheet (about 2.2 s, then nothing is
+/// drawn). Pieces fly up from behind the score and fall with gravity.
+class PitchConfetti extends StatefulWidget {
+  const PitchConfetti({super.key});
+
+  @override
+  State<PitchConfetti> createState() => _PitchConfettiState();
+}
+
+class _PitchConfettiState extends State<PitchConfetti>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 2200),
+  )..forward();
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return RepaintBoundary(
+      child: CustomPaint(
+        painter: _ConfettiPainter(
+          _c,
+          [cs.primary, kTune, cs.tertiary, const Color(0xFFFFC857), kRec],
+        ),
+      ),
+    );
+  }
+}
+
+class _ConfettiPainter extends CustomPainter {
+  _ConfettiPainter(this.t, this.colors) : super(repaint: t);
+
+  final Animation<double> t;
+  final List<Color> colors;
+
+  // Fixed seed: the same burst every time. angle: radians (up and out),
+  // speed: share of the sheet width per second, spin: turns per second.
+  static final List<({double angle, double speed, double spin, double size})>
+      _pieces = () {
+    final r = Random(109);
+    return List.generate(
+      36,
+      (_) => (
+        angle: -pi * (0.12 + 0.76 * r.nextDouble()),
+        speed: 0.5 + 0.9 * r.nextDouble(),
+        spin: -2 + 4 * r.nextDouble(),
+        size: 5 + 5 * r.nextDouble(),
+      ),
+    );
+  }();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final p = t.value;
+    if (p >= 1) return;
+    final s = p * 2.2;
+    final alpha = confettiAlpha(p);
+    final ox = size.width / 2, oy = size.height * 0.28;
+    final paint = Paint();
+    for (var i = 0; i < _pieces.length; i++) {
+      final c = _pieces[i];
+      final x = ox + cos(c.angle) * c.speed * size.width * 0.5 * s;
+      final y = oy +
+          sin(c.angle) * c.speed * size.height * 0.5 * s +
+          0.5 * size.height * 1.1 * s * s;
+      paint.color = colors[i % colors.length].withValues(alpha: alpha);
+      canvas
+        ..save()
+        ..translate(x, y)
+        ..rotate(c.spin * s * 2 * pi)
+        ..drawRect(
+            Rect.fromCenter(
+                center: Offset.zero, width: c.size, height: c.size * 0.55),
+            paint)
+        ..restore();
+    }
+  }
+
+  @override
+  bool shouldRepaint(_ConfettiPainter old) => old.t != t || old.colors != colors;
 }

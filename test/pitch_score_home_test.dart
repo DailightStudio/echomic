@@ -3,6 +3,8 @@ import 'dart:math' as math;
 import 'package:echomic/ads.dart';
 import 'package:echomic/analytics.dart';
 import 'package:echomic/home_screen.dart';
+import 'package:echomic/pitch.dart';
+import 'package:echomic/pitch_score.dart';
 import 'package:echomic/premium.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -114,6 +116,7 @@ void main() {
         tester.widget<Text>(find.byKey(const Key('pitchScoreTotal'))).data!);
     expect(total, greaterThanOrEqualTo(90));
     expect(find.byKey(const Key('pitchScoreNewBest')), findsOneWidget);
+    expect(find.byKey(const Key('pitchConfetti')), findsOneWidget);
     expect(find.textContaining('도 · C4'), findsOneWidget);
     expect(logged['pitch_score'], {
       'score_bucket': Analytics.pitchScoreBucket(total),
@@ -137,6 +140,7 @@ void main() {
     expect(find.byKey(const Key('pitchScoreSheet')), findsOneWidget);
     expect(find.byKey(const Key('pitchScoreNewBest')), findsNothing);
     expect(find.text('최고 점수 100'), findsOneWidget);
+    expect(find.byKey(const Key('pitchConfetti')), findsNothing);
     expect(logged['pitch_score']!['best'], 0);
     final p = await SharedPreferences.getInstance();
     expect(p.getInt('pitchBest'), 100);
@@ -218,6 +222,86 @@ void main() {
     // Let the store lookup that resume starts run into its time limits.
     await tester.pump(const Duration(seconds: 15));
     await tester.pump(const Duration(seconds: 15));
+  });
+
+  group('new best celebration', () {
+    const score = PitchScore(
+      total: 92,
+      accuracy: 94,
+      steadiness: 90,
+      low: NoteInfo(60, 0),
+      high: NoteInfo(72, 0),
+      voicedSeconds: 42,
+      heldNotes: 20,
+    );
+
+    Widget sheet({required bool newBest, bool reduceMotion = false}) =>
+        MaterialApp(
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(disableAnimations: reduceMotion),
+            child: child!,
+          ),
+          home: Scaffold(
+            body: PitchScoreSheet(score: score, best: 92, isNewBest: newBest),
+          ),
+        );
+
+    testWidgets('a new best plays one burst that ends by itself', (tester) async {
+      await tester.pumpWidget(sheet(newBest: true));
+      expect(find.byKey(const Key('pitchConfetti')), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 800));
+      expect(find.byKey(const Key('pitchConfetti')), findsOneWidget);
+      // The animation finishes: nothing keeps scheduling frames.
+      await tester.pump(const Duration(seconds: 3));
+      expect(tester.hasRunningAnimations, isFalse);
+      expect(find.text('확인'), findsOneWidget);
+    });
+
+    testWidgets('no burst without a new best', (tester) async {
+      await tester.pumpWidget(sheet(newBest: false));
+      expect(find.byKey(const Key('pitchConfetti')), findsNothing);
+    });
+
+    testWidgets('no burst with reduced motion, the text line stays',
+        (tester) async {
+      await tester.pumpWidget(sheet(newBest: true, reduceMotion: true));
+      expect(find.byKey(const Key('pitchConfetti')), findsNothing);
+      expect(find.byKey(const Key('pitchScoreNewBest')), findsOneWidget);
+    });
+
+    testWidgets('the burst does not take taps from the sheet', (tester) async {
+      tester.view.physicalSize = const Size(800, 2400);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(MaterialApp(
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => showModalBottomSheet<void>(
+              context: context,
+              builder: (_) =>
+                  const PitchScoreSheet(score: score, best: 92, isNewBest: true),
+            ),
+            child: const Text('열기'),
+          ),
+        ),
+      ));
+      await tester.tap(find.text('열기'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byKey(const Key('pitchConfetti')), findsOneWidget);
+      await tester.tap(find.text('확인'));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.byKey(const Key('pitchScoreSheet')), findsNothing);
+    });
+
+    test('pieces fade out in the last third of the burst', () {
+      expect(confettiAlpha(0), 1);
+      expect(confettiAlpha(0.65), 1);
+      expect(confettiAlpha(0.825), closeTo(0.5, 1e-9));
+      expect(confettiAlpha(1), 0);
+      expect(confettiAlpha(1.2), 0);
+    });
   });
 
   test('score buckets', () {
