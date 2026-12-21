@@ -987,6 +987,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (!mounted) return;
     await showModalBottomSheet<void>(
       context: context,
+      isScrollControlled:
+          true, // the ring makes it taller than the 9/16 default
       useSafeArea: true,
       builder: (_) => PitchScoreSheet(
         score: score,
@@ -2730,47 +2732,111 @@ class PitchScoreSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final tt = theme.textTheme;
     final secs = score.voicedSeconds.round();
     Widget row(String label, String value) => Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
+          padding: const EdgeInsets.symmetric(vertical: 6),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(label),
-              Text(value, style: theme.textTheme.titleMedium),
+              Text(value, style: tt.titleMedium),
+            ],
+          ),
+        );
+    Widget bar(String label, int value, Color color) => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(label),
+                  Text('$value', style: tt.titleMedium),
+                ],
+              ),
+              const SizedBox(height: 6),
+              LinearProgressIndicator(
+                value: (value / 100).clamp(0.0, 1.0),
+                minHeight: 8,
+                borderRadius: BorderRadius.circular(4),
+                color: color,
+                backgroundColor: kTrackOff,
+              ),
             ],
           ),
         );
     final sheet = SingleChildScrollView(
       key: const Key('pitchScoreSheet'),
-      padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
+      padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text('이번 노래 점수',
-              textAlign: TextAlign.center, style: theme.textTheme.titleMedium),
-          Text('${score.total}',
-              key: const Key('pitchScoreTotal'),
-              textAlign: TextAlign.center,
-              style: theme.textTheme.displayMedium),
+          Row(
+            children: [
+              Expanded(
+                child: Semantics(
+                  header: true,
+                  child: Text('이번 노래 점수',
+                      style:
+                          tt.titleLarge?.copyWith(fontWeight: FontWeight.w800)),
+                ),
+              ),
+              const SheetCloseButton(),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Center(
+            child: SizedBox.square(
+              dimension: 200,
+              child: CustomPaint(
+                painter: _ScoreRingPainter(score.total / 100),
+                child: Center(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.baseline,
+                    textBaseline: TextBaseline.alphabetic,
+                    children: [
+                      Text('${score.total}',
+                          key: const Key('pitchScoreTotal'),
+                          style: tt.displayLarge
+                              ?.copyWith(fontWeight: FontWeight.w800)),
+                      Text('점', style: tt.titleMedium),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
           if (isNewBest)
-            Text('최고 기록이에요!',
-                key: const Key('pitchScoreNewBest'),
-                textAlign: TextAlign.center,
-                style: TextStyle(color: theme.colorScheme.primary))
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const Icon(Icons.emoji_events_outlined,
+                    color: kPremium, size: 20),
+                const SizedBox(width: 6),
+                Text('최고 기록이에요!',
+                    key: const Key('pitchScoreNewBest'),
+                    style: const TextStyle(
+                        color: kPremium, fontWeight: FontWeight.w700)),
+              ],
+            )
           else if (best != null)
             Text('최고 점수 $best',
-                textAlign: TextAlign.center, style: theme.textTheme.bodyMedium),
+                textAlign: TextAlign.center, style: tt.bodyMedium),
           const SizedBox(height: 12),
-          row('음정', '${score.accuracy}'),
-          row('안정감', '${score.steadiness}'),
+          bar('음정', score.accuracy, kNeonA),
+          bar('안정감', score.steadiness, kTune),
+          const Divider(height: 24),
           row('음역', '${score.low.display} ~ ${score.high.display}'),
           row('노래한 시간', '${secs ~/ 60}분 ${secs % 60}초'),
           const SizedBox(height: 12),
-          FilledButton(
+          GradientButton(
+            label: '확인',
             onPressed: () => Navigator.of(context).pop(),
-            child: const Text('확인'),
           ),
         ],
       ),
@@ -2787,6 +2853,45 @@ class PitchScoreSheet extends StatelessWidget {
       ),
     ]);
   }
+}
+
+/// 300-degree score ring (60-degree gap at the bottom) with a neon sweep.
+class _ScoreRingPainter extends CustomPainter {
+  const _ScoreRingPainter(this.fraction);
+
+  final double fraction;
+
+  static const _start = pi * 2 / 3; // 120 degrees
+  static const _span = pi * 5 / 3; // 300 degrees
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const stroke = 10.0;
+    final rect = Offset.zero & size;
+    final arc = rect.deflate(stroke / 2);
+    final track = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = stroke
+      ..strokeCap = StrokeCap.round
+      ..color = kTrackOff;
+    canvas.drawArc(arc, _start, _span, false, track);
+    final sweep = _span * fraction.clamp(0.0, 1.0);
+    if (sweep <= 0) return;
+    final fill = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = stroke
+      ..strokeCap = StrokeCap.round
+      ..shader = const SweepGradient(
+        startAngle: 0,
+        endAngle: _span,
+        colors: kNeonGradient,
+        transform: GradientRotation(_start),
+      ).createShader(rect);
+    canvas.drawArc(arc, _start, sweep, false, fill);
+  }
+
+  @override
+  bool shouldRepaint(_ScoreRingPainter old) => old.fraction != fraction;
 }
 
 /// Opacity of a confetti piece at [progress] 0..1 of the burst: full for the

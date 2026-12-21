@@ -9,6 +9,7 @@ import 'premium.dart';
 import 'premium_sheet.dart';
 import 'premium_widgets.dart';
 import 'ui_colors.dart';
+import 'ui_kit.dart';
 
 /// "Add echo to a file" (plan_grow_109 F4): pick an audio file, choose a style,
 /// render it offline on the device (native `FileEchoPlugin`), and the result
@@ -376,6 +377,10 @@ class _FileEchoSheetState extends State<FileEchoSheet> {
     }
   }
 
+  /// Share of the file the result covers, 0..1.
+  double _covered(int durMs, int maxSeconds) =>
+      durMs <= 0 ? 1 : (maxSeconds * 1000 / durMs).clamp(0.0, 1.0);
+
   @override
   Widget build(BuildContext context) {
     final tt = Theme.of(context).textTheme;
@@ -394,22 +399,70 @@ class _FileEchoSheetState extends State<FileEchoSheet> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('파일에 에코 넣기', style: tt.titleLarge),
-              const SizedBox(height: 6),
-              Text(
-                [
-                  if (widget.name != null && widget.name!.isNotEmpty)
-                    widget.name!,
-                  if (dur != null) fileEchoClock(dur),
-                ].join(' · '),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: tt.bodyMedium?.copyWith(color: muted),
+              Row(
+                children: [
+                  Expanded(
+                    child: Semantics(
+                      header: true,
+                      child: Text('파일에 에코 넣기',
+                          style: tt.headlineSmall
+                              ?.copyWith(fontWeight: FontWeight.w800)),
+                    ),
+                  ),
+                  const SheetCloseButton(),
+                ],
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
+              Panel(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(Icons.audio_file_outlined, color: _lavender),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            widget.name != null && widget.name!.isNotEmpty
+                                ? widget.name!
+                                : '오디오 파일',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: tt.bodyLarge
+                                ?.copyWith(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (dur != null) ...[
+                      const SizedBox(height: 14),
+                      _RangeBar(fraction: _covered(dur, max)),
+                      const SizedBox(height: 8),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text('0:00',
+                              style: tt.bodySmall?.copyWith(color: muted)),
+                          if (capped)
+                            Text(fileEchoClock(max * 1000),
+                                style: tt.bodySmall?.copyWith(
+                                    color: _lavender,
+                                    fontWeight: FontWeight.w700)),
+                          Text(fileEchoClock(dur),
+                              style: tt.bodySmall?.copyWith(color: muted)),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: 20),
+              Text('에코 스타일',
+                  style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+              const SizedBox(height: 10),
               Wrap(
                 spacing: 8,
-                runSpacing: 4,
+                runSpacing: 8,
                 children: [
                   for (var i = 0; i < widget.presets.length; i++)
                     PremiumChip(
@@ -422,35 +475,39 @@ class _FileEchoSheetState extends State<FileEchoSheet> {
                 ],
               ),
               const SizedBox(height: 16),
-              if (capped)
+              if (capped && entitled)
+                Text('처음 ${max ~/ 60}분까지 만들어요.',
+                    style: tt.bodyMedium?.copyWith(color: muted))
+              else if (!entitled && (capped || dur == null)) ...[
                 Text(
-                  entitled
-                      ? '처음 ${max ~/ 60}분까지 만들어요.'
-                      : '무료는 처음 1분까지 만들 수 있어요.',
-                  style: tt.bodyMedium?.copyWith(color: muted),
-                )
-              else if (dur == null && !entitled)
-                Text('무료는 처음 1분까지 만들 수 있어요.',
+                    '무료로 처음 ${fileEchoMaxSeconds(false) ~/ 60}분에 에코를 넣을 수 있어요.',
+                    style:
+                        tt.bodyMedium?.copyWith(fontWeight: FontWeight.w700)),
+                const SizedBox(height: 2),
+                Text('프리미엄은 최대 ${fileEchoMaxSeconds(true) ~/ 60}분까지 지원합니다.',
                     style: tt.bodyMedium?.copyWith(color: muted)),
+              ],
               const SizedBox(height: 12),
               if (offerFull) ...[
-                FilledButton(
+                GradientButton(
+                  label: '처음 1분만 만들기',
                   onPressed: () => Navigator.pop(context, _preset),
-                  child: const Text('처음 1분만 만들기'),
                 ),
                 const SizedBox(height: 8),
                 OutlinedButton.icon(
                   style: OutlinedButton.styleFrom(
                       foregroundColor: kPremium,
-                      side: const BorderSide(color: kPremium)),
+                      backgroundColor: kPremiumTint,
+                      side:
+                          BorderSide(color: kPremium.withValues(alpha: 0.45))),
                   onPressed: _fullLength,
-                  icon: const Icon(Icons.workspace_premium_rounded, size: 18),
+                  icon: const Icon(Icons.workspace_premium_outlined, size: 18),
                   label: const Text('프리미엄으로 전체 만들기'),
                 ),
               ] else
-                FilledButton(
+                GradientButton(
+                  label: '만들기',
                   onPressed: () => Navigator.pop(context, _preset),
-                  child: const Text('만들기'),
                 ),
             ],
           ),
@@ -458,4 +515,38 @@ class _FileEchoSheetState extends State<FileEchoSheet> {
       },
     );
   }
+}
+
+const _lavender = Color(0xFFC9A8FF);
+
+/// No peak data, so the file is a plain bar with the part that gets echo lit.
+class _RangeBar extends StatelessWidget {
+  const _RangeBar({required this.fraction});
+
+  final double fraction;
+
+  @override
+  Widget build(BuildContext context) => ExcludeSemantics(
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(12),
+          child: SizedBox(
+            height: 56,
+            child: ColoredBox(
+              color: kTrackOff,
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: FractionallySizedBox(
+                  widthFactor: fraction,
+                  heightFactor: 1,
+                  child: const DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(colors: kNeonGradient),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
 }

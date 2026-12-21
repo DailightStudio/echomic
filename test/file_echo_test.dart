@@ -290,6 +290,9 @@ void main() {
       expect(find.text('프리미엄으로 전체 만들기'), findsOneWidget);
       expect(find.text('만들기'), findsNothing);
       expect(find.textContaining('3:00'), findsOneWidget);
+      // The range bar's labels: start, the free cut-off, the whole file.
+      expect(find.text('0:00'), findsOneWidget);
+      expect(find.text('1:00'), findsOneWidget);
 
       await t.tap(find.text('처음 1분만 만들기'));
       for (var i = 0;

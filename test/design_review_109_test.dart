@@ -14,6 +14,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 const _audio = MethodChannel('com.dailightstudio.echomic/audio');
 const _events = EventChannel('com.dailightstudio.echomic/events');
 const _permissions = MethodChannel('flutter.baseflow.com/permissions/methods');
+const _ump = 'plugins.flutter.io/google_mobile_ads/ump';
 const _wakelock =
     'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle';
 
@@ -50,6 +51,14 @@ void main() {
     });
     messenger.setMockMessageHandler(_wakelock,
         (_) async => const StandardMessageCodec().encodeMessage(<Object?>[]));
+    // The home screen asks for ad consent on its own. With no plugin the call
+    // fails after a real platform round trip and the error lands in whichever
+    // test is running then (this was the flaky first test of the file).
+    messenger.setMockMessageHandler(_ump, (data) async {
+      final method = const StandardMessageCodec().readValue(ReadBuffer(data!));
+      return const StandardMethodCodec().encodeSuccessEnvelope(
+          method == 'ConsentInformation#canRequestAds' ? false : null);
+    });
     messenger.setMockStreamHandler(
         _events, MockStreamHandler.inline(onListen: (args, events) {}));
   });
@@ -64,6 +73,7 @@ void main() {
     messenger.setMockMethodCallHandler(_audio, null);
     messenger.setMockMethodCallHandler(_permissions, null);
     messenger.setMockMessageHandler(_wakelock, null);
+    messenger.setMockMessageHandler(_ump, null);
     messenger.setMockStreamHandler(_events, null);
   });
 
@@ -78,6 +88,17 @@ void main() {
   Future<void> settle(WidgetTester tester) async {
     for (var i = 0; i < 3; i++) {
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+  }
+
+  /// Start/stop finish over several real platform-channel round trips, so a
+  /// fixed number of pumps is a race on a loaded machine. Wait for the visible
+  /// outcome instead of guessing how many turns the event loop needs.
+  Future<void> until(WidgetTester tester, Finder finder) async {
+    for (var i = 0; i < 100 && finder.evaluate().isEmpty; i++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)));
       await tester.pump(const Duration(milliseconds: 50));
     }
   }
@@ -100,9 +121,11 @@ void main() {
     await pumpHome(tester);
     expect(find.byTooltip('녹음 목록'), findsOneWidget);
     await start(tester);
+    await until(tester, find.byTooltip('노래를 끝낸 뒤 열 수 있어요'));
     expect(find.byTooltip('녹음 목록'), findsNothing);
     expect(find.byTooltip('노래를 끝낸 뒤 열 수 있어요'), findsOneWidget);
     await stop(tester);
+    await until(tester, find.byTooltip('녹음 목록'));
     expect(find.byTooltip('녹음 목록'), findsOneWidget);
   });
 

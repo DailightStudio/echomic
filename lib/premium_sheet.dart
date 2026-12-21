@@ -9,6 +9,7 @@ import 'mr.dart';
 import 'premium.dart';
 import 'purchases.dart';
 import 'ui_colors.dart';
+import 'ui_kit.dart';
 
 /// Gate for a premium-only feature. True when Premium is entitled (owned or a
 /// rewarded trial still running by the clock); otherwise logs the gate, opens
@@ -187,43 +188,103 @@ class _PremiumSheetState extends State<PremiumSheet> {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final tt = theme.textTheme;
+    final compact = _headline != null;
+    final title = Semantics(
+      header: true,
+      child: Text('에코마이크 프리미엄',
+          textAlign: compact ? TextAlign.start : TextAlign.center,
+          style: tt.headlineSmall?.copyWith(fontWeight: FontWeight.w800)),
+    );
+    final headline = _headline == null
+        ? null
+        : Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Text(_headline!,
+                key: const Key('premiumHeadline'),
+                textAlign: TextAlign.start,
+                style: tt.titleMedium
+                    ?.copyWith(color: kPremium, fontWeight: FontWeight.w600)),
+          );
+    final subtitle = Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Text(
+        '한 번만 결제하면 계속 쓸 수 있어요.',
+        textAlign: compact ? TextAlign.start : TextAlign.center,
+        style: tt.bodyLarge?.copyWith(color: cs.onSurfaceVariant, height: 1.5),
+      ),
+    );
     return SafeArea(
       top: false,
       child: SingleChildScrollView(
         child: Stack(
           children: [
+            // Warm glow behind the hero.
+            const Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: 220,
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: RadialGradient(
+                      center: Alignment(0, -1),
+                      radius: 1.1,
+                      colors: [Color(0x995A2E4E), Color(0x005A2E4E)],
+                    ),
+                  ),
+                ),
+              ),
+            ),
             Padding(
-              padding: const EdgeInsets.fromLTRB(24, 36, 24, 16),
+              padding: EdgeInsets.fromLTRB(24, compact ? 28 : 36, 24, 16),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const _MicWave(),
-                  const SizedBox(height: 20),
-                  Semantics(
-                    header: true,
-                    child: Text('프리미엄',
-                        textAlign: TextAlign.center,
-                        style: tt.headlineSmall
-                            ?.copyWith(fontWeight: FontWeight.bold)),
-                  ),
-                  if (_headline != null) ...[
-                    const SizedBox(height: 10),
-                    Text(_headline!,
-                        key: const Key('premiumHeadline'),
-                        textAlign: TextAlign.center,
-                        style: tt.titleMedium?.copyWith(
-                            color: kPremium, fontWeight: FontWeight.w600)),
+                  if (compact)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 44),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                title,
+                                if (headline != null) headline,
+                                subtitle
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          MockupImage(
+                            name: 'premium_crown.webp',
+                            width: 88,
+                            height: 77,
+                            fallback: crownFallback(72),
+                          ),
+                        ],
+                      ),
+                    )
+                  else ...[
+                    const _CrownHero(),
+                    const SizedBox(height: 12),
+                    title,
+                    subtitle,
                   ],
-                  const SizedBox(height: 10),
-                  Text(
-                    '한 번만 결제하면 계속 쓸 수 있어요.',
-                    textAlign: TextAlign.center,
-                    style: tt.bodyLarge
-                        ?.copyWith(color: cs.onSurfaceVariant, height: 1.5),
-                  ),
                   const SizedBox(height: 18),
-                  for (final line in _perks) _Perk(line),
-                  for (final line in _trialPerks()) _Perk(line),
+                  Panel(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 16, vertical: 10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (final line in _perks) _Perk(line),
+                        for (final line in _trialPerks()) _Perk(line),
+                      ],
+                    ),
+                  ),
                   const SizedBox(height: 22),
                   ValueListenableBuilder<StoreState>(
                     valueListenable: Purchases.state,
@@ -232,16 +293,7 @@ class _PremiumSheetState extends State<PremiumSheet> {
                 ],
               ),
             ),
-            Positioned(
-              top: 6,
-              right: 8,
-              child: IconButton(
-                tooltip: '닫기',
-                icon: const Icon(Icons.close_rounded),
-                color: cs.onSurfaceVariant,
-                onPressed: () => Navigator.pop(context),
-              ),
-            ),
+            const Positioned(top: 8, right: 12, child: SheetCloseButton()),
           ],
         ),
       ),
@@ -285,30 +337,24 @@ class _PremiumSheetState extends State<PremiumSheet> {
                   minimumSize: const Size.fromHeight(48)),
             ),
           ),
-        FilledButton(
+        GradientButton(
+          colors: kPremiumGradient,
+          foreground: kPremiumOn,
+          icon: loading ? null : Icons.workspace_premium_rounded,
           onPressed: ready ? Purchases.buy : null,
-          style: FilledButton.styleFrom(
-            minimumSize: const Size.fromHeight(54),
-            textStyle: theme.textTheme.titleMedium
-                ?.copyWith(fontWeight: FontWeight.bold),
-          ),
+          label: loading ? null : (ready ? '${price}에 프리미엄 시작' : '구매하기'),
           child: loading
               ? SizedBox.square(
                   dimension: 22,
                   child: CircularProgressIndicator(
                     strokeWidth: 2.5,
+                    color: kPremiumOn,
                     semanticsLabel: state == StoreState.loading
                         ? '상품 정보 불러오는 중'
                         : '스토어 응답 대기 중',
                   ),
                 )
-              : Text(ready ? '${price}에 프리미엄 시작' : '구매하기',
-                  textAlign: TextAlign.center),
-        ),
-        const SizedBox(height: 6),
-        TextButton(
-          onPressed: ready || pending ? _restore : null,
-          child: const Text('구매 복원'),
+              : null,
         ),
         // Also rebuilds when a trial ends while the sheet is open.
         ListenableBuilder(
@@ -317,15 +363,18 @@ class _PremiumSheetState extends State<PremiumSheet> {
           builder: (context, _) => !_canWatch
               ? const SizedBox.shrink()
               : Padding(
-                  padding: const EdgeInsets.only(top: 6),
+                  padding: const EdgeInsets.only(top: 12),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       OutlinedButton.icon(
                         onPressed: _watching || _micLive ? null : _watch,
-                        icon: const Icon(Icons.play_circle_outline_rounded),
-                        label: const Text('광고 보고 15분 써 보기'),
+                        icon: const Icon(Icons.movie_outlined),
+                        label: const Text('광고 보고 15분 체험하기'),
                         style: OutlinedButton.styleFrom(
+                            backgroundColor: kWatchFill,
+                            side: BorderSide(
+                                color: kNeonA.withValues(alpha: 0.5)),
                             minimumSize: const Size.fromHeight(48)),
                       ),
                       Padding(
@@ -344,6 +393,12 @@ class _PremiumSheetState extends State<PremiumSheet> {
                     ],
                   ),
                 ),
+        ),
+        const SizedBox(height: 6),
+        TextButton(
+          onPressed: ready || pending ? _restore : null,
+          child: const Text('구매 복원',
+              style: TextStyle(decoration: TextDecoration.underline)),
         ),
       ],
     );
@@ -368,6 +423,13 @@ String _trialUnlocks() => MrController.available
     ? '에코 스타일 3가지와 에코 음색 조절, 긴 반주 녹음을'
     : '에코 스타일 3가지와 에코 음색 조절을';
 
+IconData _perkIcon(String text) => switch (text) {
+      '광고가 모두 사라져요' => Icons.block_rounded,
+      '에코 스타일 3가지 추가' => Icons.waves_rounded,
+      '에코 음색 조절' => Icons.tune_rounded,
+      _ => Icons.mic_external_on_outlined,
+    };
+
 class _Perk extends StatelessWidget {
   const _Perk(this.text);
 
@@ -375,13 +437,13 @@ class _Perk extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
+      key: const Key('premiumPerk'),
+      padding: const EdgeInsets.symmetric(vertical: 8),
       child: Row(
         children: [
-          Icon(Icons.check_circle_rounded, size: 20, color: cs.primary),
-          const SizedBox(width: 12),
+          Icon(_perkIcon(text), size: 22, color: const Color(0xFFC9A8FF)),
+          const SizedBox(width: 14),
           Expanded(
               child: Text(text, style: Theme.of(context).textTheme.bodyLarge)),
         ],
@@ -471,45 +533,38 @@ class _TrialActionState extends State<_TrialAction> {
   }
 }
 
-/// Echo the stage meter on both sides of the microphone.
-class _MicWave extends StatelessWidget {
-  const _MicWave();
+/// Gold waveform on both sides of the crown.
+class _CrownHero extends StatelessWidget {
+  const _CrownHero();
 
   @override
   Widget build(BuildContext context) {
     return ExcludeSemantics(
-      child: FittedBox(
-        fit: BoxFit.scaleDown,
-        child: Row(
-          children: [
-            _wave(kNeonA),
-            Container(
-              margin: const EdgeInsets.symmetric(horizontal: 14),
-              width: 72,
-              height: 72,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                gradient: const LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [kNeonA, kNeonB],
-                ),
-                boxShadow: [
-                  BoxShadow(
-                      color: kNeonA.withValues(alpha: 0.32), blurRadius: 32),
-                ],
-              ),
-              child:
-                  const Icon(Icons.mic_rounded, color: Colors.white, size: 40),
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Row(
+              children: [
+                _wave(),
+                const SizedBox(width: 140),
+                _wave(reverse: true),
+              ],
             ),
-            _wave(kNeonB, reverse: true),
-          ],
-        ),
+          ),
+          MockupImage(
+            name: 'premium_crown.webp',
+            width: 128,
+            height: 112,
+            fallback: crownFallback(96),
+          ),
+        ],
       ),
     );
   }
 
-  Widget _wave(Color color, {bool reverse = false}) {
+  Widget _wave({bool reverse = false}) {
     const heights = <double>[4, 8, 14, 8, 22, 36, 16, 10, 28, 46, 24, 12];
     return Row(
       textDirection: reverse ? TextDirection.rtl : TextDirection.ltr,
@@ -521,7 +576,7 @@ class _MicWave extends StatelessWidget {
             margin: const EdgeInsets.symmetric(horizontal: 2),
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(2),
-              color: color.withValues(alpha: (i + 1) / heights.length),
+              color: kPremium.withValues(alpha: 0.25 + 0.35 * i / 11),
             ),
           ),
       ],

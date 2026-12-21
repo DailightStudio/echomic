@@ -123,7 +123,7 @@ void main() {
   testWidgets('sheet follows listing, pending and busy states', (tester) async {
     await tester
         .pumpWidget(const MaterialApp(home: Scaffold(body: PremiumSheet())));
-    expect(find.text('프리미엄'), findsOneWidget);
+    expect(find.text('에코마이크 프리미엄'), findsOneWidget);
     expect(find.text('광고가 모두 사라져요'), findsOneWidget);
     expect(find.textContaining('한 번만 결제하면 계속 쓸 수 있어요.'), findsOneWidget);
     expect(find.text('₩4,400에 프리미엄 시작'), findsOneWidget);
@@ -321,10 +321,10 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  Finder watchButton() => find.text('광고 보고 15분 써 보기');
+  Finder watchButton() => find.text('광고 보고 15분 체험하기');
 
-  Future<void> openWith(WidgetTester tester,
-      Future<void> Function(BuildContext) onTap) async {
+  Future<void> openWith(
+      WidgetTester tester, Future<void> Function(BuildContext) onTap) async {
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(
         body: Builder(
@@ -370,7 +370,8 @@ void main() {
     Premium.reset();
   });
 
-  testWidgets('earning the reward closes the sheet with a note', (tester) async {
+  testWidgets('earning the reward closes the sheet with a note',
+      (tester) async {
     RewardedUnlock.available.value = true;
     await openWith(
         tester,
@@ -381,8 +382,7 @@ void main() {
     await tester.tap(watchButton());
     await tester.pumpAndSettle();
     expect(find.byType(PremiumSheet), findsNothing);
-    expect(find.text('15분 동안 에코 스타일 3가지와 에코 음색 조절을 쓸 수 있어요.'),
-        findsOneWidget);
+    expect(find.text('15분 동안 에코 스타일 3가지와 에코 음색 조절을 쓸 수 있어요.'), findsOneWidget);
     expect(Premium.active.value, isTrue);
     Premium.reset();
   });
@@ -435,7 +435,7 @@ void main() {
     }
     expect(find.textContaining('곧 추가돼요'), findsNothing);
     expect(find.textContaining('긴 파일'), findsNothing);
-    expect(find.byIcon(Icons.check_circle_rounded), findsNWidgets(3));
+    expect(find.byKey(const Key('premiumPerk')), findsNWidgets(3));
   });
 
   testWidgets('the MR recording perk is listed only where an MR exists',
@@ -445,7 +445,7 @@ void main() {
     MrController.available = true;
     await openSheet(tester);
     expect(find.text('반주가 들어간 녹음 60초 넘게 저장'), findsOneWidget);
-    expect(find.byIcon(Icons.check_circle_rounded), findsNWidgets(4));
+    expect(find.byKey(const Key('premiumPerk')), findsNWidgets(4));
     final note = tester.widget<Text>(find.byKey(const Key('trialNote'))).data!;
     expect(note, contains('긴 반주 녹음'));
   });
@@ -454,8 +454,7 @@ void main() {
     await tester.pumpWidget(const MaterialApp(
         home: Scaffold(body: PremiumSheet(feature: 'mr_rec'))));
     expect(find.byKey(const Key('premiumHeadline')), findsOneWidget);
-    expect(find.text('반주가 들어간 녹음을 60초 넘게 저장하려면 프리미엄이 필요해요'),
-        findsOneWidget);
+    expect(find.text('반주가 들어간 녹음을 60초 넘게 저장하려면 프리미엄이 필요해요'), findsOneWidget);
   });
 
   testWidgets('the rewarded button appears when a trial ends under the sheet',
@@ -544,10 +543,11 @@ void main() {
           return true;
         });
       });
-      final button = find.widgetWithText(OutlinedButton, '광고 보고 15분 써 보기');
+      final button = find.widgetWithText(OutlinedButton, '광고 보고 15분 체험하기');
       expect(button, findsOneWidget);
       expect(tester.widget<OutlinedButton>(button).onPressed, isNull);
-      final note = tester.widget<Text>(find.byKey(const Key('trialNote'))).data!;
+      final note =
+          tester.widget<Text>(find.byKey(const Key('trialNote'))).data!;
       expect(note, contains('노래를 끝낸 뒤'));
       expect(note, isNot(contains('\n')));
       await tester.tap(button, warnIfMissed: false);
@@ -572,7 +572,7 @@ void main() {
   testWidgets('the ad button is enabled when the mic is off', (tester) async {
     RewardedUnlock.available.value = true;
     await openSheet(tester);
-    final button = find.widgetWithText(OutlinedButton, '광고 보고 15분 써 보기');
+    final button = find.widgetWithText(OutlinedButton, '광고 보고 15분 체험하기');
     expect(tester.widget<OutlinedButton>(button).onPressed, isNotNull);
     expect(find.textContaining('노래를 끝낸 뒤'), findsNothing);
   });
@@ -581,8 +581,7 @@ void main() {
       (tester) async {
     Future<void> show(String feature, {String? label}) async {
       await tester.pumpWidget(MaterialApp(
-          home: Scaffold(
-              body: PremiumSheet(feature: feature, label: label))));
+          home: Scaffold(body: PremiumSheet(feature: feature, label: label))));
     }
 
     final headline = find.byKey(const Key('premiumHeadline'));
@@ -635,10 +634,11 @@ void main() {
     }
   });
 
-  testWidgets('app bar action shows minutes left during a trial and hides for owners',
+  testWidgets(
+      'app bar action shows minutes left during a trial and hides for owners',
       (tester) async {
-    await tester.pumpWidget(const MaterialApp(
-        home: Scaffold(body: PremiumAction(enabled: true))));
+    await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: PremiumAction(enabled: true))));
     await Premium.load();
     expect(find.byTooltip('프리미엄'), findsOneWidget);
     await Premium.grantTrial(Premium.trialLength);
@@ -647,7 +647,8 @@ void main() {
     expect(find.text('15분'), findsOneWidget);
     expect(find.byTooltip('프리미엄 · 15분 남음'), findsOneWidget);
     expect(find.text('15분 남음'), findsNothing);
-    expect(tester.getSize(find.byType(PremiumAction)).width, lessThanOrEqualTo(140));
+    expect(tester.getSize(find.byType(PremiumAction)).width,
+        lessThanOrEqualTo(140));
     Ads.removed.value = true;
     await tester.pump();
     expect(find.byType(OutlinedButton), findsNothing);
