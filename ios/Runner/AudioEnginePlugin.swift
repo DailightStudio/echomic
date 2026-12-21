@@ -1242,6 +1242,7 @@ final class FileEchoJob {
 ///  - `supported` -> true.
 ///  - `render {uri, maxSeconds, delayMs, feedback, tone, reverbMix}` -> true once started; refused with a
 ///    FlutterError code `bad_args` | `busy` | `recording` | `no_space`.
+///  - `discardPicked {uri}` -> true; deletes the picker's temp copy of a flow that ends without a render.
 ///  - `cancel` -> nil; the running render ends with an `error` event, code `cancelled`, at once.
 /// Events (`.../file_echo_events`): `{type: progress, p: 0..0.99}`, `{type: done, path}`,
 /// `{type: error, code: unreadable | write_failed | no_space | cancelled}`.
@@ -1264,6 +1265,8 @@ final class FileEchoPlugin: NSObject {
     /// When maxSeconds cuts the file the last part of the input fades out so the dry signal does not click.
     private static let capFadeMs = 30
     private static let stemMax = 60
+    /// APFS names are at most 255 UTF-8 bytes; the stem leaves room for `echo_`, `_N` and `.wav`.
+    private static let stemMaxBytes = 180
 
     /// One render at a time; also what keeps the temp file single-owner.
     private let work = DispatchQueue(label: "file-echo")
@@ -1294,6 +1297,12 @@ final class FileEchoPlugin: NSObject {
             result(true)
         case "render":
             render(call, result: result)
+        case "discardPicked":
+            // The flow ended before a render started (sheet dismissed, premium gate declined).
+            if let u = ((call.arguments as? [String: Any])?["uri"] as? String).flatMap(Self.fileURL) {
+                Self.removePickedCopy(u)
+            }
+            result(true)
         case "cancel":
             if let j = job, j.cancel() {
                 job = nil
@@ -1309,6 +1318,8 @@ final class FileEchoPlugin: NSObject {
         let args = call.arguments as? [String: Any] ?? [:]
         guard let uri = args["uri"] as? String, let url = Self.fileURL(uri),
               let maxS = (args["maxSeconds"] as? NSNumber)?.intValue else {
+            // The URL may still parse (only maxSeconds missing): the picker copy is ours to remove.
+            if let u = (args["uri"] as? String).flatMap(Self.fileURL) { Self.removePickedCopy(u) }
             result(FlutterError(code: "bad_args", message: "uri (file) and maxSeconds required", details: nil))
             return
         }
@@ -1316,20 +1327,25 @@ final class FileEchoPlugin: NSObject {
         let feedback = (args["feedback"] as? NSNumber)?.floatValue ?? 0
         let tone = (args["tone"] as? NSNumber)?.floatValue ?? 0
         let reverbMix = (args["reverbMix"] as? NSNumber)?.floatValue ?? 0
+        // A refusal ends this flow: its picker copy (up to ~150 MB) must not outlive it.
+        func refuse(_ code: String, _ message: String) {
+            Self.removePickedCopy(url)
+            result(FlutterError(code: code, message: message, details: nil))
+        }
         if job != nil {
-            result(FlutterError(code: "busy", message: "a render is running", details: nil))
+            refuse("busy", "a render is running")
             return
         }
         if AudioEnginePlugin.isRecordingProvider() {
-            result(FlutterError(code: "recording", message: "the live engine is recording", details: nil))
+            refuse("recording", "the live engine is recording")
             return
         }
         guard let dir = AudioEnginePlugin.recordingsDirectory() else {
-            result(FlutterError(code: "no_space", message: "Cannot create Recordings folder", details: nil))
+            refuse("no_space", "Cannot create Recordings folder")
             return
         }
         if !Self.hasFreeSpace(dir) {
-            result(FlutterError(code: "no_space", message: "Less than 200 MB free", details: nil))
+            refuse("no_space", "Less than 200 MB free")
             return
         }
         let j = FileEchoJob()
@@ -1500,15 +1516,26 @@ final class FileEchoPlugin: NSObject {
         }
     }
 
-    /// `echo_<name without extension>`: no path characters, at most 60 chars, `echo_audio` when empty.
+    /// `echo_<name without extension>`: no path characters, at most 60 chars and 180 UTF-8 bytes (cut on a
+    /// Character boundary), `echo_audio` when empty. Only Cc is blanked (as Kotlin's isISOControl): Cf such as
+    /// ZWJ / ZWNJ stays, or joined emoji and some Korean/Indic text would fall apart into spaces.
     static func outputStem(_ displayName: String) -> String {
         var base = displayName
         if let dot = base.lastIndex(of: "."), dot != base.startIndex { base = String(base[..<dot]) }
-        let bad = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "\\/:*?\"<>|"))
-        let mapped = String(String.UnicodeScalarView(base.unicodeScalars.map { bad.contains($0) ? Unicode.Scalar(UInt8(32)) : $0 }))
+        let pathChars = CharacterSet(charactersIn: "\\/:*?\"<>|")
+        let mapped = String(String.UnicodeScalarView(base.unicodeScalars.map {
+            $0.properties.generalCategory == .control || pathChars.contains($0) ? Unicode.Scalar(UInt8(32)) : $0
+        }))
         let words = mapped.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        let clean = String(words.trimmingCharacters(in: CharacterSet(charactersIn: ".")).prefix(stemMax))
-            .trimmingCharacters(in: .whitespaces)
+        var cut = ""
+        var bytes = 0
+        for ch in words.trimmingCharacters(in: CharacterSet(charactersIn: ".")) {
+            let n = String(ch).utf8.count
+            if cut.count >= stemMax || bytes + n > stemMaxBytes { break }
+            cut.append(ch)
+            bytes += n
+        }
+        let clean = cut.trimmingCharacters(in: .whitespaces)
         return "echo_" + (clean.isEmpty ? "audio" : clean)
     }
 }

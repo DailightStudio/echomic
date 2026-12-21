@@ -144,6 +144,18 @@ class FileEcho {
     }
   }
 
+  /// The flow ended before a render started: the native side deletes the
+  /// picker's temp copy of [uri] (iOS; a no-op on Android). Never throws.
+  Future<void> discardPicked(String uri) async {
+    try {
+      await _channel.invokeMethod<bool>('discardPicked', {'uri': uri});
+    } on MissingPluginException {
+      // no plugin, no copy
+    } on PlatformException {
+      // the system purges the tmp directory eventually
+    }
+  }
+
   Future<void> cancel() async {
     try {
       await _channel.invokeMethod<void>('cancel');
@@ -186,7 +198,11 @@ Future<String?> addEchoToFile(
     ..showSnackBar(SnackBar(content: Text(m)));
 
   final picked = await (picker ?? MrImport.instance).pickUri();
-  if (picked == null || !context.mounted) return null;
+  if (picked == null) return null;
+  if (!context.mounted) {
+    unawaited(client.discardPicked(picked.uri));
+    return null;
+  }
   final bucket = fileEchoLenBucket(picked.durationMs);
 
   final preset = await showModalBottomSheet<FileEchoPreset>(
@@ -200,16 +216,23 @@ Future<String?> addEchoToFile(
       selected: selected,
     ),
   );
-  if (preset == null || !context.mounted) return null;
+  if (preset == null || !context.mounted) {
+    unawaited(client.discardPicked(picked.uri));
+    return null;
+  }
 
   // Checked now, not when the sheet opened: a trial may have ended meanwhile.
   Premium.refresh();
   if (preset.premium &&
       !Premium.entitled &&
       !await requirePremium(context, 'style', label: preset.name)) {
+    unawaited(client.discardPicked(picked.uri));
     return null;
   }
-  if (!context.mounted) return null;
+  if (!context.mounted) {
+    unawaited(client.discardPicked(picked.uri));
+    return null;
+  }
   final premium = Premium.entitled;
 
   final progress = ValueNotifier<double>(0);

@@ -118,6 +118,22 @@ void main() {
           'busy');
     });
 
+    test('discardPicked sends the uri and never throws', () async {
+      MethodCall? seen;
+      messenger.setMockMethodCallHandler(_echoChannel, (c) async {
+        seen = c;
+        return true;
+      });
+      await FileEcho.instance.discardPicked('file:///tmp/a.wav');
+      expect(seen!.method, 'discardPicked');
+      expect(seen!.arguments, {'uri': 'file:///tmp/a.wav'});
+      messenger.setMockMethodCallHandler(
+          _echoChannel, (c) async => throw PlatformException(code: 'x'));
+      await FileEcho.instance.discardPicked('file:///tmp/a.wav');
+      messenger.setMockMethodCallHandler(_echoChannel, null);
+      await FileEcho.instance.discardPicked('file:///tmp/a.wav');
+    });
+
     test('analytics event carries result, bucket and premium flag', () {
       final logged = <String, Map<String, Object>>{};
       Analytics.logTap = (n, p) => logged[n] = p;
@@ -295,6 +311,21 @@ void main() {
       await settle(t);
       final render = calls.firstWhere((c) => c.method == 'render');
       expect(render.arguments['maxSeconds'], 600);
+    });
+
+    testWidgets('dismissing the style sheet discards the picker copy',
+        (t) async {
+      await mount(t, durationMs: 30000);
+      await t.tap(find.text('파일에 에코 넣기'));
+      await settle(t);
+      expect(find.text('만들기'), findsOneWidget);
+      Navigator.of(t.element(find.text('만들기'))).pop();
+      await settle(t);
+      final discard = calls.where((c) => c.method == 'discardPicked');
+      expect(discard.map((c) => c.arguments), [
+        {'uri': 'content://x/1'}
+      ]);
+      expect(calls.any((c) => c.method == 'render'), isFalse);
     });
 
     testWidgets('a short file needs no choice', (t) async {

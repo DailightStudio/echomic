@@ -75,6 +75,8 @@ class FileEchoPlugin :
         when (call.method) {
             "supported" -> result.success(true)
             "render" -> render(call, result)
+            // A content URI is read in place: there is no picker copy to delete (iOS has one).
+            "discardPicked" -> result.success(true)
             "cancel" -> {
                 val j = job
                 if (j != null && j.cancel()) {
