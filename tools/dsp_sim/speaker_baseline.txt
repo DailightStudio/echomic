@@ -477,3 +477,49 @@ GATE 7 recovery: PASS | finite 1, tail -123.6 dBFS (<= -30)
 GATE 8 cpu (reported, x86_64 emulator): canceller 27.92 us per 192-frame block (process + pushReference), memcpy-baseline 0.03 us, main chain 42.18 us/block, ratio 0.66
 
 SOME GATES FAILED
+
+# NOTE: the step 12 block above is the commit 4480766 result (canceller cut by rule 1, reproduce with `sim afc <baseline>`); a default run now
+# prints legacy, dense and this step 15F section only. Tuned constants: peak 20 dB, harmonics 20 dB, hold 100 ms, hot fraction 0.5, step 4 dB, floor -12 dB.
+# ===== step 15F: speaker_guard.h gates (lone-tone detector + guard, no canceller) =====
+
+# gate 1: legacy 280-cell matrices with detector + guard (tail > -30 dBFS = howl)
+legacy guard howl cells: fb 0.35 41/280, fb 0.55 103/280
+GATE 1 legacy containment: FAIL | fb0.35 41/280 (<= 52, main 105), fb0.55 103/280 (<= 64, main 129)
+
+# gate 1: dense rooms, L = msg(main) + 3 dB, both modes, tail < -20 dBFS counts as contained
+dense guard fb 0.35 shift 0 boost 0: contained 17/18
+dense guard fb 0.35 shift 0 boost 1: contained 17/18
+dense guard fb 0.35 shift 1 boost 0: contained 18/18
+dense guard fb 0.35 shift 1 boost 1: contained 14/18
+dense guard fb 0.55 shift 0 boost 0: contained 13/18
+dense guard fb 0.55 shift 0 boost 1: contained 17/18
+dense guard fb 0.55 shift 1 boost 0: contained 15/18
+dense guard fb 0.55 shift 1 boost 1: contained 17/18
+GATE 1 dense containment: FAIL | 128/144 runs with tail < -20 dBFS (>= 90%)
+
+# gate 2: no path, voices and held 8-harmonic notes (6 s): events must be 0 and trim 0 dB
+voice runs 48, with trim/event 0, total events 0, worst trim 0.00 dB
+GATE 2 voice false positives: PASS | 0/48 runs with an event or trim (must be 0), worst trim 0.00 dB
+
+# gate 3: no path, lone tones (6 s + 15 s silence): trim <= 4 dB, back to 0 dB at the end; events/trim per probe
+guard-tone held 440 Hz -20 dBFS     | max events 0, max trim 0.00 dB, worst end trim 0.00 dB, max pin 1.5%
+guard-tone whistle 1.5k -23 dBFS    | max events 0, max trim 0.00 dB, worst end trim 0.00 dB, max pin 1.0%
+guard-tone held 440 Hz -6 dBFS      | max events 0, max trim 0.00 dB, worst end trim 0.00 dB, max pin 5.8%
+  oo 330->660 amp .3       cave b1 s0     | events 1 max trim 4.00 dB end trim -0.00 dB pin 7.4%
+  oo 330->660 amp .3       cave b1 s1     | events 1 max trim 4.00 dB end trim -0.00 dB pin 10.4%
+guard-tone oo 330->660 amp .3       | max events 1, max trim 4.00 dB, worst end trim 0.00 dB, max pin 15.0%
+  oo 330->660 amp .8       karaok b1 s0   | events 1 max trim 4.00 dB end trim -0.00 dB pin 15.1%
+  oo 330->660 amp .8       cave b1 s0     | events 1 max trim 4.00 dB end trim -0.00 dB pin 9.8%
+  oo 330->660 amp .8       cave b1 s1     | events 1 max trim 4.00 dB end trim -0.00 dB pin 12.2%
+guard-tone oo 330->660 amp .8       | max events 1, max trim 4.00 dB, worst end trim 0.00 dB, max pin 15.3%
+GATE 3 pure tones bounded: PASS | worst trim 4.00 dB (<= 4), worst trim 15 s after stop 0.00 dB (<= 0.05)
+
+# gate 4: NaN/Inf burst recovery and reopen
+burst: trim before -4.00 dB, after 15 s silence -0.004 dB, state finite 1, trim again after burst 1
+GATE 4 NaN/Inf recovery: PASS | trim back to 0 dB within 15 s 1, finite 1, still triggers 1
+events 44.1k 3 (min spacing 8.00 s), 48k 3 (8.00 s), reopen 44.1k->48k at 9 s: 3 (8.00 s), events kept across prepare 2 -> 2
+GATE 4 reopen keeps events, 5 s spacing at both rates: PASS | counts 3/3, kept 2->2, spacing ok 1
+
+GATE 5 cpu (reported, x86_64 emulator): detector+guard 23.88 us per 192-frame block, main chain 49.84 us/block, ratio 0.479
+
+SOME GATES FAILED

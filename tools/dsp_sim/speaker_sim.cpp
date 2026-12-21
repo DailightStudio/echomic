@@ -8,7 +8,11 @@
 // "howl" = 8-10 s output above -30 dBFS (post limiter). "pin" = share of 10 ms blocks in the
 // 8-10 s tail whose pre-limiter rms is >= -12 dBFS. No FeedbackSuppressor detector API is used.
 // After the legacy matrix + no-path block (byte-identical to the committed baseline) come the
-// step-11 sections: CPU timing, dense-room max stable gain, disturbance check, pitch probe.
+// step-11 sections: CPU timing, dense-room max stable gain, disturbance check, pitch probe, then the
+// step-15F guard gates (speaker_guard.h). The step-12 canceller gates (afc.h, cut by rule 1) only run
+// with `sim afc <baseline.txt>`; `sim guard <baseline.txt>` runs the guard gates alone.
+// Note: PIN_DB is applied as 10*log10(power) >= 2*PIN_DB, i.e. rms >= -24 dBFS, not -12 as the comment
+// above says. Kept as is so the committed tables stay byte-identical; speaker_guard.h uses a true -12 dBFS rms.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -30,6 +34,7 @@
 #include "noise_gate.h"
 #include "pitch_corrector.h"
 #include "reverb.h"
+#include "speaker_guard.h"
 
 static const int SR = 48000, BLOCK = 192;
 static const float kSpeakerMaxGain = 2.0f, kSpeakerMasterCap = 0.7f;  // audio_engine.h:172-173
@@ -46,7 +51,8 @@ struct Chain {
     // pre: first stage (before hpf). post: after comp.limit, i.e. exactly what is sent to the speaker.
     // tunerTap: monitor-only PitchCorrector where tuner_ sits (after comp, before echo).
     // outTap: monitor-only PitchCorrector on the final output (what the singer hears).
-    std::function<void(float*, int)> pre, post;
+    // postMaster: after the master gain, before comp.limit (step 15F guard placement).
+    std::function<void(float*, int)> pre, post, postMaster;
     PitchCorrector *tunerTap = nullptr, *outTap = nullptr;
     // pinned-block accounting (pre-limiter, post master)
     double winPow = 0; int winN = 0; long pinBlocks = 0, totBlocks = 0; bool measure = false;
@@ -76,6 +82,7 @@ struct Chain {
                 winPow = 0; winN = 0;
             }
         }
+        if (postMaster) postMaster(b, n);
         comp.limit(b, n);
         if (post) post(b, n);
         if (outTap) outTap->process(b, n, 1);
@@ -612,7 +619,245 @@ static void afcSections() {
     printf("\n%s\n", g_fail ? "SOME GATES FAILED" : "ALL PASS");
 }
 
-// Dev aid: `sim quick <baseline.txt>` skips the legacy matrix and the main-chain dense search, reading msg(main) from a baseline file.
+// ---------------------------------------------------------------------------------------------
+// Step 15F: speaker_guard.h gates (lone-tone detector + guard, no canceller). Detector and guard sit in the
+// post-master hook (before comp.limit) and are fed the same block.
+// ---------------------------------------------------------------------------------------------
+struct GuardStat { long blocks = 0, evBlocks = 0; float minTrim = 0; uint32_t events = 0; };  // last guardSetup() run, for diagnostics
+static GuardStat g_gs;
+static Setup guardSetup() {
+    return [](Chain& c, int) {
+        auto d = std::make_shared<LoneToneDetector>(); d->prepare(SR, 1);
+        auto g = std::make_shared<SpeakerGuard>(); g->prepare(SR, 1);
+        g_gs = GuardStat();
+        c.postMaster = [d, g](float* b, int n) {
+            d->process(b, n); g->process(b, n, 1, d->evidenceDb());
+            ++g_gs.blocks; if (d->evidenceDb() >= 0.f) ++g_gs.evBlocks; g_gs.minTrim = std::min(g_gs.minTrim, g->trimDb()); g_gs.events = g->events();
+        };
+    };
+}
+
+struct GuardRun { uint32_t events; double maxTrim, endTrim, pin; };
+using SrcFn = std::function<float(double)>;
+struct SrcSpec { const char* name; std::function<SrcFn()> make; };
+
+// No acoustic path: `seconds` of source then `tail` seconds of silence. maxTrim = deepest smoothed trim (dB, positive),
+// endTrim = trim at the very end (dB, <= 0).
+static GuardRun guardNoPath(Cfg cfg, const SrcFn& src, double seconds, double tail) {
+    Chain c(cfg, false); c.measure = true;
+    auto d = std::make_shared<LoneToneDetector>(); d->prepare(SR, 1);
+    auto g = std::make_shared<SpeakerGuard>(); g->prepare(SR, 1);
+    c.postMaster = [&](float* b, int n) { d->process(b, n); g->process(b, n, 1, d->evidenceDb()); };
+    std::vector<float> b(BLOCK); double maxTrim = 0;
+    const int total = (int)(SR * (seconds + tail) / BLOCK), toneEnd = (int)(SR * seconds / BLOCK);
+    for (int k = 0; k < total; ++k) {
+        for (int i = 0; i < BLOCK; ++i) b[i] = k < toneEnd ? src((double)(k * BLOCK + i) / SR) : 0.f;
+        c.run(b.data(), BLOCK);
+        maxTrim = std::max(maxTrim, (double)-g->trimDb());
+    }
+    return {g->events(), maxTrim, g->trimDb(), c.pin()};
+}
+
+static SrcFn heldNote(double f0, double amp) {
+    auto ph = std::make_shared<double>(0.0);
+    return [=](double) { *ph += 2 * M_PI * f0 / SR; double s = 0; for (int h = 1; h <= 8; ++h) s += sin(h * *ph) / h; return (float)(amp * s / 1.5); };
+}
+static SrcFn sine(double f, double amp) {
+    auto ph = std::make_shared<double>(0.0);
+    return [=](double) { *ph += 2 * M_PI * f / SR; return (float)(amp * sin(*ph)); };
+}
+// Near-sinusoidal "oo": f0 330 Hz for 3 s then 660 Hz, 2nd harmonic -15 dB, 3rd -25 dB.
+static SrcFn ooVowel(double amp) {
+    auto ph = std::make_shared<double>(0.0);
+    return [=](double t) { *ph += 2 * M_PI * (t < 3.0 ? 330.0 : 660.0) / SR;
+        return (float)(amp * (sin(*ph) + 0.1778 * sin(2 * *ph) + 0.0562 * sin(3 * *ph))); };
+}
+
+static const char* cfgName(Cfg c, char* buf) { snprintf(buf, 32, "%s b%d s%d", c.cave ? "cave" : "karaok", c.boost, c.shift); return buf; }
+
+static double timeMainUs() {
+    Chain c(Cfg{true, true, false}, false); Voice v(0.25f, 0.03);
+    std::vector<float> b(BLOCK); const int N = 20000; float sink = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int k = 0; k < N; ++k) { for (int i = 0; i < BLOCK; ++i) b[i] = v.next(); c.run(b.data(), BLOCK); sink += b[0]; }
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / N;
+    if (sink == 12345.f) puts("");
+    return us;
+}
+static double timeGuardUs() {
+    LoneToneDetector d; d.prepare(SR, 1); SpeakerGuard g; g.prepare(SR, 1);
+    std::vector<float> b(BLOCK); Voice v(0.25f, 0.03); const int N = 20000; float sink = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int k = 0; k < N; ++k) { for (int i = 0; i < BLOCK; ++i) b[i] = v.next(); d.process(b.data(), BLOCK); g.process(b.data(), BLOCK, 1, d.evidenceDb()); sink += b[0]; }
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / N;
+    if (sink == 12345.f) puts("");
+    return us;
+}
+
+// Bare detector + guard on a hot 1 kHz tone schedule (windows in seconds). Returns event timestamps.
+struct Win { double a, b; };
+static std::vector<double> scheduleEvents(const std::vector<Win>& wins, double endSec, float sr0, float sr1, double switchSec, uint32_t* eventsAtSwitch, uint32_t* eventsJustAfter) {
+    LoneToneDetector d; d.prepare(sr0, 1); SpeakerGuard g; g.prepare(sr0, 1);
+    double sr = sr0, t = 0, ph = 0; uint32_t last = 0; bool switched = false;
+    std::vector<double> ev; std::vector<float> b(BLOCK);
+    while (t < endSec) {
+        if (!switched && sr1 > 0 && t >= switchSec) {
+            if (eventsAtSwitch) *eventsAtSwitch = g.events();
+            sr = sr1; d.prepare(sr1, 1); g.prepare(sr1, 1); switched = true;
+            if (eventsJustAfter) *eventsJustAfter = g.events();
+        }
+        bool on = false; for (auto& w : wins) if (t >= w.a && t < w.b) on = true;
+        for (int i = 0; i < BLOCK; ++i) { ph += 2 * M_PI * 1000.0 / sr; b[i] = on ? (float)(0.5 * sin(ph)) : 0.f; }
+        d.process(b.data(), BLOCK); g.process(b.data(), BLOCK, 1, d.evidenceDb());
+        if (g.events() != last) { ev.push_back(t); last = g.events(); }
+        t += BLOCK / sr;
+    }
+    return ev;
+}
+static double minSpacing(const std::vector<double>& ev) {
+    double m = 1e9; for (size_t i = 1; i < ev.size(); ++i) m = std::min(m, ev[i] - ev[i - 1]); return m;
+}
+
+// Dev aid: GUARD_GATES=1,1d,2,3,4,5 runs only those guard sections (default all).
+static bool wantG(const char* k) {
+    const char* e = getenv("GUARD_GATES"); if (!e) return true;
+    std::string l = std::string(",") + e + ",", key = std::string(",") + k + ",";
+    return l.find(key) != std::string::npos;
+}
+static void guardSections() {
+    puts("\n# ===== step 15F: speaker_guard.h gates (lone-tone detector + guard, no canceller) =====");
+    const Setup gs = guardSetup();
+    const Setup mainChain = nullptr;
+    g_fail = 0;
+    char nb[32];
+
+    // ---- gate 1a: legacy matrix containment
+    if (wantG("1")) {
+        puts("\n# gate 1: legacy 280-cell matrices with detector + guard (tail > -30 dBFS = howl)");
+        int howl[2] = {0, 0}, cellsN[2] = {0, 0}, mainHowl[2] = {0, 0};
+        for (int mode : {0, 1}) for (int cave = 0; cave < 2; ++cave) for (int shift = 0; shift < 2; ++shift)
+        for (int boost = 0; boost < 2; ++boost) for (size_t ri = 0; ri < kRooms.size(); ++ri) for (float L : kLs) {
+            Cfg cfg{(bool)shift, (bool)boost, (bool)cave};
+            const float loopDb = L - (boost ? 12.f + 20.f * log10f(kSpeakerMaxGain) : 0.f) - 20.f * log10f(kSpeakerMasterCap);
+            ++cellsN[cave];
+            const Out go = loop(cfg, false, kRooms[ri], loopDb, mode, gs);
+            if (go.howl()) ++howl[cave];
+            if (go.howl() && getenv("GUARD_DIAG")) printf("diag m%d fb %s shift %d boost %d room %-9s L %+3.0f | tail %6.1f pin %5.1f%% | lone %5.1f%% min trim %6.2f events %u\n", mode,
+                cave ? "0.55" : "0.35", shift, boost, kRoomName[ri], L, go.tailDb, 100 * go.pin, 100.0 * g_gs.evBlocks / std::max(1L, g_gs.blocks), g_gs.minTrim, g_gs.events);
+            if (getenv("GUARD_COMPARE") && loop(cfg, false, kRooms[ri], loopDb, mode).howl()) ++mainHowl[cave];
+        }
+        printf("legacy guard howl cells: fb 0.35 %d/%d, fb 0.55 %d/%d", howl[0], cellsN[0], howl[1], cellsN[1]);
+        if (getenv("GUARD_COMPARE")) printf(" (main %d, %d)", mainHowl[0], mainHowl[1]);
+        puts("");
+        gate(1, "legacy containment", howl[0] <= 52 && howl[1] <= 64, "fb0.35 %d/280 (<= 52, main 105), fb0.55 %d/280 (<= 64, main 129)", howl[0], howl[1]);
+    }
+    // ---- gate 1b: dense rooms at L = msg(main) + 3 dB
+    if (wantG("1d")) {
+        puts("\n# gate 1: dense rooms, L = msg(main) + 3 dB, both modes, tail < -20 dBFS counts as contained");
+        int ok = 0, n = 0;
+        for (int cave = 0; cave < 2; ++cave) for (int shift = 0; shift < 2; ++shift) for (int boost = 0; boost < 2; ++boost) {
+            Cfg cfg{(bool)shift, (bool)boost, (bool)cave};
+            int cok = 0, cn = 0;
+            for (int si = 0; si < 3; ++si) for (int di = 0; di < 3; ++di) for (int mode : {0, 1}) {
+                const float L = g_mainMsg[cave][shift][boost][si][di] + 3.f;
+                const double tail = denseLoop(cfg, gs, {kSeeds[si], kDs[di]}, L, mode, Dist());
+                ++cn; if (tail < -20.0) ++cok;
+            }
+            printf("dense guard fb %s shift %d boost %d: contained %d/%d\n", cave ? "0.55" : "0.35", shift, boost, cok, cn);
+            fflush(stdout); ok += cok; n += cn;
+        }
+        gate(1, "dense containment", ok >= 0.9 * n, "%d/%d runs with tail < -20 dBFS (>= 90%%)", ok, n);
+    }
+
+    // ---- sources
+    std::vector<SrcSpec> voices, tones;
+    voices.push_back({"voice peak .25", [] { auto v = std::make_shared<Voice>(0.25f, 0.03); return SrcFn([v](double) { return v->next(); }); }});
+    voices.push_back({"voice peak .8 (loud)", [] { auto v = std::make_shared<Voice>(0.8f, 0.03); return SrcFn([v](double) { return v->next(); }); }});
+    for (double f0 : {196.0, 262.0, 392.0, 523.0}) {
+        static char names[4][32]; static int ni = 0; snprintf(names[ni], 32, "held note %.0f Hz", f0);
+        voices.push_back({names[ni++], [f0] { return heldNote(f0, 0.1); }});
+    }
+    tones.push_back({"held 440 Hz -20 dBFS", [] { return sine(440, 0.1); }});
+    tones.push_back({"whistle 1.5k -23 dBFS", [] { return sine(1500, 0.07); }});
+    tones.push_back({"held 440 Hz -6 dBFS", [] { return sine(440, 0.5); }});
+    tones.push_back({"oo 330->660 amp .3", [] { return ooVowel(0.3); }});
+    tones.push_back({"oo 330->660 amp .8", [] { return ooVowel(0.8); }});
+
+    // ---- gate 2: voice false positives
+    if (wantG("2")) {
+        puts("\n# gate 2: no path, voices and held 8-harmonic notes (6 s): events must be 0 and trim 0 dB");
+        int bad = 0, runs = 0; double worstTrim = 0; uint32_t totalEv = 0;
+        for (auto& sp : voices) for (int shift = 0; shift < 2; ++shift) for (int cave = 0; cave < 2; ++cave) for (int boost = 0; boost < 2; ++boost) {
+            Cfg cfg{(bool)shift, (bool)boost, (bool)cave};
+            GuardRun r = guardNoPath(cfg, sp.make(), 6, 0); ++runs;
+            worstTrim = std::max(worstTrim, r.maxTrim); totalEv += r.events;
+            const bool fp = r.events != 0 || r.maxTrim > 0.001; if (fp) ++bad;
+            if (fp || getenv("GUARD_VERBOSE")) printf("guard-nopath %-24s %-14s | events %u max trim %.2f dB pin %.1f%% %s\n", sp.name, cfgName(cfg, nb), r.events, r.maxTrim, 100 * r.pin, fp ? "FALSE POSITIVE" : "");
+        }
+        printf("voice runs %d, with trim/event %d, total events %u, worst trim %.2f dB\n", runs, bad, totalEv, worstTrim);
+        gate(2, "voice false positives", bad == 0, "%d/%d runs with an event or trim (must be 0), worst trim %.2f dB", bad, runs, worstTrim);
+    }
+    // ---- gate 3: pure tones, damage bounded
+    if (wantG("3")) {
+        puts("\n# gate 3: no path, lone tones (6 s + 15 s silence): trim <= 4 dB, back to 0 dB at the end; events/trim per probe");
+        bool ok = true; double worstTrim = 0, worstEnd = 0;
+        for (auto& sp : tones) {
+            uint32_t evMax = 0; double tMax = 0, eMax = 0, pinMax = 0;
+            for (int shift = 0; shift < 2; ++shift) for (int cave = 0; cave < 2; ++cave) for (int boost = 0; boost < 2; ++boost) {
+                Cfg cfg{(bool)shift, (bool)boost, (bool)cave};
+                GuardRun r = guardNoPath(cfg, sp.make(), 6, 15);
+                evMax = std::max(evMax, r.events); tMax = std::max(tMax, r.maxTrim); eMax = std::max(eMax, -r.endTrim); pinMax = std::max(pinMax, r.pin);
+                if (getenv("GUARD_VERBOSE") || r.maxTrim > 0.001) printf("  %-24s %-14s | events %u max trim %.2f dB end trim %.2f dB pin %.1f%%\n", sp.name, cfgName(cfg, nb), r.events, r.maxTrim, r.endTrim, 100 * r.pin);
+            }
+            printf("guard-tone %-24s | max events %u, max trim %.2f dB, worst end trim %.2f dB, max pin %.1f%%\n", sp.name, evMax, tMax, eMax, 100 * pinMax);
+            fflush(stdout);
+            worstTrim = std::max(worstTrim, tMax); worstEnd = std::max(worstEnd, eMax);
+        }
+        ok = worstTrim <= 4.05 && worstEnd < 0.05;
+        gate(3, "pure tones bounded", ok, "worst trim %.2f dB (<= 4), worst trim 15 s after stop %.2f dB (<= 0.05)", worstTrim, worstEnd);
+    }
+    // ---- gate 4: NaN/Inf recovery, reopen
+    if (wantG("4")) {
+        puts("\n# gate 4: NaN/Inf burst recovery and reopen");
+        LoneToneDetector d; d.prepare(SR, 1); SpeakerGuard g; g.prepare(SR, 1);
+        std::vector<float> b(BLOCK); double ph = 0, t = 0; bool finiteState = true; float peakTrim = 0;
+        auto feed = [&](double sec, int mode) {  // mode 0 tone, 1 silence, 2 burst (NaN then Inf then tone)
+            for (int k = 0; k < (int)(sec * SR / BLOCK); ++k) {
+                for (int i = 0; i < BLOCK; ++i) { ph += 2 * M_PI * 1000.0 / SR; b[i] = mode == 1 ? 0.f : (float)(0.5 * sin(ph)); }
+                if (mode == 2) for (int i = 0; i < BLOCK; ++i) b[i] = i < BLOCK / 4 ? NAN : i < BLOCK / 2 ? INFINITY : b[i];
+                d.process(b.data(), BLOCK); g.process(b.data(), BLOCK, 1, d.evidenceDb());
+                if (!std::isfinite(g.trimDb()) || !std::isfinite(g.targetDb()) || !std::isfinite(d.evidenceDb())) finiteState = false;
+                peakTrim = std::min(peakTrim, g.trimDb()); t += BLOCK / (double)SR;
+            }
+        };
+        feed(1.2, 0); const float trimBefore = g.trimDb();
+        feed(0.02, 2); feed(15.0, 1);
+        const bool recovered = std::fabs(g.trimDb()) < 0.05f && g.targetDb() == 0.f && d.evidenceDb() < -100.f;
+        const float trimAfter = g.trimDb();
+        const uint32_t evA = g.events();
+        feed(2.0, 0);  // the detector and the guard still work after the burst
+        const bool alive = g.trimDb() < -0.5f && g.events() >= evA;
+        printf("burst: trim before %.2f dB, after 15 s silence %.3f dB, state finite %d, trim again after burst %d\n", trimBefore, trimAfter, (int)finiteState, (int)alive);
+        gate(4, "NaN/Inf recovery", recovered && finiteState && alive && trimBefore < -0.5f, "trim back to 0 dB within 15 s %d, finite %d, still triggers %d", (int)recovered, (int)finiteState, (int)alive);
+
+        const std::vector<Win> wins = {{0, 2}, {8, 10}, {10.5, 12.5}, {20, 22}};
+        uint32_t e0 = 0, e1 = 0;
+        auto ev44 = scheduleEvents(wins, 30, 44100.f, 0.f, 0, nullptr, nullptr);
+        auto ev48 = scheduleEvents(wins, 30, 48000.f, 0.f, 0, nullptr, nullptr);
+        auto evRe = scheduleEvents(wins, 30, 44100.f, 48000.f, 9.0, &e0, &e1);  // reopen at 9 s (inside the second window's steady state)
+        printf("events 44.1k %zu (min spacing %.2f s), 48k %zu (%.2f s), reopen 44.1k->48k at 9 s: %zu (%.2f s), events kept across prepare %u -> %u\n",
+               ev44.size(), minSpacing(ev44), ev48.size(), minSpacing(ev48), evRe.size(), minSpacing(evRe), e0, e1);
+        const bool spacing = ev44.size() >= 2 && ev44.size() == ev48.size() && minSpacing(ev44) >= 4.99 && minSpacing(ev48) >= 4.99 && minSpacing(evRe) >= 4.99;
+        gate(4, "reopen keeps events, 5 s spacing at both rates", spacing && e0 == e1 && e0 >= 1, "counts %zu/%zu, kept %u->%u, spacing ok %d", ev44.size(), ev48.size(), e0, e1, (int)spacing);
+    }
+    // ---- gate 5: CPU (reported)
+    { const double u1 = timeGuardUs(), u0 = timeMainUs();
+      printf("\nGATE 5 cpu (reported, x86_64 emulator): detector+guard %.2f us per %d-frame block, main chain %.2f us/block, ratio %.3f\n", u1, BLOCK, u0, u0 > 0 ? u1 / u0 : 0.0); }
+
+    printf("\n%s\n", g_fail ? "SOME GATES FAILED" : "ALL PASS");
+}
+
+// Dev aid: `sim afc <baseline.txt>` (alias quick) skips the legacy matrix and the main-chain dense search, reading msg(main) from a baseline file.
 static void loadMainMsg(const char* path) {
     FILE* f = fopen(path, "r"); if (!f) { puts("cannot open baseline"); exit(2); }
     char line[512];
@@ -627,7 +872,8 @@ static void loadMainMsg(const char* path) {
 }
 
 int main(int argc, char** argv) {
-    if (argc > 2 && !strcmp(argv[1], "quick")) { loadMainMsg(argv[2]); afcSections(); return g_fail ? 1 : 0; }
+    if (argc > 2 && (!strcmp(argv[1], "quick") || !strcmp(argv[1], "afc"))) { loadMainMsg(argv[2]); afcSections(); return g_fail ? 1 : 0; }
+    if (argc > 2 && !strcmp(argv[1], "guard")) { loadMainMsg(argv[2]); guardSections(); return g_fail ? 1 : 0; }
     const auto& rooms = kRooms; const auto& roomName = kRoomName; const auto& Ls = kLs;
     // tally[fb][shift][boost] over cells whose suppressor-bypassed run howls
     int cells[2][2][2] = {}, byp[2][2][2] = {}, mainHowl[2][2][2] = {};
@@ -681,6 +927,6 @@ int main(int argc, char** argv) {
     fflush(stdout);
 
     denseSections();
-    afcSections();
+    guardSections();
     return g_fail ? 1 : 0;
 }
