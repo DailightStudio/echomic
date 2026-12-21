@@ -66,72 +66,99 @@ class PitchPanel extends StatelessWidget {
       margin: const EdgeInsets.symmetric(horizontal: 16),
       child: Padding(
         padding: const EdgeInsets.all(12),
-        child: Row(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            SizedBox(
-              width: 88,
-              child: ValueListenableBuilder<double?>(
-                valueListenable: current,
-                builder: (_, midi, __) {
-                  final note = noteFromMidi(midi);
-                  return Semantics(
-                    label: note == null ? '음정 없음' : '현재 음 ${note.display}',
-                    excludeSemantics: true,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        // Scaled to fit the column; the invisible "도#" fixes
-                        // the scale so the card height does not change per
-                        // note at large text sizes.
-                        FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Stack(
-                            alignment: Alignment.center,
-                            children: [
-                              Opacity(
-                                  opacity: 0,
-                                  child: Text('도#',
-                                      maxLines: 1,
-                                      softWrap: false,
-                                      style: koreanStyle)),
-                              Text(note?.korean ?? '–',
-                                  key: const Key('pitchKorean'),
-                                  maxLines: 1,
-                                  softWrap: false,
-                                  style: koreanStyle),
-                            ],
-                          ),
-                        ),
-                        FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Text(
-                              note == null
-                                  ? ' '
-                                  : '${note.letter}${note.octave}',
-                              key: const Key('pitchLetter'),
-                              maxLines: 1,
-                              softWrap: false,
-                              style: tt.bodyMedium),
-                        ),
-                      ],
-                    ),
-                  );
-                },
-              ),
-            ),
-            Expanded(
-              child: SizedBox(
-                height: 72,
-                child: ExcludeSemantics(
-                  child: RepaintBoundary(
-                    child: CustomPaint(
-                      key: const Key('pitchGraph'),
-                      painter: PitchGraphPainter(history, repaint: tick),
-                      size: Size.infinite,
+            Row(
+              children: [
+                Semantics(
+                    header: true, child: Text('음정', style: tt.titleMedium)),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: ValueListenableBuilder<double?>(
+                    valueListenable: current,
+                    builder: (_, midi, __) => Text(
+                      midi == null ? '노래하면 음이 표시돼요' : ' ',
+                      key: const Key('pitchIdleHint'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: tt.bodySmall?.copyWith(
+                          color:
+                              Theme.of(context).colorScheme.onSurfaceVariant),
                     ),
                   ),
                 ),
-              ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                SizedBox(
+                  width: 88,
+                  child: ValueListenableBuilder<double?>(
+                    valueListenable: current,
+                    builder: (_, midi, __) {
+                      final note = noteFromMidi(midi);
+                      return Semantics(
+                        label: note == null ? '음정 없음' : '현재 음 ${note.display}',
+                        excludeSemantics: true,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            // Scaled to fit the column; the invisible "도#" fixes
+                            // the scale so the card height does not change per
+                            // note at large text sizes.
+                            FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Stack(
+                                alignment: Alignment.center,
+                                children: [
+                                  Opacity(
+                                      opacity: 0,
+                                      child: Text('도#',
+                                          maxLines: 1,
+                                          softWrap: false,
+                                          style: koreanStyle)),
+                                  Text(note?.korean ?? '–',
+                                      key: const Key('pitchKorean'),
+                                      maxLines: 1,
+                                      softWrap: false,
+                                      style: koreanStyle),
+                                ],
+                              ),
+                            ),
+                            FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                  note == null
+                                      ? ' '
+                                      : '${note.letter}${note.octave}',
+                                  key: const Key('pitchLetter'),
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: tt.bodyMedium),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                Expanded(
+                  child: SizedBox(
+                    height: 72,
+                    child: ExcludeSemantics(
+                      child: RepaintBoundary(
+                        child: CustomPaint(
+                          key: const Key('pitchGraph'),
+                          painter: PitchGraphPainter(history, repaint: tick),
+                          size: Size.infinite,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
           ],
         ),

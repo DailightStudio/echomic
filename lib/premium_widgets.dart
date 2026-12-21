@@ -60,7 +60,8 @@ class PremiumChip extends StatelessWidget {
           )
         : null;
     return ChoiceChip(
-      showCheckmark: false,
+      // The selected chip says so by a check, not by colour alone.
+      showCheckmark: true,
       visualDensity: VisualDensity.compact,
       padding: const EdgeInsets.symmetric(horizontal: 6),
       side: locked ? const BorderSide(color: kPremium, width: 1.2) : null,
@@ -119,7 +120,7 @@ class LockedSlider extends StatelessWidget {
               Opacity(
                 opacity: 0.4,
                 child: SizedBox(
-                  height: 36,
+                  height: 48,
                   child: ExcludeSemantics(
                     child: Slider(
                       value: value,

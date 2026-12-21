@@ -52,7 +52,7 @@ class EchomicApp extends StatelessWidget {
       sliderTheme: const SliderThemeData(
         trackHeight: 4,
         thumbShape: RoundSliderThumbShape(enabledThumbRadius: 9),
-        overlayShape: RoundSliderOverlayShape(overlayRadius: 18),
+        overlayShape: RoundSliderOverlayShape(overlayRadius: 24),
         activeTrackColor: kNeonA,
       ),
       chipTheme: ChipThemeData(

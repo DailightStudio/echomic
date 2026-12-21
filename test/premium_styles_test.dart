@@ -47,11 +47,10 @@ void main() {
     });
     messenger.setMockMessageHandler(_wakelock,
         (_) async => const StandardMessageCodec().encodeMessage(<Object?>[]));
-    messenger.setMockStreamHandler(
-        _events,
+    messenger.setMockStreamHandler(_events,
         MockStreamHandler.inline(onListen: (args, events) {
-          sink = events;
-        }));
+      sink = events;
+    }));
   });
 
   tearDown(() {
@@ -203,7 +202,7 @@ void main() {
     expect(find.byIcon(Icons.lock_outline), findsNothing);
   });
 
-  testWidgets('a stored premium style does not survive without premium',
+  testWidgets('a stored premium tone does not survive without premium',
       (tester) async {
     arrange({
       'echoDelayMs': 420.0,
@@ -213,10 +212,12 @@ void main() {
     });
     await pumpHome(tester);
     await start(tester);
-    expect((calls['setEchoDelay']!.last as Map)['delayMs'], 120.0);
+    // The free sliders keep their values; only the tone goes.
+    expect((calls['setEchoDelay']!.last as Map)['delayMs'], 420.0);
     expect(lastTone(), 0.0);
     final p = await SharedPreferences.getInstance();
     expect(p.getDouble('echoTone'), 0.0);
+    expect(p.getDouble('echoDelayMs'), 420.0);
   });
 
   testWidgets('a stored premium style is kept while entitled', (tester) async {
@@ -268,7 +269,7 @@ void main() {
       expect(Premium.active.value, isTrue);
       expect(Premium.entitled, isFalse);
       await start(tester);
-      expect((calls['setEchoDelay']!.last as Map)['delayMs'], 120.0);
+      expect((calls['setEchoDelay']!.last as Map)['delayMs'], 300.0);
       expect(lastTone(), 0.0);
       final p = await SharedPreferences.getInstance();
       expect(p.getDouble('echoTone'), 0.0);
@@ -290,6 +291,49 @@ void main() {
       final p = await SharedPreferences.getInstance();
       expect(p.getDouble('echoTone'), 0.0);
       Premium.reset();
+    });
+
+    testWidgets(
+        'trial ends while stopped: free slider values stay, the user is told',
+        (tester) async {
+      await Premium.grantTrial(Premium.trialLength);
+      arrange({
+        'echoDelayMs': 333.0,
+        'echoFeedback': 0.4,
+        'reverbMix': 0.55,
+        'echoTone': 0.5,
+      });
+      await pumpHome(tester);
+      expect(find.byType(SnackBar), findsNothing);
+      clock = t0.add(const Duration(minutes: 16));
+      Premium.refresh();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      final p = await SharedPreferences.getInstance();
+      expect(p.getDouble('echoTone'), 0.0);
+      expect(p.getDouble('echoDelayMs'), 333.0);
+      expect(p.getDouble('echoFeedback'), 0.4);
+      expect(p.getDouble('reverbMix'), 0.55);
+      expect(find.text('체험이 끝나 기본 스타일로 돌아왔어요'), findsOneWidget);
+      expect(find.widgetWithText(SnackBarAction, '프리미엄'), findsOneWidget);
+      // no premium style is lit, and no default preset either: the sliders are the user's
+      expect(
+          tester
+              .widgetList<ChoiceChip>(find.byType(ChoiceChip))
+              .where((c) => c.selected),
+          isEmpty);
+      Premium.reset();
+    });
+
+    testWidgets('a trial found over at launch resets the tone without a notice',
+        (tester) async {
+      arrange({'echoDelayMs': 333.0, 'echoTone': 0.5});
+      await pumpHome(tester);
+      await tester.pump(const Duration(milliseconds: 500));
+      final p = await SharedPreferences.getInstance();
+      expect(p.getDouble('echoTone'), 0.0);
+      expect(p.getDouble('echoDelayMs'), 333.0);
+      expect(find.byType(SnackBar), findsNothing);
     });
 
     testWidgets('a session in progress keeps its sound until it stops',
@@ -342,7 +386,7 @@ void main() {
         expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget);
         expect(vintageSelected(tester), isFalse);
         final p = await SharedPreferences.getInstance();
-        expect(p.getDouble('echoDelayMs'), 120.0);
+        expect(p.getDouble('echoDelayMs'), 300.0);
         expect(p.getDouble('echoTone'), 0.0);
         Premium.reset();
       });
@@ -363,7 +407,7 @@ void main() {
       expect((calls['setEchoTone']!.first as Map)['tone'], 0.7);
       expect(find.byIcon(Icons.stop_rounded), findsOneWidget);
       expect(vintageSelected(tester), isFalse);
-      expect((calls['setEchoDelay']!.last as Map)['delayMs'], 120.0);
+      expect((calls['setEchoDelay']!.last as Map)['delayMs'], 300.0);
       expect(lastTone(), 0.0);
       final p = await SharedPreferences.getInstance();
       expect(p.getDouble('echoTone'), 0.0);

@@ -40,7 +40,8 @@ class LatencyMemory {
   /// Remembers [ms] for [output] in the given mode. Returns false when it is
   /// unusable or already the stored value, so nothing is written for a
   /// repeated reading.
-  Future<bool> record(AudioOutput output, double? ms, {bool aec = false}) async {
+  Future<bool> record(AudioOutput output, double? ms,
+      {bool aec = false}) async {
     if (!usable(ms)) return false;
     final v = ms!.round();
     final k = _key(output, aec);
@@ -51,10 +52,13 @@ class LatencyMemory {
     return true;
   }
 
-  /// "지연 약 N ms" from the live reading, else the remembered one for this
+  /// How the delay feels while singing: under 60 ms is not noticed, over 120 ms is (Bluetooth is usually there).
+  static String grade(int ms) => ms < 60 ? '빠름' : (ms < 120 ? '보통' : '느림');
+
+  /// "지연 약 N ms · 빠름" from the live reading, else the remembered one for this
   /// output and mode; null when there is neither.
   String? label(AudioOutput output, double? live, {bool aec = false}) {
     final ms = usable(live) ? live!.round() : of(output, aec: aec);
-    return ms == null ? null : '지연 약 ${ms}ms';
+    return ms == null ? null : '지연 약 ${ms}ms · ${grade(ms)}';
   }
 }

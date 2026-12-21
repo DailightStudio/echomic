@@ -28,6 +28,9 @@ const String kMrFreeCapReason = 'mr_free_cap';
 const String kMrFreeCapMessage =
     '반주가 들어간 녹음은 무료로 $kMrFreeRecordSeconds초까지 저장돼요';
 
+/// The one line on the MR card that tells a free user about [kMrFreeRecordSeconds] before it is reached.
+const String kMrFreeCapNote = '무료 녹음은 $kMrFreeRecordSeconds초까지';
+
 /// True when the take in progress has to be cut now: the MR played in it, it is [elapsed] long and the user
 /// is not entitled to Premium (an owner, or a trial still running by the clock).
 bool mrFreeCapReached(
@@ -222,6 +225,14 @@ class MrLibrary {
 
   Future<void> remove(String file) async {
     _items.removeWhere((e) => e.file == file);
+    await _save();
+  }
+
+  /// Puts back an item that [remove] took out, in its place by last use.
+  Future<void> restore(MrItem item) async {
+    if (_items.any((e) => e.file == item.file)) return;
+    _items.add(item);
+    _sort();
     await _save();
   }
 }
@@ -505,11 +516,37 @@ class MrController extends ChangeNotifier {
 
   // ---- library -----------------------------------------------------------
 
-  /// Removes [item] from the list at once and its file in the background.
+  MrItem? _pendingDelete;
+
+  /// The item taken off the list that [undoDelete] can still bring back; its file waits for [commitDelete].
+  MrItem? get pendingDelete => _pendingDelete;
+
+  /// Takes [item] off the list at once. Its file is kept until [commitDelete] (the picker sheet closing, or
+  /// the next delete), so [undoDelete] has something to bring back.
   Future<void> deleteItem(MrItem item) async {
     if (loaded?.file == item.file) return;
-    await library.remove(item.file);
+    final earlier = _pendingDelete;
+    _pendingDelete = item;
+    // The removal from the list is synchronous: a swiped row has to be gone in the same frame.
+    final removing = library.remove(item.file);
     notifyListeners();
+    if (earlier != null) await _import.delete(earlier.file);
+    await removing;
+  }
+
+  Future<void> undoDelete() async {
+    final item = _pendingDelete;
+    if (item == null) return;
+    _pendingDelete = null;
+    await library.restore(item);
+    notifyListeners();
+  }
+
+  /// Deletes the file of the pending delete for good. Does not notify: it runs while the sheet closes.
+  Future<void> commitDelete() async {
+    final item = _pendingDelete;
+    if (item == null) return;
+    _pendingDelete = null;
     await _import.delete(item.file);
   }
 

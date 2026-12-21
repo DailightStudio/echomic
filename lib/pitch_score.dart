@@ -20,7 +20,7 @@ class PitchScore {
   /// 음정: 100 = held notes sit on the semitone grid, 0 = 50 cents off.
   final int accuracy;
 
-  /// 흔들림: 100 = no frame-to-frame movement inside held notes.
+  /// 안정감: 100 = no frame-to-frame movement inside held notes.
   final int steadiness;
 
   /// 음역: lowest and highest held note.

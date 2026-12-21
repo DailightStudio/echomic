@@ -22,16 +22,26 @@ void main() {
     expect(LatencyMemory.usable(2000), isTrue);
   });
 
+  test('the label grades the delay: under 60 fast, under 120 ok, else slow',
+      () {
+    final m = LatencyMemory();
+    expect(m.label(AudioOutput.wired, 59), '지연 약 59ms · 빠름');
+    expect(m.label(AudioOutput.wired, 60), '지연 약 60ms · 보통');
+    expect(m.label(AudioOutput.wired, 119), '지연 약 119ms · 보통');
+    expect(m.label(AudioOutput.bluetooth, 120), '지연 약 120ms · 느림');
+    expect(m.label(AudioOutput.bluetooth, 240), '지연 약 240ms · 느림');
+  });
+
   test('label prefers the live reading, falls back to the remembered one',
       () async {
     final m = LatencyMemory();
     expect(m.label(AudioOutput.wired, null), isNull);
-    expect(m.label(AudioOutput.wired, 41.6), '지연 약 42ms');
+    expect(m.label(AudioOutput.wired, 41.6), '지연 약 42ms · 빠름');
     expect(await m.record(AudioOutput.wired, 41.6), isTrue);
-    expect(m.label(AudioOutput.wired, null), '지연 약 42ms');
-    expect(m.label(AudioOutput.wired, double.nan), '지연 약 42ms');
+    expect(m.label(AudioOutput.wired, null), '지연 약 42ms · 빠름');
+    expect(m.label(AudioOutput.wired, double.nan), '지연 약 42ms · 빠름');
     expect(m.label(AudioOutput.bluetooth, null), isNull);
-    expect(m.label(AudioOutput.wired, 55), '지연 약 55ms');
+    expect(m.label(AudioOutput.wired, 55), '지연 약 55ms · 빠름');
   });
 
   test('record skips unusable and repeated values, one value per output',
@@ -71,7 +81,7 @@ void main() {
     expect(await m.record(AudioOutput.speaker, 95, aec: true), isTrue);
     expect(m.of(AudioOutput.speaker), 45);
     expect(m.of(AudioOutput.speaker, aec: true), 95);
-    expect(m.label(AudioOutput.speaker, null, aec: true), '지연 약 95ms');
+    expect(m.label(AudioOutput.speaker, null, aec: true), '지연 약 95ms · 보통');
     expect(m.label(AudioOutput.wired, null, aec: true), isNull);
 
     final prefs = await SharedPreferences.getInstance();

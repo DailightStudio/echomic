@@ -93,8 +93,7 @@ String _signedDb(double db) {
   return '${r > 0 ? '+' : ''}$r dB';
 }
 
-const String _kStartFailed =
-    '마이크를 시작하지 못했습니다. 마이크를 쓰는 다른 앱을 닫고 다시 시작해 주세요.';
+const String _kStartFailed = '마이크를 시작하지 못했습니다. 마이크를 쓰는 다른 앱을 닫고 다시 시작해 주세요.';
 const String _kBackgroundHint = '앱 화면을 연 채로 시작을 눌러 주세요.';
 const String _kRestartHint = '오디오 상태를 받지 못했습니다. 앱을 닫았다가 다시 열어 주세요.';
 
@@ -180,6 +179,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Timer? _latencyTimer;
   StreamSubscription? _eventSub;
   final MrController _mr = MrController();
+  Future<void> _mrInit = Future.value();
 
   final Map<String, DateTime> _lastParamSend = {};
   final Map<String, Timer> _pendingSend = {};
@@ -201,7 +201,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         ..hideCurrentSnackBar()
         ..showSnackBar(SnackBar(content: Text(m)));
     };
-    _mr.init().catchError((Object e) => debugPrint('mr init failed: $e'));
+    _mrInit =
+        _mr.init().catchError((Object e) => debugPrint('mr init failed: $e'));
     try {
       _eventSub = _engine.audioEvents.listen(
         (event) {
@@ -212,8 +213,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             final rms = (event['rms'] as double? ?? 0.0).clamp(0.0, 1.0);
             if ((rms - _rmsLevel.value).abs() > 0.005) _rmsLevel.value = rms;
             if (_pitchView) {
-              final m = _pitchSmoother
-                  .add((event['hz'] as num?)?.toDouble() ?? 0);
+              final m =
+                  _pitchSmoother.add((event['hz'] as num?)?.toDouble() ?? 0);
               // Nothing to redraw while silent: skip the 20 Hz repaint.
               final changed =
                   m != null || _pitchHistory.values.any((v) => v != null);
@@ -239,7 +240,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               Analytics.recordStop(reason, durationMs, mr: _mr.playedInTake);
               final failed = reason == 'no_space' || reason == 'error';
               // A take cut short by a write error is not a "saved recording" for the review prompt.
-              if (path != null && reason != 'engine' && !failed && durationMs >= 10000) {
+              if (path != null &&
+                  reason != 'engine' &&
+                  !failed &&
+                  durationMs >= 10000) {
                 Engagement.recordingSaved();
               }
               if (failed) {
@@ -328,7 +332,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 // singing takes its sound with it.
                 lapsed = _fallBackIfLapsed();
               });
-              if (lapsed) _savePrefs();
+              if (lapsed) _onLapsed();
+              _sessionEnded(lapsed: lapsed);
             }
           }
         },
@@ -376,21 +381,49 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     // given the sound the screen would drop here, so [_toggle] settles it.
     final fellBack = !_running && !_busy && _fallBackIfLapsed();
     setState(() {});
-    if (fellBack) _savePrefs();
+    if (fellBack) _onLapsed();
   }
 
-  // A premium style or tone does not outlive the entitlement: back to the
-  // default preset and no tone. Changes fields only (call inside setState or
-  // before one); true when something changed and the prefs need saving.
+  // The tone (and with it every premium style, all of which have one) does not
+  // outlive the entitlement. The free sliders (length, repeat, reverb) keep what
+  // the user set. Changes fields only (call inside setState or before one);
+  // true when something changed and the prefs need saving.
   bool _fallBackIfLapsed() {
-    if (Premium.entitled || !(_echoTone > 0 || _isPremiumStyleActive())) {
-      return false;
-    }
-    _echoDelayMs = _kDefaultPreset.delayMs;
-    _echoFeedback = _kDefaultPreset.feedback;
-    _reverbMix = _kDefaultPreset.reverb;
+    if (Premium.entitled || _echoTone == 0) return false;
     _echoTone = _kDefaultPreset.tone;
     return true;
+  }
+
+  // A lapse the user can see happen (not the one found at launch): save, and say what changed.
+  void _onLapsed() {
+    _savePrefs();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: const Text('체험이 끝나 기본 스타일로 돌아왔어요'),
+        duration: const Duration(seconds: 6),
+        action: SnackBarAction(
+          label: '프리미엄',
+          onPressed: () => showPremiumSheet(context, feature: 'trial_end'),
+        ),
+      ));
+  }
+
+  // The Premium sheet was closed mid-song without a trial: the session is over, offer the ad once more.
+  void _sessionEnded({bool lapsed = false}) {
+    final again = takeTrialReoffer();
+    if (!again || lapsed || !mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: const Text('노래가 끝났어요. 광고를 보면 15분 동안 프리미엄을 써 볼 수 있어요'),
+        duration: const Duration(seconds: 8),
+        action: SnackBarAction(
+          label: '광고 보고 15분',
+          onPressed: () => showPremiumSheet(context, feature: 'trial_reoffer'),
+        ),
+      ));
   }
 
   @override
@@ -461,8 +494,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (sample != null && sample != _latencyTimer) return null;
       _applyRoute(info);
       if (sample != null && _routeEvents == asked) {
-        unawaited(_latency.record(info.output, info.latencyMs,
-            aec: info.speakerAec));
+        unawaited(
+            _latency.record(info.output, info.latencyMs, aec: info.speakerAec));
       }
       // Only a polled read settles the session's route, and only if no route
       // event came in since it was asked for: that event can be an unplug
@@ -517,15 +550,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _showFirstRunGuide(SharedPreferences p) async {
     if (p.getBool(_kGuideShownKey) ?? false) return;
     await p.setBool(_kGuideShownKey, true);
+    // Whether this phone has the MR card is known once its init is through.
+    await _mrInit.timeout(const Duration(seconds: 3), onTimeout: () {});
     if (!mounted) return;
     await showDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('이렇게 쓰세요'),
-        content: const Text(
+        content: Text(
           '1. 유선 이어폰을 꽂으세요.\n'
           '2. 시작을 누르고 마이크 권한을 허용하세요.\n'
-          '3. 유튜브나 멜론으로 MR을 틀고 노래하세요.\n\n'
+          '3. ${MrController.available ? '아래 MR 넣기로 반주를 고르세요.' : '유튜브나 멜론으로 MR을 틀고 노래하세요.'}\n\n'
           '다른 앱으로 넘어가도 목소리는 계속 나옵니다.',
         ),
         actions: [
@@ -602,7 +637,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   // A premium chip applies only once the gate says yes.
   Future<void> _onPresetTap(_Preset preset) async {
-    if (preset.premium && !await _premiumOk('style', label: preset.name)) return;
+    if (preset.premium && !await _premiumOk('style', label: preset.name))
+      return;
     if (mounted) _applyPreset(preset);
   }
 
@@ -639,20 +675,60 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _reverbMix == p.reverb &&
       _echoTone == p.tone;
 
-  bool _isPremiumStyleActive() =>
-      _kPresets.any((p) => p.premium && _isPresetActive(p));
-
-  // Puts every advanced control back where a fresh install has it.
+  // Puts every advanced control back where a fresh install has it; the snackbar takes it back.
   void _resetAdvanced() {
+    final before = (
+      boost: _boostEnabled,
+      gain: _gain,
+      gate: _gateThresholdDb,
+      eq: List<double>.of(_eqGains),
+      freqShift: _freqShiftEnabled,
+      speakerAec: _speakerAecAuto,
+    );
+    _setAdvanced(
+      boost: _kDefaultBoost,
+      gain: _kDefaultGain,
+      gate: _kDefaultGateDb,
+      eq: List<double>.filled(_eqGains.length, 0.0),
+      freqShift: _kDefaultFreqShift,
+      speakerAec: _kDefaultSpeakerAec,
+    );
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: const Text('고급 설정을 기본값으로 되돌렸어요'),
+        action: SnackBarAction(
+          label: '되돌리기',
+          onPressed: () => _setAdvanced(
+            boost: before.boost,
+            gain: before.gain,
+            gate: before.gate,
+            eq: before.eq,
+            freqShift: before.freqShift,
+            speakerAec: before.speakerAec,
+          ),
+        ),
+      ));
+  }
+
+  void _setAdvanced({
+    required bool boost,
+    required double gain,
+    required double gate,
+    required List<double> eq,
+    required bool freqShift,
+    required bool speakerAec,
+  }) {
+    if (!mounted) return;
     setState(() {
-      _boostEnabled = _kDefaultBoost;
-      _gain = _kDefaultGain;
-      _gateThresholdDb = _kDefaultGateDb;
+      _boostEnabled = boost;
+      _gain = gain;
+      _gateThresholdDb = gate;
       for (int i = 0; i < _eqGains.length; i++) {
-        _eqGains[i] = 0.0;
+        _eqGains[i] = eq[i];
       }
-      _freqShiftEnabled = _kDefaultFreqShift;
-      _speakerAecAuto = _kDefaultSpeakerAec;
+      _freqShiftEnabled = freqShift;
+      _speakerAecAuto = speakerAec;
     });
     _engine.setBoost(_boostEnabled);
     _engine.setGain(_gain);
@@ -690,8 +766,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     } catch (e) {
       debugPrint('share failed: $e');
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('공유할 수 없습니다.')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('공유할 수 없습니다.')));
       }
     }
   }
@@ -804,7 +880,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _haptic();
         Analytics.recordStart();
       } else {
-        if (result == RecordStart.diskFull) Analytics.saveFail('record', 'no_space');
+        if (result == RecordStart.diskFull)
+          Analytics.saveFail('record', 'no_space');
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text(result == RecordStart.diskFull
               ? '저장 공간이 부족하여 녹음을 시작할 수 없습니다.'
@@ -829,15 +906,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
     final on = _tuneOn;
     if (on == wasOn) return;
-    _engine.setAutotuneHold(on).catchError(
-        (Object e) => debugPrint('setAutotuneHold failed: $e'));
+    _engine
+        .setAutotuneHold(on)
+        .catchError((Object e) => debugPrint('setAutotuneHold failed: $e'));
     if (on) {
       _tuneStart = DateTime.now();
     } else {
       final started = _tuneStart;
       _tuneStart = null;
       if (started != null) {
-        Analytics.autotuneHold(DateTime.now().difference(started).inMilliseconds);
+        Analytics.autotuneHold(
+            DateTime.now().difference(started).inMilliseconds);
       }
     }
   }
@@ -895,7 +974,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (score != null) await _showPitchScore(score);
     if (played < const Duration(seconds: 60)) return;
     await Engagement.realSessionEnded();
-    await Reminder.maybeScheduleAfterSession(endedAt: endedAt, adShown: adShown);
+    await Reminder.maybeScheduleAfterSession(
+        endedAt: endedAt, adShown: adShown);
     await Engagement.maybeAskReview(
       adShown: adShown,
       canPrompt: () => mounted && !_running && !_busy,
@@ -926,7 +1006,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           // A trial that ended while singing: the premium sound ends too.
           lapsed = _fallBackIfLapsed();
         });
-        if (lapsed) _savePrefs();
+        if (lapsed) _onLapsed();
         final session = _session;
         _session = null;
         final played = session?.elapsed(sessionClock());
@@ -937,12 +1017,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           session?.speakerAec ?? false,
           freqShift: _freqShiftEnabled,
         );
-        if (played != null) _afterUserStop(played, pitchScore);
+        if (played != null) {
+          _afterUserStop(played, pitchScore)
+              .whenComplete(() => _sessionEnded(lapsed: lapsed));
+        } else {
+          _sessionEnded(lapsed: lapsed);
+        }
       } else {
         final PermissionStatus mic = await Permission.microphone.request();
         if (!mic.isGranted) {
-          Analytics.startFailed(
-              mic.isPermanentlyDenied ? 'permission_permanent' : 'permission_denied');
+          Analytics.startFailed(mic.isPermanentlyDenied
+              ? 'permission_permanent'
+              : 'permission_denied');
           setState(() {
             _status = '권한 필요';
             _hint = '마이크 권한을 허용해야 시작할 수 있습니다.';
@@ -951,7 +1037,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
                 content: Text('설정에서 마이크 권한을 허용해 주세요'),
-                action: SnackBarAction(label: '설정 열기', onPressed: openAppSettings),
+                action:
+                    SnackBarAction(label: '설정 열기', onPressed: openAppSettings),
               ),
             );
           }
@@ -966,7 +1053,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         // A style or tone from an earlier trial must not reach the engine.
         if (_fallBackIfLapsed()) {
           setState(() {});
-          _savePrefs();
+          _onLapsed();
         }
         await _engine.setBoost(_boostEnabled);
         await _engine.setGain(_gain);
@@ -1008,7 +1095,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           lapsed = _fallBackIfLapsed();
         });
         if (lapsed) {
-          _savePrefs();
+          _onLapsed();
           await _engine.setEchoDelay(_echoDelayMs);
           await _sendFeedback();
           await _engine.setReverbMix(_reverbMix);
@@ -1018,8 +1105,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     } catch (e) {
       debugPrint('toggle failed: $e');
       if (!_running && !engineStarted) {
-        Analytics.startFailed(
-            e is PlatformException && e.code == 'background' ? 'background' : 'error');
+        Analytics.startFailed(e is PlatformException && e.code == 'background'
+            ? 'background'
+            : 'error');
       }
       if (e is PlatformException && e.code == 'background') {
         setState(() {
@@ -1041,7 +1129,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           _busy = false;
           lapsed = !_running && _fallBackIfLapsed();
         });
-        if (lapsed) _savePrefs();
+        if (lapsed) _onLapsed();
       }
     }
   }
@@ -1059,7 +1147,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           const PremiumAction(enabled: true),
           IconButton(
             icon: const Icon(Icons.library_music),
-            tooltip: '녹음 목록',
+            tooltip: _running ? '노래를 끝낸 뒤 열 수 있어요' : '녹음 목록',
             onPressed: _running ? null : _openRecordings,
           ),
         ],
@@ -1074,7 +1162,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               _LiveStage(
                   recording: _recording,
                   status: _status,
-                  latency: _latency.label(_output, _latencyMs, aec: _speakerAec),
+                  latency:
+                      _latency.label(_output, _latencyMs, aec: _speakerAec),
                   level: _rmsLevel),
             Expanded(
               child: SingleChildScrollView(
@@ -1204,8 +1293,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                     return;
                                   }
                                   setState(() => _echoTone = v);
-                                  _sendParam('echoTone',
-                                      () => _engine.setEchoTone(v));
+                                  _sendParam(
+                                      'echoTone', () => _engine.setEchoTone(v));
                                 },
                                 onChangeEnd: (_) => _savePrefs(),
                               )
@@ -1399,6 +1488,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               busy: _busy,
               recording: _recording,
               recSeconds: _recSeconds,
+              freeCapped: () => _mr.playedInTake && !Premium.entitled,
               tuneOn: _tuneOn,
               tuneLatched: _tuneLatched,
               onToggle: _toggle,
@@ -1463,8 +1553,9 @@ class _SliderTile extends StatelessWidget {
           Semantics(
             label: label,
             value: valueLabel,
+            // 48dp to touch, the track stays 4dp thin in the middle.
             child: SizedBox(
-              height: 36,
+              height: 48,
               child: Slider(
                 value: value,
                 min: min,
@@ -1488,6 +1579,7 @@ class _ControlDeck extends StatelessWidget {
     required this.busy,
     required this.recording,
     required this.recSeconds,
+    required this.freeCapped,
     required this.tuneOn,
     required this.tuneLatched,
     required this.onToggle,
@@ -1500,6 +1592,9 @@ class _ControlDeck extends StatelessWidget {
   final bool busy;
   final bool recording;
   final ValueListenable<int> recSeconds;
+
+  /// The take in progress will be cut at the MR free limit (read on every tick: the MR can start mid-take).
+  final bool Function() freeCapped;
   final bool tuneOn;
   final bool tuneLatched;
   final VoidCallback onToggle;
@@ -1521,23 +1616,23 @@ class _ControlDeck extends StatelessWidget {
             caption,
             if (sub != null)
               ExcludeSemantics(
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(sub, style: tt.bodySmall?.copyWith(color: muted)),
-                ),
+                child: Text(sub,
+                    textAlign: TextAlign.center,
+                    maxLines: 2,
+                    style: tt.bodySmall?.copyWith(color: muted)),
               ),
           ],
         );
-    Widget label(String text, {bool enabled = true}) => FittedBox(
-          fit: BoxFit.scaleDown,
-          child: Text(
-            text,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: enabled ? cs.onSurface : muted,
-              fontFeatures: const [FontFeature.tabularFigures()],
-            ),
+    // Wraps to a second line at large text sizes instead of shrinking.
+    Widget label(String text, {bool enabled = true}) => Text(
+          text,
+          textAlign: TextAlign.center,
+          maxLines: 2,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: enabled ? cs.onSurface : muted,
+            fontFeatures: const [FontFeature.tabularFigures()],
           ),
         );
 
@@ -1559,6 +1654,7 @@ class _ControlDeck extends StatelessWidget {
                 enabled: running,
                 recording: recording,
                 seconds: recSeconds,
+                freeCapped: freeCapped,
                 onPressed: onRecord,
               ),
               ExcludeSemantics(
@@ -1602,12 +1698,14 @@ class _RecordButton extends StatefulWidget {
     required this.enabled,
     required this.recording,
     required this.seconds,
+    required this.freeCapped,
     required this.onPressed,
   });
 
   final bool enabled;
   final bool recording;
   final ValueListenable<int> seconds;
+  final bool Function() freeCapped;
   final VoidCallback onPressed;
 
   @override
@@ -1645,30 +1743,54 @@ class _RecordButtonState extends State<_RecordButton>
     super.dispose();
   }
 
+  static String _m(int sec) =>
+      '${sec ~/ 60}:${(sec % 60).toString().padLeft(2, '0')}';
+
   @override
   Widget build(BuildContext context) {
+    if (!widget.recording) return _body(context, 0, false);
+    return ValueListenableBuilder<int>(
+      valueListenable: widget.seconds,
+      builder: (context, sec, _) => _body(context, sec, widget.freeCapped()),
+    );
+  }
+
+  /// [sec]: elapsed seconds of the take; [capped]: it ends at [kMrFreeRecordSeconds] (free user, MR in it).
+  Widget _body(BuildContext context, int sec, bool capped) {
     final enabled = widget.enabled;
     final recording = widget.recording;
     final dim = !enabled;
+    const timeStyle = TextStyle(
+      color: Colors.white,
+      fontSize: 15,
+      fontWeight: FontWeight.w700,
+      fontFeatures: [FontFeature.tabularFigures()],
+    );
     final Widget icon = recording
-        ? ValueListenableBuilder<int>(
-            valueListenable: widget.seconds,
-            builder: (_, sec, __) => Text(
-              '${sec ~/ 60}:${(sec % 60).toString().padLeft(2, '0')}',
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 15,
-                fontWeight: FontWeight.w700,
-                fontFeatures: [FontFeature.tabularFigures()],
-              ),
+        ? FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(_m(sec), style: timeStyle),
+                // "0:45" over "/ 1:00": the countdown to the free limit.
+                if (capped)
+                  Text('/ ${_m(kMrFreeRecordSeconds)}',
+                      style: timeStyle.copyWith(
+                          fontSize: 11, fontWeight: FontWeight.w600)),
+              ],
             ),
           )
         : Icon(Icons.fiber_manual_record,
             color: dim ? kRec.withValues(alpha: 0.5) : kRec, size: 26);
+    final left = (kMrFreeRecordSeconds - sec).clamp(0, kMrFreeRecordSeconds);
     return Semantics(
       button: true,
       enabled: enabled,
       label: recording ? '녹음 정지' : '녹음',
+      value: !recording
+          ? null
+          : '${sec ~/ 60}분 ${sec % 60}초 녹음됨${capped ? ', 무료 녹음 $left초 남음' : ''}',
       hint: enabled ? null : '시작한 뒤 녹음할 수 있습니다',
       excludeSemantics: true,
       onTap: enabled ? widget.onPressed : null,
@@ -2199,9 +2321,8 @@ class _MicLivePillState extends State<_MicLivePill>
 
   @override
   Widget build(BuildContext context) {
-    final detail = widget.recording
-        ? '녹음 중 · 이 기기에만 저장'
-        : '마이크 사용 중 · 녹음 버튼을 누를 때만 저장';
+    final detail =
+        widget.recording ? '녹음 중 · 이 기기에만 저장' : '마이크 사용 중 · 녹음 버튼을 누를 때만 저장';
     return Semantics(
       liveRegion: true,
       label: widget.recording
@@ -2221,8 +2342,8 @@ class _MicLivePillState extends State<_MicLivePill>
           children: [
             FadeTransition(
               opacity: Tween<double>(begin: 0.35, end: 1).animate(_pulse),
-              child: const Icon(Icons.fiber_manual_record,
-                  color: kLive, size: 14),
+              child:
+                  const Icon(Icons.fiber_manual_record, color: kLive, size: 14),
             ),
             const SizedBox(width: 6),
             Flexible(
@@ -2416,7 +2537,7 @@ class _PinnedMix extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           SizedBox(
-            height: 44,
+            height: 48,
             child: Row(
               children: [
                 _mini(context, '볼륨', volume, 1.0, onVolume),
@@ -2491,11 +2612,10 @@ class PitchScoreSheet extends StatelessWidget {
                 style: TextStyle(color: theme.colorScheme.primary))
           else if (best != null)
             Text('최고 점수 $best',
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodyMedium),
+                textAlign: TextAlign.center, style: theme.textTheme.bodyMedium),
           const SizedBox(height: 12),
           row('음정', '${score.accuracy}'),
-          row('흔들림', '${score.steadiness}'),
+          row('안정감', '${score.steadiness}'),
           row('음역', '${score.low.display} ~ ${score.high.display}'),
           row('노래한 시간', '${secs ~/ 60}분 ${secs % 60}초'),
           const SizedBox(height: 12),
@@ -2512,7 +2632,8 @@ class PitchScoreSheet extends StatelessWidget {
       sheet,
       const Positioned.fill(
         child: IgnorePointer(
-          child: ExcludeSemantics(child: PitchConfetti(key: Key('pitchConfetti'))),
+          child:
+              ExcludeSemantics(child: PitchConfetti(key: Key('pitchConfetti'))),
         ),
       ),
     ]);

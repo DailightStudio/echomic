@@ -122,7 +122,7 @@ void main() {
     expect(find.textContaining('도 · C4'), findsOneWidget);
     expect(logged['pitch_score'], {
       'score_bucket': Analytics.pitchScoreBucket(total),
-      'best': 0,  // nothing earlier to beat: same as the sheet (no "new best")
+      'best': 0, // nothing earlier to beat: same as the sheet (no "new best")
     });
     final p = await SharedPreferences.getInstance();
     expect(p.getInt('pitchBest'), total);
@@ -133,8 +133,10 @@ void main() {
     expect(find.byKey(const Key('pitchScoreSheet')), findsNothing);
   });
 
-  testWidgets('beating an earlier best celebrates with confetti', (tester) async {
-    SharedPreferences.setMockInitialValues({'guideShown': true, 'pitchBest': 10});
+  testWidgets('beating an earlier best celebrates with confetti',
+      (tester) async {
+    SharedPreferences.setMockInitialValues(
+        {'guideShown': true, 'pitchBest': 10});
     await start(tester);
     await sing(tester, 13);
     await stop(tester);
@@ -250,7 +252,8 @@ void main() {
     Widget sheet({required bool newBest, bool reduceMotion = false}) =>
         MaterialApp(
           builder: (context, child) => MediaQuery(
-            data: MediaQuery.of(context).copyWith(disableAnimations: reduceMotion),
+            data: MediaQuery.of(context)
+                .copyWith(disableAnimations: reduceMotion),
             child: child!,
           ),
           home: Scaffold(
@@ -258,7 +261,16 @@ void main() {
           ),
         );
 
-    testWidgets('a new best plays one burst that ends by itself', (tester) async {
+    testWidgets('the steadiness row is named 안정감: 100 reads as good',
+        (tester) async {
+      await tester.pumpWidget(sheet(newBest: false));
+      expect(find.text('안정감'), findsOneWidget);
+      expect(find.text('흔들림'), findsNothing);
+      expect(find.text('90'), findsOneWidget);
+    });
+
+    testWidgets('a new best plays one burst that ends by itself',
+        (tester) async {
       await tester.pumpWidget(sheet(newBest: true));
       expect(find.byKey(const Key('pitchConfetti')), findsOneWidget);
       await tester.pump(const Duration(milliseconds: 800));
@@ -269,13 +281,18 @@ void main() {
       expect(find.text('확인'), findsOneWidget);
     });
 
-    testWidgets('rebuilding with the same colours does not repaint', (tester) async {
+    testWidgets('rebuilding with the same colours does not repaint',
+        (tester) async {
       final c = AnimationController(vsync: const TestVSync());
       addTearDown(c.dispose);
       List<Color> colors() => [Colors.red, Colors.green];
-      expect(ConfettiPainter(c, colors()).shouldRepaint(ConfettiPainter(c, colors())),
+      expect(
+          ConfettiPainter(c, colors())
+              .shouldRepaint(ConfettiPainter(c, colors())),
           isFalse);
-      expect(ConfettiPainter(c, colors()).shouldRepaint(ConfettiPainter(c, [Colors.red])),
+      expect(
+          ConfettiPainter(c, colors())
+              .shouldRepaint(ConfettiPainter(c, [Colors.red])),
           isTrue);
     });
 
@@ -300,8 +317,8 @@ void main() {
           builder: (context) => TextButton(
             onPressed: () => showModalBottomSheet<void>(
               context: context,
-              builder: (_) =>
-                  const PitchScoreSheet(score: score, best: 92, isNewBest: true),
+              builder: (_) => const PitchScoreSheet(
+                  score: score, best: 92, isNewBest: true),
             ),
             child: const Text('열기'),
           ),

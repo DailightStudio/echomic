@@ -209,10 +209,10 @@ void main() {
       expect(chip, findsNothing); // nothing measured or remembered yet
 
       await route(tester, 'wired', 'raw', latencyMs: 31.6);
-      expect(tester.widget<Text>(chip).data, '지연 약 32ms');
+      expect(tester.widget<Text>(chip).data, '지연 약 32ms · 빠름');
       await settle(tester);
       await route(tester, 'bluetooth', 'raw', latencyMs: 188.2);
-      expect(tester.widget<Text>(chip).data, '지연 약 188ms');
+      expect(tester.widget<Text>(chip).data, '지연 약 188ms · 느림');
       await settle(tester);
       expect(find.textContaining('유선 이어폰은'), findsOneWidget);
       expect(find.textContaining('LE 오디오'), findsNothing);
@@ -220,7 +220,7 @@ void main() {
       // A reading the engine could not make keeps the last one for that output.
       await route(tester, 'wired', 'raw');
       await settle(tester);
-      expect(tester.widget<Text>(chip).data, '지연 약 32ms');
+      expect(tester.widget<Text>(chip).data, '지연 약 32ms · 빠름');
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getInt('latencyMs.wired'), 32);
       expect(prefs.getInt('latencyMs.bluetooth'), 188);
@@ -253,7 +253,7 @@ void main() {
       nativeRoute = {'output': 'speaker', 'mode': 'raw', 'latencyMs': 62.0};
       await settle(tester);
       expect(prefs.getInt('latencyMs.speaker'), 62);
-      expect(tester.widget<Text>(chip).data, '지연 약 62ms');
+      expect(tester.widget<Text>(chip).data, '지연 약 62ms · 보통');
     });
 
     testWidgets('a new route event re-arms the settled read', (tester) async {
@@ -286,8 +286,8 @@ void main() {
         'mode': 'speaker_aec',
         'latencyMs': 95.0
       };
-      await emit(
-          tester, {'type': 'route', 'output': 'speaker', 'mode': 'speaker_aec'});
+      await emit(tester,
+          {'type': 'route', 'output': 'speaker', 'mode': 'speaker_aec'});
       await settle(tester);
       expect(prefs.getInt('latencyMs.speaker'), 45);
       expect(prefs.getInt('latencyMs.speaker.aec'), 95);
@@ -296,7 +296,7 @@ void main() {
       nativeRoute = {'output': 'speaker', 'mode': 'raw'};
       await emit(tester, {'type': 'route', ...nativeRoute});
       await settle(tester);
-      expect(tester.widget<Text>(chip).data, '지연 약 45ms');
+      expect(tester.widget<Text>(chip).data, '지연 약 45ms · 빠름');
     });
 
     testWidgets('echo_latency marks an estimated input latency (lat_est)',
@@ -415,7 +415,8 @@ void main() {
       dir.deleteSync(recursive: true);
     });
 
-    Future<void> stopOn(WidgetTester tester, String reason, File f, int ms) async {
+    Future<void> stopOn(
+        WidgetTester tester, String reason, File f, int ms) async {
       await emit(tester, {'type': 'record', 'recording': true});
       await emit(tester, {
         'type': 'record',
@@ -425,7 +426,8 @@ void main() {
         'durationMs': ms,
       });
       // let the fire-and-forget delete of a dropped take finish
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)));
     }
 
     testWidgets('a long take cut short by a full disk is kept and says why',
@@ -448,11 +450,13 @@ void main() {
       final f = File('${dir.path}/echo_1.wav')..writeAsBytesSync(_wavHead(0));
       await pumpHome(tester, running: true);
       await stopOn(tester, 'no_space', f, 83000);
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)));
       var p = await SharedPreferences.getInstance();
       expect(p.getInt('engSavedRecordings'), isNull);
       await stopOn(tester, 'user', f, 12000);
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)));
       p = await SharedPreferences.getInstance();
       expect(p.getInt('engSavedRecordings'), 1);
     });
@@ -464,7 +468,8 @@ void main() {
       final f = File('${dir.path}/echo_1.wav')..writeAsBytesSync(_wavHead(0));
       await pumpHome(tester, running: true);
       await stopOn(tester, 'low_space', f, 83000);
-      expect(logs['record_stop'], {'reason': 'low_space', 'duration_s': 83, 'mr': 0});
+      expect(logs['record_stop'],
+          {'reason': 'low_space', 'duration_s': 83, 'mr': 0});
       expect(logs.containsKey('save_fail'), isFalse, reason: 'not a failure');
       expect(find.text('녹음 저장됨 · 1:23'), findsOneWidget);
       expect(find.text(kLowSpaceMessage), findsNWidgets(2),
@@ -473,7 +478,8 @@ void main() {
       expect(find.text(recordingFailedMessage('no_space', kept: true)),
           findsNothing);
       expect(f.existsSync(), isTrue);
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)));
       final p = await SharedPreferences.getInstance();
       expect(p.getInt('engSavedRecordings'), 1, reason: 'counts in Engagement');
     });
@@ -483,7 +489,8 @@ void main() {
       await pumpHome(tester, running: true);
       await stopOn(tester, 'low_space', f, 400);
       expect(find.byKey(const Key('savedCard')), findsOneWidget);
-      expect(f.existsSync(), isTrue, reason: 'the file is complete, not a partial');
+      expect(f.existsSync(), isTrue,
+          reason: 'the file is complete, not a partial');
     });
 
     testWidgets('a blip is deleted and no card offers it', (tester) async {

@@ -53,10 +53,27 @@ Future<void> showPremiumSheet(
     builder: (_) =>
         PremiumSheet(feature: feature, label: label, watchAd: watchAd),
   );
+  // Closed mid-song with nothing earned: the ad button was off, so the trial is offered again at the end.
+  if (message == null && _micLive && !Premium.entitled && Ads.enabled) {
+    _trialReoffer = true;
+  }
   if (message == null || !context.mounted) return;
   ScaffoldMessenger.of(context)
     ..hideCurrentSnackBar()
     ..showSnackBar(SnackBar(content: Text(message)));
+}
+
+/// The ad would play over the live mic, so it waits for the session to end.
+bool get _micLive => AudioEngine.instance.isRunning;
+
+bool _trialReoffer = false;
+
+/// True once after the Premium sheet was closed during a live session without a trial or a purchase, while
+/// the user can still earn one: the session is over now, so the rewarded ad can be offered again.
+bool takeTrialReoffer() {
+  final again = _trialReoffer && Ads.enabled && !Premium.entitled;
+  _trialReoffer = false;
+  return again;
 }
 
 class PremiumSheet extends StatefulWidget {
@@ -106,9 +123,6 @@ class _PremiumSheetState extends State<PremiumSheet> {
         'mr_rec' => '반주가 들어간 녹음을 $kMrFreeRecordSeconds초 넘게 저장하려면 프리미엄이 필요해요',
         _ => null,
       };
-
-  /// The ad would play over the live mic, so it waits for the session to end.
-  bool get _micLive => AudioEngine.instance.isRunning;
 
   @override
   void dispose() {
@@ -365,8 +379,7 @@ class _Perk extends StatelessWidget {
           Icon(Icons.check_circle_rounded, size: 20, color: cs.primary),
           const SizedBox(width: 12),
           Expanded(
-              child:
-                  Text(text, style: Theme.of(context).textTheme.bodyLarge)),
+              child: Text(text, style: Theme.of(context).textTheme.bodyLarge)),
         ],
       ),
     );

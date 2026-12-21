@@ -1,0 +1,213 @@
+import 'package:echomic/ads.dart';
+import 'package:echomic/home_screen.dart';
+import 'package:echomic/premium.dart';
+import 'package:echomic/premium_sheet.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+const _audio = MethodChannel('com.dailightstudio.echomic/audio');
+const _events = EventChannel('com.dailightstudio.echomic/events');
+const _permissions = MethodChannel('flutter.baseflow.com/permissions/methods');
+const _wakelock =
+    'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle';
+
+/// Home screen behaviour from the 1.0.9 design review (usability and accessibility).
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final calls = <String, List<Object?>>{};
+
+  setUp(() {
+    calls.clear();
+    SharedPreferences.setMockInitialValues({'guideShown': true});
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_audio, (call) async {
+      (calls[call.method] ??= []).add(call.arguments);
+      if (call.method == 'routeInfo') return <String, Object?>{};
+      if (call.method == 'start') return true;
+      return null;
+    });
+    messenger.setMockMethodCallHandler(_permissions, (call) async {
+      if (call.method == 'requestPermissions') {
+        return {for (final id in call.arguments as List) id: 1};
+      }
+      return null;
+    });
+    messenger.setMockMessageHandler(_wakelock,
+        (_) async => const StandardMessageCodec().encodeMessage(<Object?>[]));
+    messenger.setMockStreamHandler(
+        _events, MockStreamHandler.inline(onListen: (args, events) {}));
+  });
+
+  tearDown(() {
+    takeTrialReoffer(); // the flag is global; do not leak it into the next test
+    Premium.reset();
+    Ads.removed.value = false;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_audio, null);
+    messenger.setMockMethodCallHandler(_permissions, null);
+    messenger.setMockMessageHandler(_wakelock, null);
+    messenger.setMockStreamHandler(_events, null);
+  });
+
+  Future<void> pumpHome(WidgetTester tester) async {
+    tester.view.physicalSize = const Size(800, 4000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+    await tester.pump(const Duration(milliseconds: 50));
+  }
+
+  Future<void> settle(WidgetTester tester) async {
+    for (var i = 0; i < 3; i++) {
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+  }
+
+  Future<void> start(WidgetTester tester) async {
+    await tester.tap(find.byIcon(Icons.play_arrow_rounded));
+    await tester.pump();
+    await settle(tester);
+  }
+
+  Future<void> stop(WidgetTester tester) async {
+    await tester.tap(find.byIcon(Icons.stop_rounded));
+    await tester.pump();
+    await settle(tester);
+    await tester.pump(const Duration(milliseconds: 500));
+  }
+
+  testWidgets('the recordings icon says why it is off while singing',
+      (tester) async {
+    await pumpHome(tester);
+    expect(find.byTooltip('녹음 목록'), findsOneWidget);
+    await start(tester);
+    expect(find.byTooltip('녹음 목록'), findsNothing);
+    expect(find.byTooltip('노래를 끝낸 뒤 열 수 있어요'), findsOneWidget);
+    await stop(tester);
+    expect(find.byTooltip('녹음 목록'), findsOneWidget);
+  });
+
+  testWidgets('every slider has a 48dp touch height, before and while singing',
+      (tester) async {
+    await pumpHome(tester);
+    await tester.tap(find.text('고급 설정'));
+    await tester.pumpAndSettle();
+    void check() {
+      final sliders = find.byType(Slider).evaluate().toList();
+      expect(sliders, isNotEmpty);
+      for (final e in sliders) {
+        expect(tester.getSize(find.byWidget(e.widget)).height,
+            greaterThanOrEqualTo(48));
+      }
+    }
+
+    check();
+    await start(tester); // the pinned mix row has its own sliders
+    check();
+    expect(tester.getSize(find.byKey(const Key('pinnedMix'))).height,
+        greaterThanOrEqualTo(48));
+  });
+
+  testWidgets('the selected style chip carries a check, not only a colour',
+      (tester) async {
+    await pumpHome(tester);
+    final chip =
+        tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '노래방'));
+    expect(chip.selected, isTrue);
+    expect(chip.showCheckmark, isTrue);
+  });
+
+  group('reset to defaults', () {
+    Future<void> openAdvanced(WidgetTester tester) async {
+      await tester.tap(find.text('고급 설정'));
+      await tester.pumpAndSettle();
+    }
+
+    bool boostOn(WidgetTester tester) => tester
+        .widget<SwitchListTile>(find.widgetWithText(SwitchListTile, '증폭'))
+        .value;
+
+    testWidgets('can be undone from the snackbar', (tester) async {
+      SharedPreferences.setMockInitialValues(
+          {'guideShown': true, 'boost': true, 'gain': 3.5, 'eq0': 6.0});
+      await pumpHome(tester);
+      await openAdvanced(tester);
+      expect(boostOn(tester), isTrue);
+
+      await tester.ensureVisible(find.text('기본값으로 되돌리기'));
+      await tester.tap(find.text('기본값으로 되돌리기'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(boostOn(tester), isFalse);
+      expect(find.text('고급 설정을 기본값으로 되돌렸어요'), findsOneWidget);
+      var p = await SharedPreferences.getInstance();
+      expect(p.getBool('boost'), isFalse);
+      expect(p.getDouble('gain'), 2.0);
+      expect(p.getDouble('eq0'), 0.0);
+
+      await tester.tap(find.widgetWithText(SnackBarAction, '되돌리기'));
+      await tester.pump();
+      await settle(tester);
+      expect(boostOn(tester), isTrue);
+      p = await SharedPreferences.getInstance();
+      expect(p.getBool('boost'), isTrue);
+      expect(p.getDouble('gain'), 3.5);
+      expect(p.getDouble('eq0'), 6.0);
+      // the engine got the old values back, too
+      expect((calls['setGain']!.last as Map).values.single, 3.5);
+      expect((calls['setEQBand']!.first as Map)['gainDb'] ?? 0.0, isNotNull);
+    });
+  });
+
+  group('the Premium sheet closed while singing', () {
+    Future<void> openAndCloseSheet(WidgetTester tester) async {
+      await tester.tap(find.byTooltip('프리미엄'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(find.byTooltip('닫기'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+
+    testWidgets('offers the trial once when the song ends', (tester) async {
+      await pumpHome(tester);
+      await start(tester);
+      await openAndCloseSheet(tester);
+      expect(find.byType(SnackBar), findsNothing, reason: 'not mid-song');
+      await stop(tester);
+      expect(find.textContaining('광고를 보면 15분 동안'), findsOneWidget);
+      expect(find.widgetWithText(SnackBarAction, '광고 보고 15분'), findsOneWidget);
+
+      // once: the next song ends quietly
+      ScaffoldMessenger.of(tester.element(find.byType(Scaffold).first))
+          .hideCurrentSnackBar();
+      await tester.pumpAndSettle();
+      await start(tester);
+      await stop(tester);
+      expect(find.byType(SnackBar), findsNothing);
+    });
+
+    testWidgets('a sheet closed while not singing offers nothing later',
+        (tester) async {
+      await pumpHome(tester);
+      await openAndCloseSheet(tester);
+      await start(tester);
+      await stop(tester);
+      expect(find.byType(SnackBar), findsNothing);
+    });
+
+    testWidgets('an owner is not offered the trial', (tester) async {
+      await pumpHome(tester);
+      await start(tester);
+      await openAndCloseSheet(tester);
+      Ads.removed.value = true;
+      await stop(tester);
+      expect(find.byType(SnackBar), findsNothing);
+    });
+  });
+}

@@ -271,8 +271,8 @@ void main() {
   group('MR free cap rule', () {
     const sec = Duration(seconds: 1);
     test('cut only when the MR played, the take is 60 s and not entitled', () {
-      bool cut(bool mr, int s, bool ent) => mrFreeCapReached(
-          mrPlayed: mr, elapsed: sec * s, entitled: ent);
+      bool cut(bool mr, int s, bool ent) =>
+          mrFreeCapReached(mrPlayed: mr, elapsed: sec * s, entitled: ent);
       expect(kMrFreeRecordSeconds, 60);
       expect(cut(true, 59, false), isFalse);
       expect(cut(true, 60, false), isTrue);
@@ -642,6 +642,11 @@ void main() {
       await tester.pump(const Duration(milliseconds: 50));
     }
 
+    List<Object?> deletedFiles() => importCalls
+        .where((c) => c.method == 'delete')
+        .map((c) => (c.arguments as Map)['file'])
+        .toList();
+
     Future<void> loadFromRecent(WidgetTester tester) async {
       await tester.tap(find.byKey(const Key('mrAdd')));
       await tester.pumpAndSettle();
@@ -650,6 +655,17 @@ void main() {
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
       await tester.pumpAndSettle();
     }
+
+    testWidgets('the first-run tip points at the MR button where the MR exists',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      await pumpHome(tester);
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pumpAndSettle();
+      expect(find.text('이렇게 쓰세요'), findsOneWidget);
+      expect(find.textContaining('3. 아래 MR 넣기로 반주를 고르세요.'), findsOneWidget);
+      expect(find.textContaining('유튜브'), findsNothing);
+    });
 
     testWidgets('hidden when the engine has no MR', (tester) async {
       mrSupported = false;
@@ -671,16 +687,77 @@ void main() {
       expect(find.text('최근 MR'), findsOneWidget);
       expect(find.text('Other'), findsOneWidget);
 
-      // swipe to delete
+      // swipe to delete: gone from the list at once, the file waits for the sheet to close
       await tester.drag(find.text('Other'), const Offset(-600, 0));
       await tester.pumpAndSettle();
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
       expect(find.text('Other'), findsNothing);
-      expect(
-          importCalls
-              .where((c) => c.method == 'delete')
-              .map((c) => (c.arguments as Map)['file']),
-          ['/mr/b.mp3']);
+      expect(find.byKey(const Key('mrUndoBar')), findsOneWidget);
+      expect(deletedFiles(), isEmpty);
+
+      // undo: the row is back and the file was never touched
+      await tester.tap(find.byKey(const Key('mrUndoDelete')));
+      await tester.pumpAndSettle();
+      expect(find.text('Other'), findsOneWidget);
+      expect(find.byKey(const Key('mrUndoBar')), findsNothing);
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      expect(deletedFiles(), isEmpty);
+      final kept = await SharedPreferences.getInstance();
+      expect(kept.getString(kMrIndexKey), contains('/mr/b.mp3'));
+
+      // swipe again and close the sheet: now it is final
+      await tester.drag(find.text('Other'), const Offset(-600, 0));
+      await tester.pumpAndSettle();
+      await tester.tapAt(const Offset(5, 5)); // the scrim
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      expect(find.byKey(const Key('mrPickFile')), findsNothing);
+      expect(deletedFiles(), ['/mr/b.mp3']);
+    });
+
+    testWidgets('a long press deletes too (no swipe needed), with undo',
+        (tester) async {
+      nativeFiles = [_file('a.mp3'), _file('b.mp3', title: 'Other')];
+      await pumpHome(tester);
+      await tester.tap(find.byKey(const Key('mrAdd')));
+      await tester.pumpAndSettle();
+      await tester.longPress(find.text('Other'));
+      await tester.pumpAndSettle();
+      expect(find.text('이 MR을 지울까요? 바로 되돌릴 수 있어요'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('mrDeleteConfirm')));
+      await tester.pumpAndSettle();
+      expect(find.text('Other'), findsNothing);
+      expect(find.text('Other 지웠어요'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('mrUndoDelete')));
+      await tester.pumpAndSettle();
+      expect(find.text('Other'), findsOneWidget);
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      expect(deletedFiles(), isEmpty);
+
+      // a cancelled dialog deletes nothing
+      await tester.longPress(find.text('Other'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('취소'));
+      await tester.pumpAndSettle();
+      expect(find.text('Other'), findsOneWidget);
+      expect(find.byKey(const Key('mrUndoBar')), findsNothing);
+    });
+
+    testWidgets('a second delete makes the first one final', (tester) async {
+      nativeFiles = [
+        _file('a.mp3', title: 'One'),
+        _file('b.mp3', title: 'Two'),
+      ];
+      await pumpHome(tester);
+      await tester.tap(find.byKey(const Key('mrAdd')));
+      await tester.pumpAndSettle();
+      await tester.drag(find.text('One'), const Offset(-600, 0));
+      await tester.pumpAndSettle();
+      await tester.drag(find.text('Two'), const Offset(-600, 0));
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      expect(deletedFiles(), ['/mr/a.mp3']);
+      expect(find.text('Two 지웠어요'), findsOneWidget);
     });
 
     testWidgets('play is disabled until the session runs', (tester) async {
@@ -774,7 +851,6 @@ void main() {
       expect(logged['record_stop']!['mr'], 1);
     });
 
-
     // ---- free cap: a saved take with the MR in it stops at 60 s without Premium ----
     group('free cap', () {
       late DateTime now;
@@ -799,8 +875,12 @@ void main() {
       Future<void> level(WidgetTester tester, int seconds,
           {int mrState = 2}) async {
         moveTo(seconds);
-        await send(tester,
-            {'type': 'level', 'rms': 0.1, 'mrState': mrState, 'mrPos': seconds * 1000});
+        await send(tester, {
+          'type': 'level',
+          'rms': 0.1,
+          'mrState': mrState,
+          'mrPos': seconds * 1000
+        });
       }
 
       Future<void> playMr(WidgetTester tester) async {
@@ -809,7 +889,8 @@ void main() {
         await tester.pump();
       }
 
-      Future<void> startTake(WidgetTester tester, {bool mrPlaying = true}) async {
+      Future<void> startTake(WidgetTester tester,
+          {bool mrPlaying = true}) async {
         nativeFiles = [_file('a.mp3')];
         await pumpHome(tester);
         await loadFromRecent(tester);
@@ -856,8 +937,7 @@ void main() {
             {'reason': 'mr_free_cap', 'duration_s': 60, 'mr': 1});
         expect(find.text(kMrFreeCapMessage), findsNWidgets(2),
             reason: 'snackbar and the saved card');
-        expect(find.text('반주가 들어간 녹음은 무료로 60초까지 저장돼요'),
-            findsNWidgets(2));
+        expect(find.text('반주가 들어간 녹음은 무료로 60초까지 저장돼요'), findsNWidgets(2));
         expect(find.text('녹음 저장됨 · 1:00'), findsOneWidget);
         expect(find.byKey(const Key('savedCard')), findsOneWidget);
         // a normal save: counts for the review prompt, not a failure
@@ -914,7 +994,8 @@ void main() {
         await startTake(tester);
         await level(tester, 61);
         await nativeStop(tester, 60400);
-        await tester.pump(const Duration(milliseconds: 500)); // the bar slides in
+        await tester
+            .pump(const Duration(milliseconds: 500)); // the bar slides in
         await tester.tap(find.widgetWithText(SnackBarAction, '프리미엄'));
         await tester.pump();
         await tester.runAsync(() => Future<void>.delayed(Duration.zero));
@@ -957,6 +1038,59 @@ void main() {
         Ads.removed.value = true;
         await level(tester, 61);
         expect(stopCalls(), 0);
+      });
+
+      testWidgets(
+          'the record button counts down to the limit while the MR plays',
+          (tester) async {
+        final semantics = tester.ensureSemantics();
+        await startTake(tester);
+        await level(tester, 45);
+        expect(find.text('0:45'), findsOneWidget);
+        expect(find.text('/ 1:00'), findsOneWidget);
+        final node = tester.getSemantics(find.bySemanticsLabel('녹음 정지'));
+        expect(node.value, '0분 45초 녹음됨, 무료 녹음 15초 남음');
+        await level(tester, 59);
+        expect(find.text('0:59'), findsOneWidget);
+        expect(tester.getSemantics(find.bySemanticsLabel('녹음 정지')).value,
+            '0분 59초 녹음됨, 무료 녹음 1초 남음');
+        semantics.dispose();
+      });
+
+      testWidgets('voice only shows the plain time, and says the time aloud',
+          (tester) async {
+        final semantics = tester.ensureSemantics();
+        await startTake(tester, mrPlaying: false);
+        await level(tester, 45, mrState: 1);
+        expect(find.text('0:45'), findsOneWidget);
+        expect(find.text('/ 1:00'), findsNothing);
+        expect(tester.getSemantics(find.bySemanticsLabel('녹음 정지')).value,
+            '0분 45초 녹음됨');
+        // the MR starts at 50 s: the countdown appears from the next tick
+        await playMr(tester);
+        await level(tester, 51);
+        expect(find.text('/ 1:00'), findsOneWidget);
+        semantics.dispose();
+      });
+
+      testWidgets('an owner sees no countdown and no free limit line',
+          (tester) async {
+        Ads.removed.value = true;
+        await startTake(tester);
+        await level(tester, 45);
+        expect(find.text('0:45'), findsOneWidget);
+        expect(find.text('/ 1:00'), findsNothing);
+        expect(find.byKey(const Key('mrFreeCapNote')), findsNothing);
+      });
+
+      testWidgets('the MR card says the free limit before the take starts',
+          (tester) async {
+        nativeFiles = [_file('a.mp3')];
+        await pumpHome(tester);
+        expect(find.byKey(const Key('mrFreeCapNote')), findsNothing,
+            reason: 'nothing loaded yet');
+        await loadFromRecent(tester);
+        expect(find.text('무료 녹음은 60초까지'), findsOneWidget);
       });
 
       testWidgets('a trial that ended mid-take no longer protects it',

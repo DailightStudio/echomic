@@ -66,6 +66,17 @@ void main() {
       expect(text(tester, 'pitchLetter').trim(), isEmpty);
     });
 
+    testWidgets('has a title, and an idle hint that goes while a note is sung',
+        (tester) async {
+      await pump(tester);
+      expect(find.text('음정'), findsOneWidget);
+      expect(find.text('노래하면 음이 표시돼요'), findsOneWidget);
+      current.value = 69;
+      await tester.pump();
+      expect(find.text('음정'), findsOneWidget);
+      expect(find.text('노래하면 음이 표시돼요'), findsNothing);
+    });
+
     testWidgets('shows 도레미 name and letter and follows the notifier',
         (tester) async {
       await pump(tester);

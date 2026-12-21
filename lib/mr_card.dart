@@ -190,6 +190,11 @@ class _MrCardState extends State<_MrCard> {
         Text('먼저 시작을 눌러 주세요',
             key: const Key('mrStartHint'),
             style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+      // Said before the singer finds out at second 60 (an owner or a trial has no cap).
+      if (!Premium.entitled)
+        Text(kMrFreeCapNote,
+            key: const Key('mrFreeCapNote'),
+            style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
       _SliderTile(
         label: '재생 위치',
         value: pos,
@@ -220,11 +225,25 @@ class _MrCardState extends State<_MrCard> {
   }
 }
 
-/// "MR 넣기": sources and the recent list (tap to load, swipe to delete).
-class _MrSheet extends StatelessWidget {
+/// "MR 넣기": sources and the recent list (tap to load, swipe or long press to delete, with undo).
+class _MrSheet extends StatefulWidget {
   const _MrSheet({required this.controller});
 
   final MrController controller;
+
+  @override
+  State<_MrSheet> createState() => _MrSheetState();
+}
+
+class _MrSheetState extends State<_MrSheet> {
+  MrController get controller => widget.controller;
+
+  @override
+  void dispose() {
+    // The sheet is closed: what was deleted last can no longer be undone.
+    controller.commitDelete();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -287,10 +306,60 @@ class _MrSheet extends StatelessWidget {
                   children: [for (final it in items) _row(context, it)],
                 ),
               ),
+            if (controller.pendingDelete != null)
+              _undoBar(context, controller.pendingDelete!),
           ],
         );
       },
     );
+  }
+
+  // In the sheet, not a snackbar: the sheet covers the bottom of the screen, where a snackbar would sit.
+  Widget _undoBar(BuildContext context, MrItem it) {
+    final cs = Theme.of(context).colorScheme;
+    return Semantics(
+      liveRegion: true,
+      child: Container(
+        key: const Key('mrUndoBar'),
+        color: cs.surfaceContainerHighest,
+        padding: const EdgeInsets.fromLTRB(20, 4, 8, 4),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text('${it.title.isEmpty ? '제목 없음' : it.title} 지웠어요',
+                  maxLines: 1, overflow: TextOverflow.ellipsis),
+            ),
+            TextButton(
+              key: const Key('mrUndoDelete'),
+              onPressed: controller.undoDelete,
+              child: const Text('되돌리기'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // Swiping is not reachable with a screen reader: a long press asks the same.
+  Future<void> _confirmDelete(BuildContext context, MrItem it) async {
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(it.title.isEmpty ? '제목 없음' : it.title,
+            maxLines: 2, overflow: TextOverflow.ellipsis),
+        content: const Text('이 MR을 지울까요? 바로 되돌릴 수 있어요'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('취소')),
+          TextButton(
+              key: const Key('mrDeleteConfirm'),
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('지우기')),
+        ],
+      ),
+    );
+    if (yes == true) await controller.deleteItem(it);
   }
 
   Widget _row(BuildContext context, MrItem it) {
@@ -302,6 +371,9 @@ class _MrSheet extends StatelessWidget {
           maxLines: 1, overflow: TextOverflow.ellipsis),
       subtitle: Text(formatMmSs(it.durationMs)),
       onTap: () => Navigator.pop(context, it),
+      onLongPress: controller.loaded?.file == it.file
+          ? null
+          : () => _confirmDelete(context, it),
     );
     // The loaded file is in use: close it first, then delete.
     if (isLoaded) return tile;
