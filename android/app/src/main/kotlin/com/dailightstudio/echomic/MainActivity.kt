@@ -7,6 +7,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         flutterEngine.plugins.add(AudioEnginePlugin())
+        flutterEngine.plugins.add(MrImportPlugin())
     }
 
     // FlutterActivity forwards both the legacy back button AND predictive
