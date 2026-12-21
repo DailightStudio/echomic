@@ -511,4 +511,123 @@ void main() {
       }
     }, timeout: _long);
   });
+
+  // ------------------------------------------------------------- peaks
+  group('peaks', () {
+    const peaks = MethodChannel('com.dailightstudio.echomic/peaks');
+    const mrImport = MethodChannel('com.dailightstudio.echomic/mr_import');
+    final cacheDir = Directory('$_container/Library/Caches/peaks');
+    final files = <File>[];
+
+    /// 120 s of silence, then 120 s of a 440 Hz sine, 44.1 kHz stereo.
+    File put(String name, {int silentSeconds = 120, int toneSeconds = 120}) {
+      _mrDir.createSync(recursive: true);
+      final f = File('${_mrDir.path}/$name');
+      final silence = Uint8List(44100 * 2 * 2);
+      final tone = sineSecond(44100, 2);
+      final raf = f.openSync(mode: FileMode.write);
+      try {
+        raf.writeFromSync(
+            wavHeader(44100, 2, (silentSeconds + toneSeconds) * silence.length));
+        for (var s = 0; s < silentSeconds; s++) {
+          raf.writeFromSync(silence);
+        }
+        for (var s = 0; s < toneSeconds; s++) {
+          raf.writeFromSync(tone);
+        }
+      } finally {
+        raf.closeSync();
+      }
+      files.add(f);
+      return f;
+    }
+
+    Future<Map<Object?, Object?>> ask(Map<String, Object?> args) async {
+      final r = await peaks.invokeMethod<Map<Object?, Object?>>('peaks', args);
+      return r!;
+    }
+
+    List<File> pk() => cacheDir.existsSync()
+        ? cacheDir.listSync().whereType<File>().where((e) => e.path.endsWith('.pk')).toList()
+        : <File>[];
+
+    tearDownAll(() async {
+      for (final f in files) {
+        // Native delete also drops a peaks cache file the cancel test may have left.
+        if (f.existsSync()) await mrImport.invokeMethod<bool>('delete', {'file': f.path});
+        if (f.existsSync()) f.deleteSync();
+      }
+    });
+
+    test('cold, warm (cached), then delete drops the cache file', () async {
+      final f = put('peaks240.wav');
+      final sw = Stopwatch()..start();
+      final r = await ask({'path': f.path, 'count': 160});
+      print('RESULT peaks cold ${sw.elapsedMilliseconds}');
+      expect(r['error'], isNull, reason: '$r');
+      final p = r['peaks'] as Uint8List;
+      expect(p.length, 160);
+      expect((r['durationMs'] as int) - 240000, inInclusiveRange(-50, 50));
+      expect(r['cached'], isFalse);
+      final quiet = p.sublist(0, 71).reduce(math.max);
+      final loud = p.sublist(90).reduce(math.min);
+      expect(quiet, lessThan(loud), reason: 'silence $quiet, tone $loud');
+
+      sw
+        ..reset()
+        ..start();
+      final w = await ask({'path': f.path, 'count': 160});
+      print('RESULT peaks warm ${sw.elapsedMilliseconds}');
+      expect(w['cached'], isTrue);
+      expect(w['peaks'], p);
+      expect(pk(), isNotEmpty);
+
+      expect(await mrImport.invokeMethod<bool>('delete', {'file': f.path}), isTrue);
+      expect(pk(), isEmpty, reason: 'delete must drop the peaks cache file');
+    }, timeout: _long);
+
+    test('a path outside mr/ is bad_args', () async {
+      final f = File('${_tmp.path}/peaks_outside.wav')
+        ..writeAsBytesSync([
+          ...wavHeader(44100, 1, 88200),
+          ...Uint8List(88200),
+        ]);
+      try {
+        expect((await ask({'path': f.path, 'count': 160}))['error'], 'bad_args');
+        expect((await ask({'count': 160}))['error'], 'bad_args');
+      } finally {
+        f.deleteSync();
+      }
+    });
+
+    test('cancel answers cancelled, or a result if it already finished', () async {
+      final f = put('peaks_cancel.wav');
+      final pending = ask({'path': f.path, 'count': 160});
+      await peaks.invokeMethod<void>('cancel', {'key': f.path});
+      final r = await pending;
+      print('RESULT peaks cancel: ${r['error'] ?? 'finished first'}');
+      expect(r['error'] ?? 'finished', anyOf('cancelled', 'finished'));
+    }, timeout: _long);
+
+    test('AAC (m4a) file echo pick is analysed, not cached', () async {
+      if (_m4aFixture.isEmpty || !File(_m4aFixture).existsSync()) {
+        print('SKIP peaks m4a: no M4A_FIXTURE ($_m4aFixture)');
+        return;
+      }
+      final f = File('${_tmp.path}/peaks_fixture.m4a')
+        ..writeAsBytesSync(File(_m4aFixture).readAsBytesSync());
+      try {
+        final before = pk().length;
+        final sw = Stopwatch()..start();
+        final r = await ask({'uri': _uri(f), 'count': 160});
+        print('RESULT peaks m4a ${sw.elapsedMilliseconds}');
+        expect(r['error'], isNull, reason: '$r');
+        expect((r['peaks'] as Uint8List).length, 160);
+        expect(r['cached'], isFalse);
+        expect(pk().length, before);
+      } finally {
+        f.deleteSync();
+      }
+    });
+  });
 }

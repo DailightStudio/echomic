@@ -1,4 +1,5 @@
 import AVFoundation
+import CommonCrypto
 import Flutter
 import Foundation
 import MediaPlayer
@@ -1144,6 +1145,7 @@ final class MrImportPlugin: NSObject {
         let f = URL(fileURLWithPath: path).resolvingSymlinksInPath()
         guard f.deletingLastPathComponent().path == dir.resolvingSymlinksInPath().path,
               isMedia(f) else { return false }
+        PeaksCache.drop(path: f.path)
         try? FileManager.default.removeItem(
             at: dir.appendingPathComponent(f.deletingPathExtension().lastPathComponent + ".json"))
         return (try? FileManager.default.removeItem(at: f)) != nil
@@ -1586,5 +1588,341 @@ extension FileEchoPlugin: FlutterStreamHandler {
     func onCancel(withArguments arguments: Any?) -> FlutterError? {
         eventSink = nil
         return nil
+    }
+}
+
+// MARK: - Waveform peaks
+
+/// Max-abs over all channels per block of `blockFrames` frames, in constant memory (mirrors Android's
+/// PeakAccumulator): at most `cap` blocks are held; when full, neighbour pairs are merged (max) and the block
+/// size doubles, so any file length ends up in cap/2..cap blocks without knowing the duration up front.
+struct PeakAccumulator {
+    private let cap: Int
+    private var blocks: [Float]
+    private var blockCount = 0
+    private var curMax: Float = 0
+    private var curFill = 0
+    private(set) var blockFrames: Int
+
+    init(initialBlockFrames: Int = 256, cap: Int = 4096) {
+        precondition(initialBlockFrames > 0 && cap >= 2 && cap % 2 == 0)
+        self.cap = cap
+        self.blockFrames = initialBlockFrames
+        self.blocks = [Float](repeating: 0, count: cap)
+    }
+
+    /// [buf] holds [frames] whole interleaved frames of [channels] channels.
+    mutating func add(_ buf: UnsafePointer<Float>, frames: Int, channels: Int) {
+        var i = 0
+        for _ in 0..<frames {
+            var m = curMax
+            for _ in 0..<channels {
+                let a = abs(buf[i])
+                i += 1
+                if a > m { m = a }  // NaN never wins
+            }
+            curMax = m
+            curFill += 1
+            if curFill == blockFrames { push() }
+        }
+    }
+
+    private mutating func push() {
+        blocks[blockCount] = curMax
+        blockCount += 1
+        curMax = 0
+        curFill = 0
+        if blockCount == cap {
+            let half = cap / 2
+            for j in 0..<half { blocks[j] = max(blocks[2 * j], blocks[2 * j + 1]) }
+            blockCount = half
+            blockFrames *= 2
+        }
+    }
+
+    /// [count] bytes (0..255, normalized to the loudest bucket), or nil when no frame was added.
+    mutating func finish(count: Int) -> [UInt8]? {
+        if curFill > 0 { push() }
+        let n = blockCount
+        if n == 0 || count <= 0 { return nil }
+        var raw = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let from = i * n / count
+            let to = (i + 1) * n / count
+            var m: Float = 0
+            // n < count: several buckets share one block (`from` repeats); n >= count: max over the range.
+            for j in from..<max(to, from + 1) where blocks[j] > m { m = blocks[j] }
+            raw[i] = m
+        }
+        let top = raw.max() ?? 0
+        var out = [UInt8](repeating: 0, count: count)
+        if top > 0 {
+            for i in 0..<count { out[i] = UInt8(min(max((raw[i] / top * 255).rounded(), 0), 255)) }
+        }
+        return out
+    }
+}
+
+/// One request's life cycle; the main thread cancels, the worker polls.
+final class PeaksJob {
+    private let lock = NSLock()
+    private var cancelled = false
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+    func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+}
+
+/// [code] nil = success (then [peaks] is set); else `cancelled`, `timeout` or `unreadable`.
+struct PeaksOutcome {
+    var code: String?
+    var peaks: [UInt8]?
+    var durationMs: Int64 = 0
+}
+
+/// `Library/Caches/peaks/<sha1(path)>.pk` per MR path (mirrors Android's PeaksCache). A read is valid only if magic,
+/// version, source size, source mtime and count all match, so a replaced file is re-analysed and overwrites the same
+/// entry. Header (big endian): "EMPK", version 1, size i64, mtime ms i64, durationMs i64, count i32, then the bytes.
+/// [path] is always `resolvingSymlinksInPath().path` of the MR file, here and in MrImportPlugin.deleteFile.
+enum PeaksCache {
+    private static let lock = NSLock()
+    private static let magic: UInt32 = 0x454D_504B
+    private static let version: UInt32 = 1
+    private static let headerBytes = 36
+
+    static func cacheDir(create: Bool) -> URL? {
+        guard let base = try? FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
+                                                      appropriateFor: nil, create: true) else { return nil }
+        let d = base.appendingPathComponent("peaks", isDirectory: true)
+        if create && !FileManager.default.fileExists(atPath: d.path) {
+            do { try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) } catch { return nil }
+        }
+        return d
+    }
+
+    private static func file(_ dir: URL, _ path: String) -> URL {
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
+        let bytes = Array(path.utf8)
+        _ = CC_SHA1(bytes, CC_LONG(bytes.count), &digest)
+        return dir.appendingPathComponent(digest.map { String(format: "%02x", $0) }.joined() + ".pk")
+    }
+
+    private static func stamp(_ src: URL) -> (size: Int64, mtimeMs: Int64)? {
+        guard let rv = try? src.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let size = rv.fileSize, let mod = rv.contentModificationDate else { return nil }
+        return (Int64(size), Int64((mod.timeIntervalSince1970 * 1000).rounded(.down)))
+    }
+
+    private static func put<T: FixedWidthInteger>(_ d: inout Data, _ v: T) {
+        withUnsafeBytes(of: v.bigEndian) { d.append(contentsOf: $0) }
+    }
+
+    private static func get(_ d: Data, _ at: Int, _ n: Int) -> UInt64 {
+        var v: UInt64 = 0
+        for i in 0..<n { v = (v << 8) | UInt64(d[d.startIndex + at + i]) }
+        return v
+    }
+
+    /// [src] is the resolved MR file URL.
+    static func read(src: URL, count: Int) -> (peaks: [UInt8], durationMs: Int64)? {
+        lock.lock(); defer { lock.unlock() }
+        guard let dir = cacheDir(create: false), let st = stamp(src),
+              let data = try? Data(contentsOf: file(dir, src.path)),
+              data.count == headerBytes + count,
+              get(data, 0, 4) == UInt64(magic), get(data, 4, 4) == UInt64(version),
+              Int64(bitPattern: get(data, 8, 8)) == st.size,
+              Int64(bitPattern: get(data, 16, 8)) == st.mtimeMs,
+              Int(Int32(truncatingIfNeeded: get(data, 32, 4))) == count else { return nil }
+        let duration = Int64(bitPattern: get(data, 24, 8))
+        return ([UInt8](data.dropFirst(headerBytes)), duration)
+    }
+
+    /// False when skipped (cancelled job, vanished source) or on an I/O error; the cache is best effort.
+    @discardableResult
+    static func write(src: URL, peaks: [UInt8], durationMs: Int64, job: PeaksJob) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let fm = FileManager.default
+        guard !job.isCancelled, fm.fileExists(atPath: src.path), let st = stamp(src),
+              let dir = cacheDir(create: true) else { return false }
+        let dst = file(dir, src.path)
+        let tmp = dir.appendingPathComponent(dst.lastPathComponent + ".tmp")
+        var d = Data()
+        put(&d, magic)
+        put(&d, version)
+        put(&d, st.size)
+        put(&d, st.mtimeMs)
+        put(&d, durationMs)
+        put(&d, Int32(peaks.count))
+        d.append(contentsOf: peaks)
+        do {
+            try d.write(to: tmp)
+            try? fm.removeItem(at: dst)
+            try fm.moveItem(at: tmp, to: dst)
+            return true
+        } catch {
+            try? fm.removeItem(at: tmp)
+            return false
+        }
+    }
+
+    static func drop(path: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard let dir = cacheDir(create: false) else { return }
+        let f = file(dir, path)
+        try? FileManager.default.removeItem(at: f)
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent(f.lastPathComponent + ".tmp"))
+    }
+}
+
+/// Waveform peaks (plan_waveform_109) on `com.dailightstudio.echomic/peaks`, same contract as Android's PeaksPlugin.
+/// Own serial `.utility` queue and own AVAudioFile: nothing here touches the MR transport or the live engine.
+/// Replies are maps (errors inside, never a FlutterError), always sent on the main thread.
+///
+///  - `peaks {path, count}`: an MR file, a direct child of `Application Support/mr`; cached on disk.
+///  - `peaks {uri, count}`: the file echo pick (a `file://` temp copy); never cached, never deleted here
+///    (`discardPicked` / render own it).
+///    Reply `{peaks: Uint8List(count), durationMs, cached}` or `{error: bad_args | unreadable | cancelled | timeout}`.
+///  - `cancel {key}` (the `path` or `uri` of a request) -> nil. A running job stops at its next chunk, a queued one
+///    answers `cancelled` without decoding.
+final class PeaksPlugin: NSObject {
+    private static let channelName = "com.dailightstudio.echomic/peaks"
+    private static let shared = PeaksPlugin()
+    private static let defaultCount = 160
+    private static let minCount = 16
+    private static let maxCount = 512
+    private static let chunkFrames = 4096
+    private static let budgetSeconds: TimeInterval = 20
+
+    private let queue = DispatchQueue(label: "peaks", qos: .utility)
+    private let lock = NSLock()
+    private var jobs: [String: PeaksJob] = [:]
+
+    static func register(with messenger: FlutterBinaryMessenger) {
+        let channel = FlutterMethodChannel(name: channelName, binaryMessenger: messenger)
+        channel.setMethodCallHandler { call, result in
+            shared.handle(call, result: result)
+        }
+    }
+
+    private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        switch call.method {
+        case "peaks":
+            peaks(call, result: result)
+        case "cancel":
+            if let key = (call.arguments as? [String: Any])?["key"] as? String {
+                lock.lock()
+                let j = jobs[key]
+                lock.unlock()
+                j?.cancel()
+            }
+            result(nil)
+        default:
+            result(FlutterMethodNotImplemented)
+        }
+    }
+
+    private func peaks(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        let args = call.arguments as? [String: Any] ?? [:]
+        let path = args["path"] as? String
+        let uriStr = args["uri"] as? String
+        let count = min(max((args["count"] as? NSNumber)?.intValue ?? Self.defaultCount, Self.minCount), Self.maxCount)
+        guard let key = path ?? uriStr, path == nil || uriStr == nil else { return Self.bad(result) }
+
+        // Validated on the main thread, before anything is queued.
+        let src: URL
+        let useCache: Bool
+        if let path = path {
+            guard let dir = MrImportPlugin.mrDir() else { return Self.bad(result) }
+            let f = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            guard f.deletingLastPathComponent().path == dir.resolvingSymlinksInPath().path else {
+                return Self.bad(result)
+            }
+            src = f
+            useCache = true
+        } else {
+            guard let u = uriStr.flatMap(Self.fileURL) else { return Self.bad(result) }
+            src = u
+            useCache = false
+        }
+
+        let job = PeaksJob()
+        lock.lock()
+        jobs[key] = job
+        lock.unlock()
+        queue.async { [self] in
+            let out = work(job: job, src: src, useCache: useCache, count: count)
+            lock.lock()
+            if jobs[key] === job { jobs[key] = nil }
+            lock.unlock()
+            DispatchQueue.main.async { result(out) }
+        }
+    }
+
+    private static func bad(_ result: FlutterResult) {
+        result(["error": "bad_args"])
+    }
+
+    /// `file://...` or a plain path; nil for anything else (same rule as FileEchoPlugin.fileURL).
+    private static func fileURL(_ s: String) -> URL? {
+        if s.hasPrefix("/") { return URL(fileURLWithPath: s) }
+        guard let u = URL(string: s), u.isFileURL else { return nil }
+        return u
+    }
+
+    // MARK: Work queue
+
+    private func work(job: PeaksJob, src: URL, useCache: Bool, count: Int) -> [String: Any] {
+        if job.isCancelled { return ["error": "cancelled"] }
+        let t0 = Date()
+        func ms() -> Int { Int(Date().timeIntervalSince(t0) * 1000) }
+        if useCache, let hit = PeaksCache.read(src: src, count: count) {
+            NSLog("peaks %d ms cached=%d", ms(), 1)
+            return ["peaks": FlutterStandardTypedData(bytes: Data(hit.peaks)),
+                    "durationMs": NSNumber(value: hit.durationMs), "cached": true]
+        }
+        let o = Self.compute(url: src, count: count, job: job)
+        NSLog("peaks %d ms cached=%d code=%@", ms(), 0, o.code ?? "ok")
+        guard o.code == nil, let peaks = o.peaks else { return ["error": o.code ?? "unreadable"] }
+        if useCache { PeaksCache.write(src: src, peaks: peaks, durationMs: o.durationMs, job: job) }
+        return ["peaks": FlutterStandardTypedData(bytes: Data(peaks)),
+                "durationMs": NSNumber(value: o.durationMs), "cached": false]
+    }
+
+    private static func compute(url: URL, count: Int, job: PeaksJob) -> PeaksOutcome {
+        let start = Date()
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+        // DRM or an unsupported format fails here.
+        guard let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: true) else {
+            return PeaksOutcome(code: "unreadable")
+        }
+        let format = file.processingFormat
+        let ch = Int(format.channelCount)
+        let sr = format.sampleRate
+        guard ch > 0, sr > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(chunkFrames)) else {
+            return PeaksOutcome(code: "unreadable")
+        }
+        let fileFrames = file.length
+        var acc = PeakAccumulator()
+        var frames: Int64 = 0
+        while true {
+            if job.isCancelled { return PeaksOutcome(code: "cancelled") }
+            if Date().timeIntervalSince(start) > budgetSeconds { return PeaksOutcome(code: "timeout") }
+            if fileFrames > 0 && file.framePosition >= fileFrames { break }
+            do {
+                try file.read(into: buffer, frameCount: AVAudioFrameCount(chunkFrames))
+            } catch {
+                // Some streams report no length and throw at their end: keep what was read.
+                if frames > 0 && fileFrames <= 0 { break }
+                return PeaksOutcome(code: "unreadable")
+            }
+            let got = Int(buffer.frameLength)
+            if got <= 0 { break }
+            guard let data = buffer.floatChannelData?[0] else { return PeaksOutcome(code: "unreadable") }
+            acc.add(data, frames: got, channels: ch)
+            frames += Int64(got)
+        }
+        guard let peaks = acc.finish(count: count) else { return PeaksOutcome(code: "unreadable") }
+        return PeaksOutcome(code: nil, peaks: peaks, durationMs: Int64(Double(frames) * 1000 / sr))
     }
 }
