@@ -59,19 +59,28 @@ class MrTransportTest {
         override val sampleRate: Int = 44100,
         val failAt: Int = -1,
         val gate: CountDownLatch? = null,  // read() blocks until released (a stalled decoder)
+        val claimedFrames: Int = -1,  // what the container says; the decoder gives [totalFrames]
     ) : PcmSource {
         override val channels = 2
-        override val durationUs = totalFrames * 1_000_000L / sampleRate
+        override val durationUs = (if (claimedFrames >= 0) claimedFrames else totalFrames) * 1_000_000L / sampleRate
         @Volatile var pos = 0
         @Volatile var closed = false
+
+        // The stall / the error model the decoder going wrong while it plays, not during the load's probe of
+        // the end of the audio (which ends with the seek back to the start).
+        @Volatile var playing = false
         override fun read(dst: FloatArray): Int {
-            gate?.await(10, TimeUnit.SECONDS)
-            if (failAt in 0..pos) throw java.io.IOException("boom")
-            val n = minOf(dst.size / 2, totalFrames - pos)
+            if (playing) gate?.await(10, TimeUnit.SECONDS)
+            if (playing && failAt in 0..pos) throw java.io.IOException("boom")
+            val n = minOf(dst.size / 2, totalFrames - pos).coerceAtLeast(0)
             pos += n
             return n
         }
-        override fun seekTo(us: Long) { log += "seekTo($us)"; pos = (us * sampleRate / 1_000_000L).toInt() }
+        override fun seekTo(us: Long) {
+            log += "seekTo($us)"
+            pos = (us * sampleRate / 1_000_000L).toInt()
+            if (us == 0L) playing = true
+        }
         override fun close() { closed = true; log += "close($name)" }
     }
 
@@ -111,6 +120,38 @@ class MrTransportTest {
         waitFor("end") { "end" in log }
         assertEquals(20000, nat.pushed)
         assertEquals(r.durationMs, t.durationMs)
+    }
+
+    @Test fun durationIsTheEndTheDecoderHasNotTheOverstatedContainerLength() {
+        // Xing-style: the container says 52.2 s, the decoder has 26.1 s.
+        val real = 26_122 * 44100 / 1000
+        val nat = FakeNative()
+        val t = make(nat, mapOf("a" to { FakeSource("a", real, claimedFrames = real * 2) }))
+        val r = load(t, "a")
+        assertNull(r.error)
+        assertEquals(26_122.0, r.durationMs.toDouble(), 100.0)
+        assertTrue(r.durationMs <= 26_122)  // never past the real end
+        assertEquals(r.durationMs, t.durationMs)
+        assertTrue("load(44100,${r.durationMs})" in log)
+        // The file is still played from its start, whole.
+        waitFor("start") { nat.pushed > 0 }
+        assertEquals("seekTo(0)", log.last { it.startsWith("seekTo") })
+        // An accurate length is kept as it is, and so is an understated one.
+        for (claimed in listOf(real, real - 50_000)) {
+            val t2 = make(FakeNative(), mapOf("b" to { FakeSource("b", real, claimedFrames = claimed) }))
+            assertEquals(claimed * 1000L / 44100, load(t2, "b").durationMs)
+        }
+    }
+
+    @Test fun audioEndSearchFindsTheEndWhateverTheOverstatement() {
+        for (claimed in listOf(1, 1000, 5000, 44100, 3 * 44100, 600 * 44100)) {
+            for (real in listOf(1, 999, 4096, 20000, 44100, 100 * 44100).filter { it < claimed }) {
+                val src = FakeSource("x", real, claimedFrames = claimed)
+                val end = MrTransport.audioEndMs(src, claimed * 1000L / 44100)
+                val realMs = real * 1000L / 44100
+                assertTrue("claimed $claimed real $real -> $end", end <= realMs && realMs - end <= 20)
+            }
+        }
     }
 
     @Test fun fullRingNeverBlocksAndResumesWhenSpaceFrees() {

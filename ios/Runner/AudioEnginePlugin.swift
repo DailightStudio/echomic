@@ -398,6 +398,8 @@ final class MrTransport {
 
     // Queue-confined.
     private var file: AVAudioFile?
+    private var fileURL: URL?
+    private var fileEnd: Int64 = 0  // where the audio ends (AudioChunk.endFrame), not AVAudioFile.length
     private var readBuf: AVAudioPCMBuffer?
     private var mono = [Float](repeating: 0, count: MrTransport.chunkFrames)
     private var fileRate = 0
@@ -508,12 +510,14 @@ final class MrTransport {
 
     private func doLoad(path: String, gate: Gate, done: (LoadResult) -> Void) {
         // The slow part (opening the file) runs outside the gate; the old song keeps playing meanwhile.
-        let opened: (file: AVAudioFile, buf: AVAudioPCMBuffer)?
-        if let f = try? AVAudioFile(forReading: URL(fileURLWithPath: path)),
+        let opened: (file: AVAudioFile, buf: AVAudioPCMBuffer, url: URL, end: Int64)?
+        let url = URL(fileURLWithPath: path)
+        if let f = try? AVAudioFile(forReading: url),
            f.processingFormat.sampleRate >= 1, f.processingFormat.channelCount > 0, f.length > 0,
            let buf = AVAudioPCMBuffer(pcmFormat: f.processingFormat,
-                                      frameCapacity: AVAudioFrameCount(Self.chunkFrames)) {
-            opened = (f, buf)
+                                      frameCapacity: AVAudioFrameCount(Self.chunkFrames)),
+           case let end = AudioChunk.endFrame(of: f, at: url, into: buf), end > 0 {
+            opened = (f, buf, url, end)
         } else {
             opened = nil
         }
@@ -528,22 +532,24 @@ final class MrTransport {
     }
 
     // Inside the gate.
-    private func commitLoad(_ opened: (file: AVAudioFile, buf: AVAudioPCMBuffer)?) -> LoadResult {
+    private func commitLoad(_ opened: (file: AVAudioFile, buf: AVAudioPCMBuffer, url: URL, end: Int64)?) -> LoadResult {
         closeSource()  // no push can follow from here on
         setDuration(0)
-        guard let (f, buf) = opened else {
+        guard let (f, buf, url, end) = opened else {
             mr_unload(mr)  // the old song is gone; do not leave it loaded without a producer
             return LoadResult(error: "unreadable")
         }
         let rate = Int(f.processingFormat.sampleRate.rounded())
         let freeBefore = Int(mr_free_frames(mr))
-        let rc = mr_load(mr, Int32(rate), f.length)
+        let rc = mr_load(mr, Int32(rate), end)
         if rc != 0 {
             mr_unload(mr)
             return LoadResult(error: rc == 1 ? "unsupportedRate" : "unreadable")
         }
         armGuard(freeBefore: freeBefore)
         file = f
+        fileURL = url
+        fileEnd = end
         readBuf = buf
         fileRate = rate
         eof = false
@@ -551,7 +557,7 @@ final class MrTransport {
         pendOff = 0
         pendFrames = 0
         pushStalls = 0
-        let dur = f.length * 1000 / Int64(rate)
+        let dur = end * 1000 / Int64(rate)
         setDuration(dur)
         return LoadResult(error: nil, durationMs: dur, sampleRate: rate,
                           channels: Int(f.processingFormat.channelCount))
@@ -559,8 +565,7 @@ final class MrTransport {
 
     private func doSeek(_ ms: Int64) {
         guard let f = file else { return }
-        let total = f.length
-        let target = min(max(ms, 0) * Int64(fileRate) / 1000, total)
+        let target = min(max(ms, 0) * Int64(fileRate) / 1000, fileEnd)
         f.framePosition = target
         let freeBefore = Int(mr_free_frames(mr))
         mr_begin_seek(mr, target)
@@ -573,11 +578,17 @@ final class MrTransport {
 
     /// Decodes up to one chunk into `mono` (channels averaged); 0 = end of file.
     private func decodeChunk() throws -> Int {
-        guard let f = file, let buf = readBuf else { return 0 }
-        if f.framePosition >= f.length { return 0 }
-        try f.read(into: buf, frameCount: AVAudioFrameCount(Self.chunkFrames))
-        let n = min(Int(buf.frameLength), Self.chunkFrames)
-        if n == 0 { return 0 }
+        guard let f = file, let buf = readBuf, let url = fileURL else { return 0 }
+        let pos = f.framePosition
+        if pos >= fileEnd { return 0 }
+        // The end of an MP3 whose length is overstated THROWS on read: asked again, it is `end` (see AudioChunk).
+        switch AudioChunk.next(of: f, at: url, into: buf, frames: Self.chunkFrames) {
+        case .end: return 0
+        case .failed: throw NSError(domain: "mr", code: 2)
+        case .frames: break
+        }
+        let n = min(Int(buf.frameLength), Self.chunkFrames, Int(fileEnd - pos))
+        if n <= 0 { return 0 }
         guard let data = buf.floatChannelData else { throw NSError(domain: "mr", code: 1) }
         let ch = Int(buf.format.channelCount)
         let inv = 1.0 / Float(ch)
@@ -635,6 +646,7 @@ final class MrTransport {
 
     private func closeSource() {
         file = nil
+        fileURL = nil
         readBuf = nil
         eof = false
         pendOff = 0
@@ -1080,8 +1092,12 @@ final class MrImportPlugin: NSObject {
     private static func probe(_ url: URL) -> Int? {
         guard let f = try? AVAudioFile(forReading: url) else { return nil }
         let rate = f.processingFormat.sampleRate
-        guard rate > 0, f.length > 0 else { return nil }
-        return Int(Double(f.length) / rate * 1000)
+        // Where the audio ends, not the container's length (see AudioChunk).
+        guard rate > 0, f.length > 0,
+              let buf = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: 4096) else { return nil }
+        let end = AudioChunk.endFrame(of: f, at: url, into: buf)
+        guard end > 0 else { return nil }
+        return Int(Double(end) / rate * 1000)
     }
 
     private func isMedia(_ f: URL) -> Bool {
@@ -1443,10 +1459,15 @@ final class FileEchoPlugin: NSObject {
         }) else { return Outcome(code: "write_failed") }
         sink = handle
 
-        let total = fileFrames > 0 ? max(min(capFrames, fileFrames), 1) : capFrames
-        // The cap cuts the input (not a natural end of the file): fade its last frames out.
-        let capCuts = fileFrames <= 0 || fileFrames > capFrames
-        let fadeFrames = capCuts ? Int(min(capFrames, Int64(sr) * Int64(Self.capFadeMs) / 1000)) : 0
+        // The container length only sizes the progress: decoded audio can be longer or shorter than it says.
+        var total = fileFrames > 0 ? max(min(capFrames, fileFrames), 1) : capFrames
+        // The last `fadeFrames` before the cap are held back, not fed: only once the cap is reached and the
+        // decoder still has audio after it is it known that the cap CUTS the input and they must fade.
+        let fadeFrames = Int(min(capFrames, Int64(sr) * Int64(Self.capFadeMs) / 1000))
+        let holdFrom = capFrames - Int64(fadeFrames)
+        let tail = UnsafeMutablePointer<Float>.allocate(capacity: max(fadeFrames * outCh, 1))
+        defer { tail.deallocate() }
+        var tailN = 0
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(Self.chunkFrames)) else {
             return Outcome(code: "unreadable")
         }
@@ -1456,7 +1477,6 @@ final class FileEchoPlugin: NSObject {
         var lastPct = -1
         while fed < capFrames {
             if job.isCancelled { return Outcome(code: "cancelled") }
-            if fileFrames > 0 && file.framePosition >= fileFrames { break }
             // `fileFrames` is not where the audio ends (see AudioChunk): only a failed read is an error.
             let got: Int
             switch AudioChunk.next(of: file, at: url, into: buffer, frames: Self.chunkFrames) {
@@ -1478,11 +1498,18 @@ final class FileEchoPlugin: NSObject {
                 }
                 chunk = mono
             }
-            Self.fadeOutBeforeCap(chunk, frames: n, channels: outCh, start: fed, cap: capFrames, fade: fadeFrames)
-            if !ofx_feed(handle, chunk, Int32(n)) { return writeFailure([destDir, tmp.deletingLastPathComponent()]) }
+            let now = Int(min(max(holdFrom - fed, 0), Int64(n)))
+            if now > 0 && !ofx_feed(handle, chunk, Int32(now)) {
+                return writeFailure([destDir, tmp.deletingLastPathComponent()])
+            }
+            if n > now {
+                memcpy(tail + tailN * outCh, chunk + now * outCh, (n - now) * outCh * MemoryLayout<Float>.size)
+                tailN += n - now
+            }
             fed += Int64(n)
+            if fed > total { total = capFrames }  // the container length was short: the cap is all that is known
             let pct = Int(min(Double(fed) / Double(total), 1.0) * 99)
-            if pct != lastPct {
+            if pct > lastPct {
                 lastPct = pct
                 let p = Double(pct) / 100
                 DispatchQueue.main.async { [self] in
@@ -1492,6 +1519,23 @@ final class FileEchoPlugin: NSObject {
         }
         if fed == 0 { return Outcome(code: "unreadable") }
         if job.isCancelled { return Outcome(code: "cancelled") }
+        if tailN > 0 {
+            // Audio after the cap (or a lookahead that failed) = the cap cuts the input: fade. Otherwise the file
+            // ended by itself at or before the cap and its end stays as it is.
+            var cut = false
+            if fed >= capFrames {
+                if case .end = AudioChunk.next(of: file, at: url, into: buffer, frames: Self.chunkFrames) {
+                    cut = false
+                } else {
+                    cut = true
+                }
+            }
+            if cut {
+                Self.fadeOutBeforeCap(tail, frames: tailN, channels: outCh, start: holdFrom, cap: capFrames,
+                                      fade: fadeFrames)
+            }
+            if !ofx_feed(handle, tail, Int32(tailN)) { return writeFailure([destDir, tmp.deletingLastPathComponent()]) }
+        }
         if !ofx_finish(handle) { return writeFailure([destDir, tmp.deletingLastPathComponent()]) }
         if job.isCancelled { return Outcome(code: "cancelled") }
 
@@ -1718,6 +1762,39 @@ enum AudioChunk {
             }
             return buffer.frameLength > 0 ? .failed : .end
         }
+    }
+
+    /// Where the audio of `file` really ends, in frames, never above `file.length`; the position is left at 0.
+    /// One read one chunk before `length` that still gives frames confirms it. Nothing there means `length` is too
+    /// long (the Xing case above): a bisection finds the last position that decodes, to 20 ms and never past the
+    /// real end. A read that fails for another reason gives back `length` (the answer before this existed).
+    /// `buffer` is the caller's chunk buffer (its capacity is the chunk).
+    static func endFrame(of file: AVAudioFile, at url: URL, into buffer: AVAudioPCMBuffer) -> Int64 {
+        let length = file.length
+        let chunk = Int(buffer.frameCapacity)
+        defer { file.framePosition = 0 }
+        func read(at position: Int64) -> AudioChunk {
+            file.framePosition = position
+            return next(of: file, at: url, into: buffer, frames: chunk)
+        }
+        let probe = max(0, length - Int64(chunk))
+        switch read(at: probe) {
+        case .frames(let n): return min(length, probe + Int64(n))
+        case .failed: return length
+        case .end: break
+        }
+        let resolution = Int64(max(1, file.processingFormat.sampleRate / 50))
+        var lo: Int64 = 0  // decodes (or is the start)
+        var hi = probe  // nothing here
+        while hi - lo > resolution {
+            let mid = lo + (hi - lo) / 2
+            switch read(at: mid) {
+            case .end: hi = mid
+            case .failed: return length
+            case .frames(let n): lo = min(mid + Int64(n), hi)
+            }
+        }
+        return lo
     }
 }
 

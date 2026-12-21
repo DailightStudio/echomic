@@ -80,9 +80,9 @@ Future<_Session> _render(File input, {int maxSeconds = kFileEchoFreeSeconds}) as
   return s;
 }
 
-/// An MP3 of [frames] silent frames (26.1 ms each) whose Xing header claims twice as many: the container's
-/// length is an estimate above what the decoder gives, as it can be for VBR files.
-File _writeOverstatedMp3(String path, {int frames = 1000}) {
+/// An MP3 of [frames] silent frames (26.1 ms each) whose Xing header claims [claimed] (default twice as many): the
+/// container's length is an estimate that differs from what the decoder gives, as it can be for VBR files.
+File _writeOverstatedMp3(String path, {int frames = 1000, int? claimed}) {
   // MPEG1 Layer III, 128 kbps, 44.1 kHz, mono, no padding: 417 bytes, all zero = a silent frame
   final frame = Uint8List(417)..setAll(0, [0xFF, 0xFB, 0x90, 0xC4]);
   final head = Uint8List.fromList(frame);
@@ -91,7 +91,7 @@ File _writeOverstatedMp3(String path, {int frames = 1000}) {
     tag.setUint8(i, 'Xing'.codeUnitAt(i));
   }
   tag.setUint32(4, 3); // frames + bytes follow
-  tag.setUint32(8, frames * 2);
+  tag.setUint32(8, claimed ?? frames * 2);
   tag.setUint32(12, (frames + 1) * frame.length);
   return File(path)
     ..writeAsBytesSync([
@@ -234,6 +234,24 @@ void main() {
       // the 26.1 s it holds (plus at most the tail), not the 52.2 s of its header
       expect(w.seconds, inInclusiveRange(26.0, 35.0));
       expect(w.sizeConsistent, isTrue);
+    }, timeout: _long);
+
+    // Container 58 s, decoder 66 s, cap 60 s (and the reverse, 62 s / 58 s): the cap and the progress follow what
+    // is decoded. (The fixture is silent: the fade at the cut is covered by the JVM tests of the shared rule.)
+    test('an MP3 whose header disagrees with its audio renders to the cap or its end, progress never back', () async {
+      for (final c in const [(2529, 2220, 59.9, 68.2), (2220, 2373, 57.9, 66.2)]) {
+        final f = _writeOverstatedMp3('${_tmp.path}/len_${c.$1}_${c.$2}.mp3', frames: c.$1, claimed: c.$2);
+        cleanup.add(f.path);
+        final s = await _render(f, maxSeconds: 60);
+        final end = await s.terminal;
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        await s.close();
+        expect(end.type, 'done', reason: 'terminal event: ${end.type} ${end.code}');
+        final w = parseWav(end.path!);
+        print('RESULT len ${c.$1}/${c.$2}: out=${w.seconds.toStringAsFixed(3)}s progress=${s.progress.length}');
+        expect(w.seconds, inInclusiveRange(c.$3, c.$4));
+        expect(s.progress, orderedEquals([...s.progress]..sort()));
+      }
     }, timeout: _long);
 
     test('refusals and unreadable inputs map to the codes Dart expects', () async {
@@ -671,6 +689,18 @@ void main() {
       expect(r['complete'], isTrue);
       expect(again['cached'], isTrue);
       expect(again['durationMs'], r['durationMs']);
+    }, timeout: _long);
+
+    // The card showed the container's 52.2 s: the playhead never reached its end and a seek went past the audio.
+    test('an MP3 whose header overstates its length loads with the duration it holds', () async {
+      _mrDir.createSync(recursive: true);
+      final f = _writeOverstatedMp3('${_mrDir.path}/mr_xing.mp3');
+      files.add(f);
+      final loaded = await MrPlayer.instance.load(f.path);
+      print('RESULT mr xing: ${loaded.error ?? loaded.durationMs}');
+      await MrPlayer.instance.unload();
+      expect(loaded.error, isNull);
+      expect((loaded.durationMs ?? 0) - 26122, inInclusiveRange(-100, 100));
     }, timeout: _long);
 
     test('a float WAV with inf and NaN samples gives finite peaks, no crash', () async {

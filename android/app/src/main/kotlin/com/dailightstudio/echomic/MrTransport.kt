@@ -286,7 +286,20 @@ class MrTransport(
             cmd.done(LoadResult("unreadable"))
             return
         }
-        val dur = if (src.durationUs > 0) src.durationUs / 1000 else cmd.hintMs
+        var dur = if (src.durationUs > 0) src.durationUs / 1000 else cmd.hintMs
+        if (src.durationUs > 0) {
+            // The container length is an estimate (an MP3 whose Xing header overstates it): the card and the
+            // seek range take the end the decoder really has.
+            try {
+                dur = audioEndMs(src, dur)
+                src.seekTo(0)
+            } catch (e: Exception) {
+                src.close()
+                n.unload()
+                cmd.done(LoadResult("unreadable"))
+                return
+            }
+        }
         val freeBefore = n.freeFrames()
         val rc = if (dur > 0) n.load(src.sampleRate, dur) else 2
         if (rc != 0) {
@@ -379,6 +392,43 @@ class MrTransport(
 
     companion object {
         const val CHUNK_FRAMES = 4096
+
+        /** Resolution of [audioEndMs]'s search. */
+        private const val END_RESOLUTION_MS = 20L
+
+        /**
+         * Where the audio of [src] really ends, given that the container says [claimedMs]: never above it. A
+         * seek to one chunk before the claimed end that still yields a full chunk confirms it (one seek); no
+         * audio there means the claim is too long, and a bisection finds the last position that decodes (to
+         * [END_RESOLUTION_MS], never past the true end). A read that throws is the caller's to handle.
+         * Leaves the decoder at an arbitrary position: seek it afterwards.
+         */
+        internal fun audioEndMs(src: PcmSource, claimedMs: Long): Long {
+            val rate = src.sampleRate
+            if (rate <= 0 || claimedMs <= 0) return claimedMs
+            val buf = FloatArray(CHUNK_FRAMES * src.channels)
+            fun ms(frames: Int) = frames * 1000L / rate
+            // Frames decoded at [at] (0 = nothing there).
+            fun readAt(at: Long): Int {
+                src.seekTo(at * 1000)
+                return src.read(buf)
+            }
+            val probe = maxOf(0L, claimedMs - ms(CHUNK_FRAMES))
+            val first = readAt(probe)
+            if (first > 0) return minOf(claimedMs, probe + ms(first))
+            var lo = 0L  // decodes (or is the start)
+            var hi = probe  // nothing here
+            while (hi - lo > END_RESOLUTION_MS) {
+                val mid = lo + (hi - lo) / 2
+                val got = readAt(mid)
+                when {
+                    got == 0 -> hi = mid
+                    got < CHUNK_FRAMES -> return mid + ms(got)
+                    else -> lo = minOf(mid + ms(got), hi)
+                }
+            }
+            return lo
+        }
         internal const val STATE_PLAYING = 2
 
         /**

@@ -27,10 +27,12 @@ class FileEchoRenderTest {
         override val channels: Int = 2,
         val failAfterFrames: Int = -1,
         val reportDuration: Boolean = true,
+        val claimedFrames: Int = -1,  // what the container says; the decoder gives [totalFrames]
         val onRead: () -> Unit = {},
         val sample: (Int) -> Float = { 0.5f },
     ) : PcmSource {
-        override val durationUs = if (reportDuration) totalFrames * 1_000_000L / sampleRate else 0L
+        override val durationUs =
+            if (reportDuration) (if (claimedFrames >= 0) claimedFrames else totalFrames) * 1_000_000L / sampleRate else 0L
         var given = 0
         var closed = false
         override fun read(dst: FloatArray): Int {
@@ -291,6 +293,37 @@ class FileEchoRenderTest {
         sinks.clear()
         run(FakeSource(16_000, channels = 1), maxSeconds = 2, sinks = sinks)  // ends exactly at the cap
         assertEquals(0.5f, sinks[0].fed.last(), 0f)
+    }
+
+    @Test fun capFadesWhenTheContainerUnderstatesTheLength() {
+        // Metadata 58 s, decoded 66 s, cap 60 s: the old decision (metadata < cap = natural end) cut without a fade.
+        val sinks = mutableListOf<FakeSink>()
+        val p = mutableListOf<Double>()
+        val src = FakeSource(66 * 8000, channels = 1, claimedFrames = 58 * 8000, sample = { 1f })
+        assertEquals("done", run(src, maxSeconds = 60, sinks = sinks, progress = p).code)
+        val fed = sinks[0].fed
+        assertEquals(60 * 8000, fed.size)
+        assertEquals(1f, fed[60 * 8000 - 241], 0f)
+        assertEquals(1f / 241, fed.last(), 1e-6f)
+        for (i in 60 * 8000 - 240 until fed.size) assertTrue(fed[i] < fed[i - 1])
+        // Progress follows the decoded position: never back, never a jump to the end before the cap is reached.
+        assertEquals(p.sorted(), p)
+        assertEquals(0.99, p.last(), 1e-9)
+        assertTrue(p.zipWithNext { a, b -> b - a }.all { it <= 0.011 })
+    }
+
+    @Test fun naturalEndBeforeTheCapStaysUnfadedWhenTheContainerOverstatesTheLength() {
+        // Metadata 62 s, decoded 58 s, cap 60 s: the file ends by itself.
+        val sinks = mutableListOf<FakeSink>()
+        val src = FakeSource(58 * 8000, channels = 1, claimedFrames = 62 * 8000)
+        assertEquals("done", run(src, maxSeconds = 60, sinks = sinks).code)
+        assertEquals(58 * 8000L, sinks[0].frames)
+        assertEquals(0.5f, sinks[0].fed.last(), 0f)
+        // Ends within the fade window before the cap: still a natural end.
+        sinks.clear()
+        run(FakeSource(60 * 8000 - 100, channels = 1, claimedFrames = 70 * 8000), maxSeconds = 60, sinks = sinks)
+        assertEquals(0.5f, sinks[0].fed.last(), 0f)
+        assertEquals(60 * 8000L - 100, sinks[0].frames)
     }
 
     @Test fun capFadeIsTheSameWhateverTheChunking() {

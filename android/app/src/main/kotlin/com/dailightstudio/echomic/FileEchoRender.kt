@@ -164,10 +164,15 @@ internal object FileEchoRender {
             sink = openSink(tmp, sr, outCh) ?: return FileEchoOutcome("write_failed")
 
             val capFrames = capSeconds.toLong() * sr
-            val total = if (dur > 0) minOf(capFrames, dur * sr / 1_000_000L).coerceAtLeast(1L) else capFrames
-            // The cap cuts the input (not a natural end of the file) -> fade the last frames out.
-            val capCuts = dur <= 0 || dur * sr / 1_000_000L > capFrames
-            val fadeFrames = if (capCuts) minOf(capFrames, sr.toLong() * CAP_FADE_MS / 1000).toInt() else 0
+            // The container length (`dur`) is an estimate: decoded audio can be longer or shorter. It only sizes
+            // the progress; whether the cap CUTS the input is decided on the frames actually decoded (below).
+            var total = if (dur > 0) minOf(capFrames, dur * sr / 1_000_000L).coerceAtLeast(1L) else capFrames
+            val fadeFrames = minOf(capFrames, sr.toLong() * CAP_FADE_MS / 1000).toInt()
+            val holdFrom = capFrames - fadeFrames
+            // The last [fadeFrames] frames before the cap are held back, not fed: only once the cap is reached
+            // and the decoder still has audio after it is it known that the cap is a cut and they must fade.
+            val tail = FloatArray(fadeFrames * outCh)
+            var tailN = 0
             val inBuf = FloatArray(CHUNK_FRAMES * srcCh)
             val mono = if (srcCh > 2) FloatArray(CHUNK_FRAMES) else null
             var fed = 0L
@@ -187,17 +192,29 @@ internal object FileEchoRender {
                 } else {
                     inBuf
                 }
-                fadeOutBeforeCap(chunk, n, outCh, fed, capFrames, fadeFrames)
-                if (!sink.feed(chunk, n)) return writeFailure(diskFull)
+                val now = (holdFrom - fed).coerceIn(0L, n.toLong()).toInt()
+                if (now > 0 && !sink.feed(chunk, now)) return writeFailure(diskFull)
+                if (n > now) {
+                    System.arraycopy(chunk, now * outCh, tail, tailN * outCh, (n - now) * outCh)
+                    tailN += n - now
+                }
                 fed += n
+                if (fed > total) total = capFrames  // the container length was short: the cap is all that is known
                 val pct = (minOf(fed.toDouble() / total, 1.0) * 99).toInt()
-                if (pct != lastPct) {
+                if (pct > lastPct) {
                     lastPct = pct
                     onProgress(pct / 100.0)
                 }
             }
             if (fed == 0L) return FileEchoOutcome("unreadable")
             if (isCancelled()) return FileEchoOutcome("cancelled")
+            if (tailN > 0) {
+                // Audio after the cap (or a lookahead that failed) = the cap cuts the input: fade. Otherwise the
+                // file ended by itself at or before the cap and its end stays as it is.
+                val cut = fed >= capFrames && try { source.read(inBuf) > 0 } catch (e: Exception) { true }
+                if (cut) fadeOutBeforeCap(tail, tailN, outCh, holdFrom, capFrames, fadeFrames)
+                if (!sink.feed(tail, tailN)) return writeFailure(diskFull)
+            }
             if (!sink.finish()) return writeFailure(diskFull)
             if (isCancelled()) return FileEchoOutcome("cancelled")
             val dest = try {
