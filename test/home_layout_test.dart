@@ -461,8 +461,7 @@ void main() {
       ]);
       expect(find.text('녹음 일부 저장됨 · 1:23'), findsOneWidget);
       expect(find.text('저장 공간이 부족해 중단됐어요'), findsOneWidget);
-      expect(find.text(recordingFailedMessage('no_space', kept: true)),
-          findsOneWidget);
+      expect(find.byType(SnackBar), findsNothing, reason: 'the card says it');
       expect(f.existsSync(), isTrue);
     });
 
@@ -493,11 +492,10 @@ void main() {
           {'reason': 'low_space', 'duration_s': 83, 'mr': 0});
       expect(logs.containsKey('save_fail'), isFalse, reason: 'not a failure');
       expect(find.text('녹음 저장됨 · 1:23'), findsOneWidget);
-      expect(find.text(kLowSpaceMessage), findsNWidgets(2),
-          reason: 'snackbar and the saved card');
-      expect(find.text('저장 공간이 부족해 여기까지 저장했어요'), findsNWidgets(2));
-      expect(find.text(recordingFailedMessage('no_space', kept: true)),
-          findsNothing);
+      expect(find.text(kLowSpaceMessage), findsOneWidget,
+          reason: 'the saved card, no snackbar');
+      expect(find.text('저장 공간이 부족해 여기까지 저장했어요'), findsOneWidget);
+      expect(find.byType(SnackBar), findsNothing);
       expect(f.existsSync(), isTrue);
       await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 50)));
@@ -522,8 +520,7 @@ void main() {
         {'source': 'record', 'reason': 'other'}
       ]);
       expect(find.byKey(const Key('savedCard')), findsNothing);
-      expect(find.text(recordingFailedMessage('error', kept: false)),
-          findsOneWidget);
+      expect(find.text(recordingLostMessage('error')), findsOneWidget);
       expect(f.existsSync(), isFalse);
     });
 

@@ -24,6 +24,7 @@ const _wakelock =
     'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle';
 
 const _page = Key('homePage');
+const _settings = Key('homeScroll');
 const _deck = Key('controlDeck');
 const _pill = Key('micLivePill');
 
@@ -146,12 +147,12 @@ void main() {
     await settle(tester);
   }
 
-  Future<void> saveTake(WidgetTester tester) async {
+  Future<void> saveTake(WidgetTester tester, {String reason = 'user'}) async {
     await emit(tester, {'type': 'record', 'recording': true});
     await emit(tester, {
       'type': 'record',
       'recording': false,
-      'reason': 'user',
+      'reason': reason,
       'path': '/tmp/a.wav',
       'durationMs': 83000
     });
@@ -278,8 +279,7 @@ void main() {
     ].join('\n');
   }
 
-  /// Chrome that scrolls with the page is never drawn above the cap, but for
-  /// the chrome a saved take's card unpinned (round 8, [drawn]).
+  /// Chrome that scrolls with the page is never drawn above the cap.
   void expectCapped(WidgetTester tester, String when) {
     if (pinned(tester)) return;
     for (final key in parts) {
@@ -290,9 +290,9 @@ void main() {
     }
   }
 
-  /// What a saved take's card leaves alone when it unpins the chrome: the text
-  /// scale of what is above the buttons, and where the sliders and the buttons
-  /// are on screen.
+  /// What a saved take's card leaves alone where there is room for it: the
+  /// text scale of what is above the buttons, and where the sliders and the
+  /// buttons are on screen.
   String drawn(WidgetTester tester) => [
         for (final key in ['liveStage', 'pinnedMix'])
           '$key at ${textScale(tester, find.byKey(Key(key))).toStringAsFixed(2)}x '
@@ -430,15 +430,16 @@ void main() {
       });
     }
 
-    // (window, bars, the text scales past the cap at which the card unpins
-    // chrome that was pinned at the system scale). Round 9: also where a
-    // smaller plan would have pinned it with the card (411x914).
+    // (window, bars, the text scales past the cap at which chrome that was
+    // pinned at the system scale is drawn at it with the card too). Round 10:
+    // the card does not unpin the chrome in any of these, and where the plan
+    // there was has no room for it a smaller one draws both.
     const sizes = [
       (Size(360, 640), 24.0, 48.0, <double>[]),
       (Size(360, 720), 24.0, 48.0, <double>[]),
-      (Size(360, 800), 24.0, 48.0, [1.4, 2.0]),
-      (Size(375, 667), 20.0, 0.0, [1.4, 2.0]),
-      (Size(411, 914), 24.0, 48.0, [2.0, 3.1]),
+      (Size(360, 800), 24.0, 48.0, [1.4]),
+      (Size(375, 667), 20.0, 0.0, [1.4]),
+      (Size(411, 914), 24.0, 48.0, [1.4, 2.0]),
     ];
     for (final (size, top, bottom, kept) in sizes) {
       testWidgets(
@@ -451,20 +452,29 @@ void main() {
           await pumpHome(tester);
           await start(tester);
           final bare = pinned(tester) ? drawn(tester) : null;
+          final from = textScale(tester, find.byKey(const Key('pinnedMix')));
+          final room = tester.getSize(find.byKey(_settings)).height;
           await saveTake(tester);
-          if (bare != null && !pinned(tester)) {
-            // Round 8: the card unpinned the chrome. It is drawn as it was
-            // pinned, at the system scale too, and nothing moves.
-            expect(drawn(tester), bare, reason: 'at ${scale}x');
-            final mix = textScale(tester, find.byKey(const Key('pinnedMix')));
-            expect(textScale(tester, find.byKey(const Key('savedCard'))), mix,
-                reason: 'at ${scale}x');
-            if (mix > kPinnedTextScaleMax) {
-              expect(mix, scale);
-              past.add(scale);
+          expectCapped(tester, 'at ${scale}x');
+          final mix = textScale(tester, find.byKey(const Key('pinnedMix')));
+          expect(textScale(tester, find.byKey(const Key('savedCard'))), mix,
+              reason: 'at ${scale}x');
+          if (bare != null) {
+            expect(pinned(tester), isTrue, reason: 'at ${scale}x');
+            if (mix == from) {
+              // Round 8: drawn as it was, at the system scale too, and
+              // nothing moves. The settings made the room.
+              expect(drawn(tester), bare, reason: 'at ${scale}x');
+              expect(tester.getSize(find.byKey(const Key('savedCard'))).height,
+                  lessThanOrEqualTo(room),
+                  reason: 'at ${scale}x');
+              if (mix > kPinnedTextScaleMax) {
+                expect(mix, scale);
+                past.add(scale);
+              }
+            } else {
+              expect(mix, lessThan(from), reason: 'at ${scale}x');
             }
-          } else {
-            expectCapped(tester, 'at ${scale}x');
           }
           final during = chrome(tester);
           await relaunch(tester);
@@ -491,7 +501,9 @@ void main() {
 
   // D, E, F: the status-bar tap (iOS) on the unpinned page.
   group('a status-bar tap', () {
-    // 375x435: idle is pinned, idle with a saved take is not.
+    // 375x435: idle is pinned, idle with a take the free limit cut is not
+    // (round 10: its card is taller than the settings' 149 dp. The plain
+    // card is not, and stays pinned).
     // 375x400: idle is not pinned.
     void openShort(WidgetTester tester, double height) =>
         window(tester, Size(375, height), 1.0, top: 20, bottom: 0);
@@ -515,8 +527,9 @@ void main() {
         (tester) async {
       openShort(tester, 435);
       await pumpHome(tester);
+      expect(pinned(tester), isTrue);
       await start(tester);
-      await saveTake(tester);
+      await saveTake(tester, reason: 'mr_free_cap');
       await stop(tester);
       expect(pinned(tester), isFalse);
       tester.simulateStatusBarTap();
@@ -546,10 +559,12 @@ void main() {
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
     // The round 7 sequence: 375x667 with a saved take, a tap, and the session
-    // over 60 ms later. Start was up to 510 dp away for 1.3 s.
+    // over 60 ms later. Start was up to 510 dp away for 1.3 s. (Round 10: that
+    // window stays pinned with the card. 375x560 is too short for the live
+    // chrome and pins the idle one.)
     testWidgets('a session that ends just after it leaves Start in place',
         (tester) async {
-      window(tester, const Size(375, 667), 1.0, top: 20, bottom: 0);
+      window(tester, const Size(375, 560), 1.0, top: 20, bottom: 0);
       await pumpHome(tester);
       await start(tester);
       await saveTake(tester);

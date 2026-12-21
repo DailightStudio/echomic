@@ -24,6 +24,7 @@ const _wakelock =
     'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle';
 
 const _page = Key('homePage');
+const _settings = Key('homeScroll');
 const _deck = Key('controlDeck');
 const _pill = Key('micLivePill');
 
@@ -484,7 +485,11 @@ void main() {
   // 4: past 1.3x, chrome that a saved take's card unpinned was redrawn at the
   // cap: the text of the card and of the sliders shrank as the card came. It
   // is drawn as it was pinned, the system text size included.
-  group('a saved take that unpins the chrome leaves it as it was drawn', () {
+  // Round 10: and it is not unpinned. The card takes its height from the
+  // settings; only where the plan there was has no room for it does a smaller
+  // one draw the chrome, pinned too, the buttons where they were.
+  group('a saved take leaves the chrome pinned, as it was drawn if it fits',
+      () {
     /// The deck's sliders and buttons, on screen.
     String deck(WidgetTester tester) => [
           'deck ${tester.getRect(find.byKey(_deck))}',
@@ -510,19 +515,33 @@ void main() {
             expect(textScale(tester, find.byKey(Key(key))), scale, reason: key);
           }
           final before = deck(tester);
-          final stage = tester.getSize(find.byKey(const Key('liveStage')));
+          final stage = tester.getRect(find.byKey(const Key('liveStage')));
+          final stop = tester.getRect(startStop());
+          final room = tester.getSize(find.byKey(_settings)).height;
 
           await saveTake(tester);
-          expect(pinned(tester), isFalse);
+          expect(pinned(tester), isTrue);
+          final now = textScale(tester, find.byKey(const Key('pinnedMix')));
           for (final key in ['liveStage', 'savedCard', 'pinnedMix']) {
-            expect(textScale(tester, find.byKey(Key(key))), scale, reason: key);
+            expect(textScale(tester, find.byKey(Key(key))), now, reason: key);
           }
-          expect(deck(tester), before);
-          expect(tester.getSize(find.byKey(const Key('liveStage'))), stage);
-          expectDiscVisible(tester, 'with the card');
-          // The card is whole on the page, and can be closed.
           final page = tester.getRect(find.byKey(_page));
           final card = tester.getRect(find.byKey(const Key('savedCard')));
+          if (now == scale) {
+            // Room for the card (at 1.4x): only the settings gave way.
+            expect(card.height, lessThanOrEqualTo(room));
+            expect(deck(tester), before);
+            expect(tester.getRect(find.byKey(const Key('liveStage'))), stage);
+          } else {
+            expect(now, lessThan(scale));
+          }
+          expect(now == scale, scale == 1.4);
+          expect(tester.getRect(startStop()), stop);
+          expectDiscVisible(tester, 'with the card');
+          // The live card is on screen, the saved take whole, and it can be
+          // closed.
+          expect(
+              tester.getRect(find.byKey(const Key('liveStage'))).top, page.top);
           expect(card.top, greaterThanOrEqualTo(page.top));
           expect(card.bottom, lessThanOrEqualTo(page.bottom));
           await tester.tap(find.byTooltip('닫기'));

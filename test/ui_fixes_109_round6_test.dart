@@ -506,10 +506,14 @@ void main() {
       expect(caught(tester), isEmpty);
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
+    // Round 10: a saved take no longer unpins the iPhone SE's chrome
+    // (375x667). 375x540 is too short for the live chrome, with or without.
     testWidgets('leaves the unpinned page alone during a session',
         (tester) async {
       for (final short in [false, true]) {
-        short ? openShort(tester) : open(tester, 'iPhone SE 375x667', 1.0);
+        short
+            ? openShort(tester)
+            : window(tester, const Size(375, 540), 1.0, top: 20, bottom: 0);
         await pumpHome(tester);
         await start(tester);
         await saveTake(tester);

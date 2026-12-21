@@ -27,6 +27,7 @@ const _wakelock =
     'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle';
 
 const _page = Key('homePage');
+const _settings = Key('homeScroll');
 const _deck = Key('controlDeck');
 const _pill = Key('micLivePill');
 
@@ -347,48 +348,75 @@ void main() {
     }
   }
 
-  /// The card on screen follows the rule. [from] is the text scale of the
-  /// plan that drew the chrome without the card and [deck] the deck's height
-  /// then. Returns whether the card is whole.
+  /// The card on screen follows the rule (round 10: pinned chrome is not
+  /// given up for a card). [from] is the text scale of the plan that drew the
+  /// chrome without the card and [room] the height the settings had then,
+  /// null where that chrome was not pinned. Returns whether the card is whole.
   ///
   /// - It is not drawn by a larger plan than that one.
-  /// - Where it fits whole above the deck by that plan, it is drawn by it.
-  /// - It is whole on the page at rest, top included, and its buttons can be
-  ///   tapped, but where it cannot be by any plan: then it is drawn by the
-  ///   most compact one and scrolls.
+  /// - Where it fits in the settings' room by that plan (all of the room:
+  ///   they have it back when the card is closed), it is drawn by it, pinned.
+  /// - Else by the first smaller plan it fits in, pinned too.
+  /// - Pinned, it is whole on the page, its buttons can be tapped, and the
+  ///   live card above it is on screen.
+  /// - Only where no plan pins the chrome with it does it scroll, drawn by
+  ///   the most compact one. What is cut of it then is what the card and the
+  ///   deck are taller than the page: under 80 dp, in windows up to 540 dp.
   bool expectCard(WidgetTester tester, String when,
       {required double width,
       required bool live,
       required double from,
-      required double deck}) {
+      required double? room}) {
     final page = tester.getRect(find.byKey(_page));
     final rect = tester.getRect(find.byKey(card));
     final at = textScale(tester, find.byKey(card));
+    final isPinned = pinned(tester);
     expect(position(tester, _page).pixels, 0, reason: when);
     expect(at, lessThanOrEqualTo(from), reason: when);
     if (live) expect(textScale(tester, find.byKey(mix)), at, reason: when);
-    final fits =
-        cardHeights[(width, (from * 100).round(), live)]! + deck <= page.height;
-    if (fits) expect(at, from, reason: 'the card fits at ${from}x $when');
+    bool fits(double scale) =>
+        room != null &&
+        cardHeights[(width, (scale * 100).round(), live)]! <= room;
+    if (fits(from)) {
+      expect(at, from, reason: 'the card fits at ${from}x $when');
+      expect(isPinned, isTrue, reason: 'the card fits at ${from}x $when');
+    }
+    // Chrome that is not pinned without the card is not pinned with it.
+    if (room == null) expect(isPinned, isFalse, reason: when);
     if (!live) {
       // Idle the deck is the same by every plan, so the plan is known
-      // outright: the first, from that one, that shows the card whole.
-      final first = {from, min(from, kPinnedTextScaleMax), 1.0}.firstWhere(
-          (scale) =>
-              cardHeights[(width, (scale * 100).round(), false)]! + deck <=
-              page.height,
-          orElse: () => 1.0);
-      expect(at, first, reason: when);
+      // outright: the first, from that one, with room for the card.
+      final first =
+          {from, min(from, kPinnedTextScaleMax), 1.0}.where(fits).firstOrNull;
+      expect(at, first ?? 1.0, reason: when);
+      expect(isPinned, first != null, reason: when);
     }
     final whole = rect.top >= page.top && rect.bottom <= page.bottom;
-    if (!whole) {
+    // The chrome as it is drawn: the live card, the saved take and the deck.
+    final deck = tester.getSize(find.byKey(_deck)).height;
+    final chrome = (live ? tester.getSize(find.byKey(stage)).height : 0) +
+        rect.height +
+        deck;
+    if (isPinned) {
+      expect(whole, isTrue, reason: when);
+      expect(chrome, lessThanOrEqualTo(page.height), reason: when);
+      if (live) {
+        expect(tester.getRect(find.byKey(stage)).top, page.top, reason: when);
+      }
+    } else {
+      // The most compact plan, and not even that one pins it with the card.
       expect(at, 1.0, reason: when);
-      expect(pinned(tester), isFalse, reason: when);
-      expect(rect.height + tester.getSize(find.byKey(_deck)).height,
-          greaterThan(page.height),
+      if (room != null) expect(chrome, greaterThan(page.height), reason: when);
+      final cut = max(0.0, page.top - rect.top);
+      expect(cut, moreOrLessEquals(max(0.0, rect.height + deck - page.height)),
           reason: when);
-      return false;
+      expect(cut, lessThan(80), reason: when);
+      if (!whole) {
+        expect(tester.view.physicalSize.height, lessThanOrEqualTo(540),
+            reason: when);
+      }
     }
+    if (!whole) return false;
     for (final tip in ['닫기', '공유', if (!live) '녹음 목록']) {
       expect(
           find
@@ -400,9 +428,21 @@ void main() {
     return true;
   }
 
+  /// The height of the settings where the chrome is pinned around them.
+  double? room(WidgetTester tester) =>
+      pinned(tester) ? tester.getSize(find.byKey(_settings)).height : null;
+
   /// A session in one window with a take saved in it, then idle with the
-  /// card: every state against the rule. Returns what was seen.
-  Future<({bool keptLive, bool liveWhole, bool idleWhole, double idleAt})>
+  /// card: every state against the rule. Returns what was seen ([unpinned]:
+  /// the card unpinned chrome that was pinned without it).
+  Future<
+          ({
+            bool keptLive,
+            bool liveWhole,
+            bool idleWhole,
+            double idleAt,
+            bool unpinned
+          })>
       session(WidgetTester tester, (double, double, double) phone,
           double height, double scale) async {
     final (width, top, bottom) = phone;
@@ -412,7 +452,7 @@ void main() {
     await relaunch(tester);
     final idle = buttons(tester);
     final idlePinned = pinned(tester);
-    final idleDeck = tester.getSize(find.byKey(_deck)).height;
+    final idleRoom = room(tester);
 
     await start(tester);
     expect(buttons(tester), idle, reason: 'live $when');
@@ -420,11 +460,12 @@ void main() {
     final bare = drawn(tester);
     final barePinned = pinned(tester);
     final from = textScale(tester, find.byKey(mix));
-    final deck = tester.getSize(find.byKey(_deck)).height;
+    final liveRoom = room(tester);
 
     await saveTake(tester);
     final liveWhole = expectCard(tester, 'live $when',
-        width: width, live: true, from: from, deck: deck);
+        width: width, live: true, from: from, room: liveRoom);
+    var unpinned = barePinned && !pinned(tester);
     // The plan is the one there was: nothing above the buttons has changed.
     final keptLive = textScale(tester, find.byKey(card)) == from;
     if (keptLive) expect(drawn(tester), bare, reason: 'live + card $when');
@@ -443,8 +484,9 @@ void main() {
         live: false,
         // Idle the plans draw the card alone: without it, the first one.
         from: idlePinned ? scale : 1.0,
-        deck: idleDeck);
+        room: idleRoom);
     final idleAt = textScale(tester, find.byKey(card));
+    unpinned |= idlePinned && !pinned(tester);
     expect(buttons(tester), idle, reason: 'idle + card $when');
     expectDiscVisible(tester, 'idle + card $when');
 
@@ -457,7 +499,8 @@ void main() {
       keptLive: keptLive,
       liveWhole: liveWhole,
       idleWhole: idleWhole,
-      idleAt: idleAt
+      idleAt: idleAt,
+      unpinned: unpinned
     );
   }
 
@@ -465,6 +508,7 @@ void main() {
   // always "pins without the card", and chrome that a card unpinned was drawn
   // by it whatever the card's height: past 1.3x in a short window the card was
   // taller than the room above the deck, its top (and 닫기) off screen.
+  // Round 10: the plan it is whole by pins it, as it does without the card.
   group('idle, a saved take is whole in a short window', () {
     for (final (scale, drawnAt) in [(2.0, 1.3), (3.1, 1.3)]) {
       testWidgets('360x520 at ${scale}x', (tester) async {
@@ -474,7 +518,7 @@ void main() {
         await start(tester);
         await saveTake(tester);
         await stop(tester);
-        expect(pinned(tester), isFalse);
+        expect(pinned(tester), isTrue);
         final page = tester.getRect(find.byKey(_page));
         final rect = tester.getRect(find.byKey(card));
         expect(rect.top, greaterThanOrEqualTo(page.top));
@@ -506,12 +550,15 @@ void main() {
   // on screen as it was: the sliders shrank under the thumb (and at heights in
   // between they did not: 690 at 1.0x, 700 as drawn, 750 at 1.0x, 770 at 1.3x,
   // 870 as drawn).
+  // Round 10: "fits" is in the room the settings had, the chrome pinned (it
+  // was whole above the deck, the live card scrolled off screen). Where the
+  // card does not fit there the next plan down draws it, pinned as well.
   group('live, a saved take that fits leaves the sliders as they were', () {
     testWidgets('375 wide at 2.0x, every 10 dp from 660 to 900',
         (tester) async {
       const phone = (375.0, 20.0, 0.0);
       await measureCard(tester, phone, 2.0);
-      final kept = <double>[];
+      final kept = <double>[], smaller = <double>[];
       for (var height = 660.0; height <= 900; height += 10) {
         window(tester, Size(375, height), 2.0, top: 20, bottom: 0);
         await relaunch(tester);
@@ -520,22 +567,31 @@ void main() {
           continue;
         }
         final bare = drawn(tester);
-        final deck = tester.getSize(find.byKey(_deck)).height;
+        final had = room(tester)!;
         await saveTake(tester);
         expect(
             expectCard(tester, 'at $height',
-                width: 375, live: true, from: 2.0, deck: deck),
+                width: 375, live: true, from: 2.0, room: had),
             isTrue,
             reason: 'at $height');
-        expect(textScale(tester, find.byKey(card)), 2.0, reason: 'at $height');
-        expect(drawn(tester), bare, reason: 'at $height');
+        expect(pinned(tester), isTrue, reason: 'at $height');
+        final fits = cardHeights[(375.0, 200, true)]! <= had;
+        expect(textScale(tester, find.byKey(card)), fits ? 2.0 : lessThan(2.0),
+            reason: 'at $height');
+        if (fits) {
+          expect(drawn(tester), bare, reason: 'at $height');
+          kept.add(height);
+        } else {
+          smaller.add(height);
+        }
         await dismissSaved(tester);
         expect(pinned(tester), isTrue, reason: 'at $height');
         expect(drawn(tester), bare, reason: 'at $height');
         expect(caught(tester), isEmpty, reason: 'at $height');
-        kept.add(height);
       }
       expect(kept, containsAll(<double>[690, 750, 760, 770, 860, 870]));
+      // (The banner is 62 dp taller from 720 dp up.)
+      expect(smaller, containsAll(<double>[660, 680, 730, 740]));
     });
   });
 
@@ -545,22 +601,23 @@ void main() {
     const scales = [1.0, 1.3, 1.31, 1.6, 2.0, 2.6, 3.1];
     for (final phone in phones) {
       testWidgets('${phone.$1.round()} wide, 480 to 960 dp', (tester) async {
-        var kept = 0, smaller = 0, cut = 0;
+        var kept = 0, smaller = 0;
         for (final scale in scales) {
           for (var height = 480.0; height <= 960; height += 30) {
             final seen = await session(tester, phone, height, scale);
             if (seen.keptLive) kept++;
             if (seen.idleAt < scale) smaller++;
-            if (!seen.liveWhole) cut++;
             // Idle there is room for the card by some plan in all of these.
             expect(seen.idleWhole, isTrue, reason: '$height at ${scale}x');
+            // Round 10: this card is no taller than the room the most compact
+            // plan leaves the settings, so it never unpins the chrome.
+            expect(seen.unpinned, isFalse, reason: '$height at ${scale}x');
           }
         }
-        // The sweep went over every outcome: the plan there was, a smaller
-        // one for the card, and a card no plan has room for.
+        // The sweep went over both outcomes: the plan there was, and a
+        // smaller one for the card.
         expect(kept, greaterThan(0));
         expect(smaller, greaterThan(0));
-        expect(cut, greaterThan(0));
       });
     }
   });
@@ -582,9 +639,9 @@ void main() {
         await measureCard(tester, phone, scale);
         final sizes = [Size(width, low), Size(width, high)];
         // (window, running, card): the screen of a fresh launch, and the
-        // plan's text scale and the deck's height without the card.
+        // plan's text scale and the settings' height without the card.
         final fresh = <(Size, bool, bool), String>{};
-        final from = <(Size, bool), (double, double)>{};
+        final from = <(Size, bool), (double, double?)>{};
         for (final size in sizes) {
           for (final (running, saved) in [
             (false, false),
@@ -595,17 +652,13 @@ void main() {
             window(tester, size, scale, top: top, bottom: bottom);
             await relaunch(tester);
             if (!running && !saved) {
-              from[(size, false)] = (
-                pinned(tester) ? scale : 1.0,
-                tester.getSize(find.byKey(_deck)).height
-              );
+              from[(size, false)] =
+                  (pinned(tester) ? scale : 1.0, room(tester));
             }
             if (running || saved) await start(tester);
             if (running && !saved) {
-              from[(size, true)] = (
-                textScale(tester, find.byKey(mix)),
-                tester.getSize(find.byKey(_deck)).height
-              );
+              from[(size, true)] =
+                  (textScale(tester, find.byKey(mix)), room(tester));
             }
             if (saved) await saveTake(tester);
             if (saved && !running) await stop(tester);
@@ -644,9 +697,9 @@ void main() {
           final when = 'after ${path.join(', ')}';
           expect(chrome(tester), fresh[(size, running, saved)], reason: when);
           if (saved) {
-            final (at, deck) = from[(size, running)]!;
+            final (at, had) = from[(size, running)]!;
             final whole = expectCard(tester, when,
-                width: width, live: running, from: at, deck: deck);
+                width: width, live: running, from: at, room: had);
             // Idle there is room for the card by some plan in all of these.
             if (!running) expect(whole, isTrue, reason: when);
           }

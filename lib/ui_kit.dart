@@ -118,13 +118,21 @@ class AppLogo extends StatelessWidget {
         child: const Icon(Icons.graphic_eq_rounded, size: _mark),
       ),
     );
+    final style = Theme.of(context)
+        .textTheme
+        .titleLarge
+        ?.copyWith(fontWeight: FontWeight.w700);
+    // Two glyphs of the name (a Hangul syllable is as wide as the font size).
+    final least =
+        2 * MediaQuery.textScalerOf(context).scale(style?.fontSize ?? 22);
     return LayoutBuilder(
       builder: (context, box) {
         // The app bar gives the title what its actions leave. At large text
         // sizes in a narrow window that is less than the mark and the gap
-        // (fixed widths: no flexible name can make room for them). The name
-        // is then left out, still read out, and the mark shrinks to fit.
-        if (box.maxWidth < _mark + _gap) {
+        // (fixed widths: no flexible name can make room for them), or leaves
+        // the name a box that shows an ellipsis and little else. The name is
+        // then left out, still read out, and the mark shrinks to fit.
+        if (box.maxWidth < _mark + _gap + least) {
           return Semantics(
             label: _name,
             child: FittedBox(fit: BoxFit.scaleDown, child: mark),
@@ -138,12 +146,7 @@ class AppLogo extends StatelessWidget {
             // Shrinks (then ellipsizes) beside the app bar actions at large text sizes.
             Flexible(
               child: Text(_name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context)
-                      .textTheme
-                      .titleLarge
-                      ?.copyWith(fontWeight: FontWeight.w700)),
+                  maxLines: 1, overflow: TextOverflow.ellipsis, style: style),
             ),
           ],
         );

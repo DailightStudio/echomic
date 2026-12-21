@@ -1448,9 +1448,10 @@ void main() {
         await nativeStop(tester, 60400);
         expect(logged['record_stop'],
             {'reason': 'mr_free_cap', 'duration_s': 60, 'mr': 1});
-        expect(find.text(kMrFreeCapMessage), findsNWidgets(2),
-            reason: 'snackbar and the saved card');
-        expect(find.text('반주가 들어간 녹음은 무료로 60초까지 저장돼요'), findsNWidgets(2));
+        expect(find.text(kMrFreeCapMessage), findsOneWidget,
+            reason: 'the saved card, no snackbar');
+        expect(find.text('반주가 들어간 녹음은 무료로 60초까지 저장돼요'), findsOneWidget);
+        expect(find.byType(SnackBar), findsNothing);
         expect(find.text('녹음 저장됨 · 1:00'), findsOneWidget);
         expect(find.byKey(const Key('savedCard')), findsOneWidget);
         // a normal save: counts for the review prompt, not a failure
@@ -1507,9 +1508,8 @@ void main() {
         await startTake(tester);
         await level(tester, 61);
         await nativeStop(tester, 60400);
-        await tester
-            .pump(const Duration(milliseconds: 500)); // the bar slides in
-        await tester.tap(find.widgetWithText(SnackBarAction, '프리미엄'));
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.tap(find.byKey(const Key('savedPremiumLink')));
         await tester.pump();
         await tester.runAsync(() => Future<void>.delayed(Duration.zero));
         await tester.pump(const Duration(milliseconds: 500));

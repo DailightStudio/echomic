@@ -267,18 +267,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   durationMs >= 10000) {
                 Engagement.recordingSaved();
               }
-              if (failed) {
-                Analytics.saveFail('record', Analytics.saveFailReason(reason));
-                _recordingFailed(reason, path, durationMs);
-              }
               // A take cut short by a write error keeps what was written, unless that
               // is a blip (then the file is deleted and there is nothing to share).
+              // Why a take ended is said by its card ([_SavedCard]), aloud too.
               if (!failed || (path != null && durationMs >= _kMinKeptTakeMs)) {
                 saved = _SavedTake(path, durationMs,
                     reason: reason, failure: failed ? reason : null);
               }
-              if (reason == kMrFreeCapReason) _mrFreeCapNotice();
-              if (reason == _kLowSpaceReason) _lowSpaceNotice();
+              if (failed) {
+                Analytics.saveFail('record', Analytics.saveFailReason(reason));
+                if (saved == null) _recordingLost(reason, path);
+              }
             }
             _mrCapStop = false;
             _userStopPending = false;
@@ -935,33 +934,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
   }
 
-  void _mrFreeCapNotice() {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(
-        content: const Text(kMrFreeCapMessage),
-        duration: const Duration(seconds: 8),
-        action: SnackBarAction(
-          label: '프리미엄',
-          onPressed: () => requirePremium(context, 'mr_rec'),
-        ),
-      ));
-  }
-
-  /// Native stopped the take because the free space fell below its limit: a normal save, told as such.
-  void _lowSpaceNotice() {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(const SnackBar(
-        content: Text(kLowSpaceMessage),
-        duration: Duration(seconds: 6),
-      ));
-  }
-
-  /// The take stopped on a write error (disk full, or another failure): say so, and
-  /// drop the file when it holds less than [_kMinKeptTakeMs].
-  void _recordingFailed(String reason, String? path, int durationMs) {
-    if (path != null && durationMs < _kMinKeptTakeMs) {
+  /// The take stopped on a write error (disk full, or another failure) with
+  /// less than [_kMinKeptTakeMs] written: the file is dropped. No card comes
+  /// for it, so its end is told in a snackbar. The bar lies over the bottom of
+  /// the screen: its text is capped like the chrome there, or at large text
+  /// sizes it covers Stop (and past 3x, the screen).
+  void _recordingLost(String reason, String? path) {
+    if (path != null) {
       File(path).delete().catchError((Object e) {
         debugPrint('partial take not deleted: $e');
         return File(path);
@@ -970,8 +949,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(
-        content: Text(recordingFailedMessage(reason,
-            kept: path != null && durationMs >= _kMinKeptTakeMs)),
+        content: MediaQuery.withClampedTextScaling(
+          maxScaleFactor: kPinnedTextScaleMax,
+          child: Text(recordingLostMessage(reason)),
+        ),
         duration: const Duration(seconds: 5),
       ));
   }
@@ -1760,7 +1741,9 @@ const double kPinnedTextScaleMax = 1.3;
 const double kPinnedStackScale = 1.1;
 
 /// The settings keep at least this much height (dp) under pinned chrome. Chrome
-/// that cannot leave it is not pinned: it scrolls with the settings.
+/// that cannot leave it is not pinned: it scrolls with the settings. A saved
+/// take's card may take it while it is shown (the card is closed, or the take
+/// is replaced, and the settings are back).
 const double kMinScrollArea = 120;
 
 /// One way to draw the chrome above the deck's buttons (live card, saved take,
@@ -1779,9 +1762,8 @@ class PinnedPlan {
   /// asks, capped at [kPinnedTextScaleMax], the sliders side by side, then at
   /// 1.0. Plans that would draw the same thing as an earlier one are left out.
   /// Which one is used is decided by laying each out for real ([_FirstFit]):
-  /// the first whose chrome leaves [kMinScrollArea], or, with a saved take's
-  /// card, the first from there that shows the card whole. When none does the
-  /// chrome scrolls, drawn by the last (most compact) plan.
+  /// the first whose chrome is pinned ([_RenderPinnedBody.pinned]). When none
+  /// is the chrome scrolls, drawn by the last (most compact) plan.
   static List<PinnedPlan> ladder(double scale) {
     final capped = min(scale, kPinnedTextScaleMax);
     final seen = <(double, bool)>{};
@@ -1810,14 +1792,13 @@ class PinnedPlan {
 /// sizes the widgets really take. When none does the chrome scrolls, drawn by
 /// the last option (the most compact one).
 ///
-/// A card does not move that choice while it can be shown whole. With one,
-/// the options are gone through from the one chosen without it (never a
-/// larger one), and the first that shows the card whole is used: pinned with
-/// the card, or scrolling with the card whole above the deck in the page at
-/// rest ([_RenderPinnedBody.cardWhole]). So neither the text nor the sliders
-/// change under a thumb when a card that fits comes, and a card that does not
-/// fit at that text size is drawn smaller rather than cut off at the top, its
-/// buttons out of reach.
+/// Pinned chrome is never given up for chrome that scrolls. A card that comes
+/// takes its height from the settings, all of it if need be, so the option
+/// chosen without it stays while the chrome and the card fit the page:
+/// neither the text nor the sliders change under a thumb, and what is above
+/// the buttons (the live card) stays on screen. Where they do not fit, the
+/// first smaller option in which they do is used, and the chrome scrolls only
+/// when there is none.
 ///
 /// Nothing is remembered from one layout to the next. The option is what the
 /// window, the text size and the state on screen give, however they came about:
@@ -1944,18 +1925,9 @@ class _RenderFirstFit extends RenderProxyBox
 
   @override
   void performLayout() {
-    final last = count - 1;
-    // At or past the option that draws the chrome when there is no card.
-    var reached = false;
+    // The last one is used whatever comes of it: it is laid out either way.
     for (var i = 0; i < count; i++) {
-      // The last one is used whatever comes of it: it is laid out either way.
-      if (_layoutOption(i, mayUnpin: i == last) || i == last) break;
-      final body = child! as _RenderPinnedBody;
-      reached = reached || body.pinnedBare;
-      if (reached && body.cardWhole) {
-        _layoutOption(i, mayUnpin: true);
-        break;
-      }
+      if (_layoutOption(i, mayUnpin: i == count - 1)) break;
     }
     size = constraints.constrain(child!.size);
   }
@@ -1963,11 +1935,13 @@ class _RenderFirstFit extends RenderProxyBox
 
 /// [top], [body], [card] and [deck] in a column [viewport] dp tall, inside a
 /// scroll view. [top], [card] and [deck] (the chrome) take the height they
-/// need. When that leaves [body] (a scroll view itself) [kMinScrollArea], it
-/// gets the rest and they stay pinned around it. Otherwise [body] is as tall as
-/// its content and all four scroll together in the outer scroll view. Either
-/// way nothing can overflow. [card] is the chrome that comes and goes within a
-/// state (empty when there is none).
+/// need. When [top] and [deck] leave [body] (a scroll view itself)
+/// [kMinScrollArea], it gets the rest and they stay pinned around it. [card]
+/// is the chrome that comes and goes within a state (empty when there is
+/// none): it takes its height from [body], down to nothing, and the chrome
+/// stays pinned while it fits. Otherwise [body] is as tall as its content and
+/// all four scroll together in the outer scroll view. Either way nothing can
+/// overflow.
 ///
 /// [settingsScroll] and [pageScroll] are the controllers of [body] and of the
 /// outer scroll view (reversed: 0 is the bottom). Unpinned, [body] cannot
@@ -2022,16 +1996,9 @@ class _RenderPinnedBody extends RenderBox
   ScrollController? settingsScroll;
   ScrollController? pageScroll;
 
-  /// Whether the last layout pinned the chrome.
+  /// Whether the last layout pinned the chrome: without the card it leaves
+  /// the settings [kMinScrollArea], and with it the chrome fits the viewport.
   bool pinned = true;
-
-  /// Whether it would have without the card.
-  bool pinnedBare = true;
-
-  /// Whether the card and the deck together fit the viewport: unpinned, with
-  /// the page at rest (its bottom), the whole card is then on screen above
-  /// the deck.
-  bool cardWhole = true;
 
   /// False while [_RenderFirstFit] is trying options: chrome that does not fit
   /// is then only measured, and the body keeps its layout and scroll offset.
@@ -2072,9 +2039,7 @@ class _RenderPinnedBody extends RenderBox
     deck.layout(wide, parentUsesSize: true);
     final bare = top.size.height + deck.size.height;
     final chrome = bare + card.size.height;
-    pinned = chrome + kMinScrollArea <= _viewport;
-    pinnedBare = bare + kMinScrollArea <= _viewport;
-    cardWhole = card.size.height + deck.size.height <= _viewport;
+    pinned = bare + kMinScrollArea <= _viewport && chrome <= _viewport;
     if (!pinned && !_mayUnpin) {
       size = constraints.constrain(Size(constraints.maxWidth, _viewport));
       return;
@@ -3284,15 +3249,12 @@ const String kLowSpaceMessage = '저장 공간이 부족해 여기까지 저장�
 /// A take cut short by a write error shorter than this is deleted, not offered.
 const int _kMinKeptTakeMs = 1000;
 
-/// What the user is told when a recording stopped on a write error: `no_space`
-/// (storage full) or `error` (anything else).
-/// [kept]: the part recorded so far was saved.
+/// What the user is told when a recording stopped on a write error, `no_space`
+/// (storage full) or `error` (anything else), and nothing of it was kept.
 @visibleForTesting
-String recordingFailedMessage(String reason, {required bool kept}) {
+String recordingLostMessage(String reason) {
   final why = reason == 'no_space' ? '저장 공간이 부족하여' : '오류로';
-  return kept
-      ? '$why 녹음이 중단되었습니다. 여기까지의 녹음은 저장되었습니다.'
-      : '$why 녹음이 중단되었습니다. 저장된 녹음이 없습니다.';
+  return '$why 녹음이 중단되었습니다. 저장된 녹음이 없습니다.';
 }
 
 /// Facts about the take that was just saved. [failure]: the native stop reason
@@ -3313,8 +3275,9 @@ String _clock(int ms) {
   return '${s ~/ 60}:${(s % 60).toString().padLeft(2, '0')}';
 }
 
-/// "녹음 저장됨" with the way on: 공유 first, 목록 once the mic is off. Replaces
-/// a snackbar that followed the user across screens.
+/// "녹음 저장됨" with the way on: 공유 first, 목록 once the mic is off, and why
+/// the take ended when the singer did not end it. Replaces the snackbars that
+/// said so: they followed the user across screens and lay over the buttons.
 class _SavedCard extends StatelessWidget {
   const _SavedCard({
     required this.take,
@@ -3337,6 +3300,17 @@ class _SavedCard extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final time = take.durationMs > 0 ? ' · ${_clock(take.durationMs)}' : '';
+    // Why the take ended, when it was not the singer who ended it.
+    final why = take.failure == 'no_space'
+        ? '저장 공간이 부족해 중단됐어요'
+        : take.failure != null
+            ? '오류로 중단됐어요'
+            : switch (take.reason) {
+                'cap' => '최대 시간에 도달해 저장했어요',
+                kMrFreeCapReason => kMrFreeCapMessage,
+                _kLowSpaceReason => kLowSpaceMessage,
+                _ => null,
+              };
     return Panel(
       key: const Key('savedCard'),
       margin: const EdgeInsets.fromLTRB(16, 8, 16, 12),
@@ -3376,18 +3350,13 @@ class _SavedCard extends StatelessWidget {
           ),
           Padding(
             padding: const EdgeInsets.only(right: 12),
-            child: Text(
-                take.failure == 'no_space'
-                    ? '저장 공간이 부족해 중단됐어요'
-                    : take.failure != null
-                        ? '오류로 중단됐어요'
-                        : switch (take.reason) {
-                            'cap' => '최대 시간에 도달해 저장했어요',
-                            kMrFreeCapReason => kMrFreeCapMessage,
-                            _kLowSpaceReason => kLowSpaceMessage,
-                            _ => '이 기기에만 저장됐어요',
-                          },
-                style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+            // Read out as the card comes: nothing else says it (a snackbar
+            // here lies over Stop at large text sizes).
+            child: Semantics(
+              liveRegion: why != null,
+              child: Text(why ?? '이 기기에만 저장됐어요',
+                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+            ),
           ),
           if (take.reason == kMrFreeCapReason && !Premium.entitled)
             TextButton.icon(

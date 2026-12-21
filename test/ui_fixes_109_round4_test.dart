@@ -171,7 +171,9 @@ void main() {
 
   /// The rule of the round: nothing overflows, and either the chrome is pinned
   /// around a settings area of at least [kMinScrollArea], or everything scrolls
-  /// in one scroll view with every control reachable.
+  /// in one scroll view with every control reachable. (Round 10: a saved
+  /// take's card takes its height from that area while it is shown, and is
+  /// whole when the chrome is pinned.)
   Future<void> expectFits(WidgetTester tester, {required bool live}) async {
     expect(caught(tester), isEmpty);
     final body = tester.getRect(find.byKey(_page));
@@ -183,8 +185,16 @@ void main() {
         of: find.byKey(_deck),
         matching: find.byIcon(Icons.fiber_manual_record));
     if (pinned(tester)) {
-      expect(tester.getSize(find.byKey(_settings)).height,
+      final card = find.byKey(const Key('savedCard'));
+      final saved = card.evaluate().isNotEmpty;
+      expect(
+          tester.getSize(find.byKey(_settings)).height +
+              (saved ? tester.getSize(card).height : 0),
           greaterThanOrEqualTo(kMinScrollArea));
+      if (saved) {
+        expect(tester.getRect(card).top, greaterThanOrEqualTo(body.top));
+        expect(find.byTooltip('닫기').hitTestable(), findsOneWidget);
+      }
       expect(tester.getRect(find.byKey(_deck)).bottom, body.bottom);
       expect(start.hitTestable(), findsOneWidget);
       expect(record.hitTestable(), findsOneWidget);
@@ -276,9 +286,10 @@ void main() {
     }
 
     // 1: iOS accessibility sizes go past 2.0, where the height table ended.
-    // Round 9: a card that can be shown whole no longer shrinks the chrome to
-    // keep it pinned. It is drawn as it was without the card and scrolls.
-    testWidgets('scale 3.1 with a saved take: drawn as without it, card whole',
+    // Round 10: pinned chrome is not given up for a card. The chrome at 3.1x
+    // has no room for it here (the card is 318 dp at that size), so the next
+    // plan that has draws it: pinned at the cap, the live card on screen.
+    testWidgets('scale 3.1 with a saved take: capped at 1.3 and pinned',
         (tester) async {
       window(tester, const Size(430, 932), 3.1, top: 59, bottom: 34);
       await pumpHome(tester, live: true);
@@ -287,14 +298,17 @@ void main() {
       await tester.pumpWidget(const SizedBox());
       await pumpHome(tester, live: true, saved: true);
       expect(caught(tester), isEmpty);
-      expect(pinned(tester), isFalse);
+      expect(pinned(tester), isTrue);
       for (final chrome in ['liveStage', 'savedCard', 'pinnedMix']) {
-        expect(textScale(tester, find.byKey(Key(chrome))), 3.1, reason: chrome);
+        expect(textScale(tester, find.byKey(Key(chrome))), kPinnedTextScaleMax,
+            reason: chrome);
       }
       final page = tester.getRect(find.byKey(_page));
       final card = tester.getRect(find.byKey(const Key('savedCard')));
       expect(card.top, greaterThanOrEqualTo(page.top));
       expect(card.bottom, lessThanOrEqualTo(page.bottom));
+      expect(tester.getRect(find.byKey(const Key('liveStage'))).top,
+          greaterThanOrEqualTo(page.top));
       expect(find.byTooltip('닫기').hitTestable(), findsOneWidget);
       // The scrolling settings keep the size the user asked for.
       expect(
@@ -353,12 +367,16 @@ void main() {
     });
 
     // 4: live card + saved take + deck left the settings ~103 dp.
+    // Round 10: which is no reason to unpin them (the live card went off
+    // screen): the card takes its height from the settings while it is shown.
     for (final name in ['S23 360x780', 'iPhone SE 375x667']) {
       testWidgets('$name, live with a saved take', (tester) async {
         final w = windows[name]!;
         window(tester, w.$1, 1.0, top: w.$2, bottom: w.$3);
         await pumpHome(tester, live: true);
         expect(pinned(tester), isTrue);
+        final stage = tester.getRect(find.byKey(const Key('liveStage')));
+        final deck = tester.getRect(find.byKey(_deck));
         await emit(tester, {'type': 'record', 'recording': true});
         await emit(tester, {
           'type': 'record',
@@ -367,21 +385,24 @@ void main() {
           'path': '/tmp/a.wav',
           'durationMs': 83000
         });
-        expect(pinned(tester), isFalse);
-        // The take that was just saved and the deck are what shows.
-        final body = tester.getRect(find.byKey(_page));
-        expect(tester.getRect(find.byKey(const Key('savedCard'))).top,
-            greaterThanOrEqualTo(body.top));
-        expect(tester.getRect(find.byKey(_deck)).bottom, body.bottom);
+        expect(pinned(tester), isTrue);
+        expect(tester.getSize(find.byKey(_settings)).height,
+            inExclusiveRange(0, kMinScrollArea));
+        // The live card and the deck are where they were, the take that was
+        // just saved between the settings and the deck.
+        expect(tester.getRect(find.byKey(const Key('liveStage'))), stage);
+        expect(tester.getRect(find.byKey(_deck)), deck);
+        expect(tester.getRect(find.byKey(const Key('savedCard'))).bottom,
+            deck.top);
         await expectFits(tester, live: true);
-        // Dismissing the card pins the chrome again, at once.
-        await tester.ensureVisible(find.byTooltip('닫기'));
-        await tester.pump();
+        // Dismissing the card gives the settings their room back, at once.
         await tester.tap(find.byTooltip('닫기'));
         await tester.pump();
         expect(find.byKey(const Key('savedCard')), findsNothing);
         expect(pinned(tester), isTrue);
         expect(position(tester, _page).pixels, 0);
+        expect(tester.getRect(find.byKey(const Key('liveStage'))), stage);
+        expect(tester.getRect(find.byKey(_deck)), deck);
         await expectFits(tester, live: true);
       });
     }
