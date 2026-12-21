@@ -24,7 +24,10 @@
 //
 // Stop reasons: whatever stop() is given ("user"/"engine"), "cap" when
 // maxSeconds is reached, "no_space" when a write fails with ENOSPC/EDQUOT (disk
-// full), "error" for any other write failure.
+// full), "error" for any other write failure. A failure (no_space/error) found while the
+// writer finishes (final drain, header patch, close) overrides user/cap/engine; the first
+// failure stays. A take whose header could not be patched or whose file could not be
+// closed is invalid: it is deleted and reports 0 ms.
 class Recorder {
 public:
     Recorder() : ring_(new float[kRingSize]) {}
@@ -46,6 +49,13 @@ public:
 
         FILE *f = std::fopen(path, "wb");
         if (!f) return false;
+        // Unbuffered: what fwrite reports written is what reached the file, so a full disk
+        // can never leave counted-but-unwritten samples behind in a stdio buffer.
+        if (std::setvbuf(f, nullptr, _IONBF, 0) != 0) {
+            std::fclose(f);
+            std::remove(path);
+            return false;
+        }
         uint8_t header[44] = {};
         if (std::fwrite(header, 1, sizeof(header), f) != sizeof(header)) {
             std::fclose(f);
@@ -116,9 +126,19 @@ private:
     static constexpr size_t kRingMask = kRingSize - 1;
     static constexpr size_t kChunk = 4096;
 
+    static bool isFailure(const std::string &r) { return r == "no_space" || r == "error"; }
+
+    // A failure reason is never replaced (so a late "user" cannot hide it); anything else is.
     void setReason(const char *r) {
         std::lock_guard<std::mutex> lock(infoLock_);
-        reason_ = r;
+        if (!isFailure(reason_)) reason_ = r;
+    }
+
+    // Failure found by the writer thread: ends the run if nobody did yet and, if somebody
+    // did (user stop, cap), still makes the failure the reason.
+    void fail(const char *reason) {
+        end(reason);
+        setReason(reason);
     }
 
     // First caller (stop() or the writer's cap/error) wins: publishes its
@@ -144,14 +164,16 @@ private:
                 s = s > 1.0f ? 1.0f : (s < -1.0f ? -1.0f : s);
                 out[i] = static_cast<int16_t>(s * 32767.0f);
             }
-            if (std::fwrite(out, sizeof(int16_t), n, file_) != n) {
-                failReason_ = writeFailReason(errno);
+            const size_t w = std::fwrite(out, sizeof(int16_t), n, file_);
+            const int err = errno;
+            samplesWritten_.fetch_add(static_cast<int64_t>(w), std::memory_order_relaxed);
+            if (w != n) {
+                failReason_ = writeFailReason(err);
                 tail_.store(head, std::memory_order_release);
                 return false;
             }
             tail += n;
             tail_.store(tail, std::memory_order_release);
-            samplesWritten_.fetch_add(static_cast<int64_t>(n), std::memory_order_relaxed);
         }
         // Past the cap: discard whatever is left.
         if (samplesWritten_.load(std::memory_order_relaxed) >= maxSamples_)
@@ -163,10 +185,11 @@ private:
         bool ok = true;
         while (active_.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            if (!drain()) { ok = false; end(failReason_); break; }
+            if (!drain()) { ok = false; fail(failReason_); break; }
             if (samplesWritten_.load() >= maxSamples_) { end("cap"); break; }
         }
-        if (ok) drain();  // whatever arrived before active_ flipped
+        // Whatever arrived before active_ flipped; a failure here overrides user/cap.
+        if (ok && !drain()) fail(failReason_);
         finalize();
         recording_.store(false, std::memory_order_release);
     }
@@ -177,8 +200,10 @@ private:
     static void put16(uint8_t *p, uint16_t v) { p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF; }
 
     void finalize() {
+        // Whole frames only (a short write can end inside one).
+        const int64_t frames = samplesWritten_.load() / channels_;
         const uint32_t dataBytes =
-            static_cast<uint32_t>(samplesWritten_.load() * static_cast<int64_t>(sizeof(int16_t)));
+            static_cast<uint32_t>(frames * channels_ * static_cast<int64_t>(sizeof(int16_t)));
         uint8_t h[44];
         std::memcpy(h, "RIFF", 4);
         put32(h + 4, 36 + dataBytes);
@@ -192,9 +217,18 @@ private:
         put16(h + 34, 16);                                   // bits per sample
         std::memcpy(h + 36, "data", 4);
         put32(h + 40, dataBytes);
-        if (std::fseek(file_, 0, SEEK_SET) == 0) std::fwrite(h, 1, sizeof(h), file_);
-        std::fclose(file_);
+        int err = 0;
+        if (std::fseek(file_, 0, SEEK_SET) != 0 || std::fwrite(h, 1, sizeof(h), file_) != sizeof(h) ||
+            std::fflush(file_) != 0)
+            err = errno ? errno : EIO;
+        if (std::fclose(file_) != 0 && !err) err = errno ? errno : EIO;
         file_ = nullptr;
+        if (err) {
+            // No valid header or a failed close: the file is not a WAV a player can open.
+            fail(writeFailReason(err));
+            samplesWritten_.store(0);
+            std::remove(lastPath().c_str());
+        }
     }
 
     std::unique_ptr<float[]> ring_;

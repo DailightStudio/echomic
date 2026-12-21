@@ -250,6 +250,9 @@ final class AudioEngine: NSObject {
     private var recMaxFrames: AVAudioFramePosition = 0
     private var recSampleRate: Double = 48000
     private var recToken = 0
+    // A write failure the tap saw ("no_space" / "error"); stopRecording reports it even if the user's
+    // stop (which bumps recToken and so drops the tap's own hand-off) got there first. Guarded by recLock.
+    private var recFailReason: String?
     private var recTapNode: AVAudioNode?
     // Recording mix (MR present at record start): scratch for the tap thread, all guarded by recLock.
     private var recMixBuf: UnsafeMutablePointer<Float>?
@@ -586,6 +589,7 @@ final class AudioEngine: NSObject {
         recLock.lock()
         recToken += 1
         let token = recToken
+        recFailReason = nil
         recFile = recordFile
         recFrames = 0
         recSampleRate = fmt.sampleRate
@@ -635,6 +639,7 @@ final class AudioEngine: NSObject {
                 if recFrames >= recMaxFrames { stopReason = "cap" }
             } catch {
                 stopReason = Self.isOutOfSpace(error, url: file.url) ? "no_space" : "error"
+                recFailReason = stopReason
             }
             if stopReason != nil { recFile = nil }  // releasing closes the file
         }
@@ -648,6 +653,12 @@ final class AudioEngine: NSObject {
                 if current { self.stopRecording(reason: reason) }
             }
         }
+    }
+
+    /// True if the file at `path` opens as audio and has at least one frame.
+    private static func isReadableAudio(path: String) -> Bool {
+        guard let f = try? AVAudioFile(forReading: URL(fileURLWithPath: path)) else { return false }
+        return f.length > 0
     }
 
     /// A failed recording write caused by a full disk: the error says so, or (AVAudioFile reports most
@@ -700,8 +711,9 @@ final class AudioEngine: NSObject {
 
     /// Main thread. `removeTap` is false only after mediaServicesWereReset,
     /// when the old engine/nodes must not be called into.
-    func stopRecording(reason: String, removeTap: Bool = true) {
+    func stopRecording(reason requested: String, removeTap: Bool = true) {
         guard isRecording else { return }
+        var reason = requested
         if removeTap { recTapNode?.removeTap(onBus: 0) }
         recTapNode = nil
         recLock.lock()
@@ -709,7 +721,17 @@ final class AudioEngine: NSObject {
         recFile = nil     // releasing the AVAudioFile finalizes the .m4a
         recMixBuf?.deallocate()
         recMixBuf = nil
+        if let failed = recFailReason { reason = failed }  // a write failure beats user/cap
         recLock.unlock()
+        // After a failed write the .m4a may have no moov atom (no samples, unplayable): keep it only
+        // if it opens and has frames, else delete it and report nothing saved.
+        if reason == "no_space" || reason == "error", let path = lastRecordingPath,
+           !Self.isReadableAudio(path: path) {
+            try? FileManager.default.removeItem(atPath: path)
+            recLock.lock()
+            recFrames = 0
+            recLock.unlock()
+        }
         isRecording = false
         setRecGate(false)
         lastRecordStopReason = reason

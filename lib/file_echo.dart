@@ -120,7 +120,7 @@ class FileEcho {
       .map((e) => FileEchoEvent.fromMap(e as Map));
 
   /// Starts a render; null when it started, else the refusal code
-  /// (`bad_args | busy | recording | no_space | unsupported`). Progress and the
+  /// (`bad_args | busy | recording | no_space | io_error | unsupported`). Progress and the
   /// result arrive on [events].
   Future<String?> render({
     required String uri,

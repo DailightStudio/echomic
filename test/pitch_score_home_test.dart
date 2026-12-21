@@ -115,8 +115,10 @@ void main() {
     final total = int.parse(
         tester.widget<Text>(find.byKey(const Key('pitchScoreTotal'))).data!);
     expect(total, greaterThanOrEqualTo(90));
-    expect(find.byKey(const Key('pitchScoreNewBest')), findsOneWidget);
-    expect(find.byKey(const Key('pitchConfetti')), findsOneWidget);
+    // The first score ever has nothing to beat: no "new best" line, no confetti.
+    expect(find.byKey(const Key('pitchScoreNewBest')), findsNothing);
+    expect(find.byKey(const Key('pitchConfetti')), findsNothing);
+    expect(find.text('최고 점수 $total'), findsOneWidget);
     expect(find.textContaining('도 · C4'), findsOneWidget);
     expect(logged['pitch_score'], {
       'score_bucket': Analytics.pitchScoreBucket(total),
@@ -129,6 +131,16 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
     expect(find.byKey(const Key('pitchScoreSheet')), findsNothing);
+  });
+
+  testWidgets('beating an earlier best celebrates with confetti', (tester) async {
+    SharedPreferences.setMockInitialValues({'guideShown': true, 'pitchBest': 10});
+    await start(tester);
+    await sing(tester, 13);
+    await stop(tester);
+    expect(find.byKey(const Key('pitchScoreNewBest')), findsOneWidget);
+    expect(find.byKey(const Key('pitchConfetti')), findsOneWidget);
+    expect(logged['pitch_score']!['best'], 1);
   });
 
   testWidgets('a lower score keeps the best and says so', (tester) async {
@@ -255,6 +267,16 @@ void main() {
       await tester.pump(const Duration(seconds: 3));
       expect(tester.hasRunningAnimations, isFalse);
       expect(find.text('확인'), findsOneWidget);
+    });
+
+    testWidgets('rebuilding with the same colours does not repaint', (tester) async {
+      final c = AnimationController(vsync: const TestVSync());
+      addTearDown(c.dispose);
+      List<Color> colors() => [Colors.red, Colors.green];
+      expect(ConfettiPainter(c, colors()).shouldRepaint(ConfettiPainter(c, colors())),
+          isFalse);
+      expect(ConfettiPainter(c, colors()).shouldRepaint(ConfettiPainter(c, [Colors.red])),
+          isTrue);
     });
 
     testWidgets('no burst without a new best', (tester) async {

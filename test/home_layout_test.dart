@@ -339,6 +339,20 @@ void main() {
       expect(f.existsSync(), isTrue);
     });
 
+    testWidgets('only a take that ended well counts as a saved recording',
+        (tester) async {
+      final f = File('${dir.path}/echo_1.wav')..writeAsBytesSync(_wavHead(0));
+      await pumpHome(tester, running: true);
+      await stopOn(tester, 'no_space', f, 83000);
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      var p = await SharedPreferences.getInstance();
+      expect(p.getInt('engSavedRecordings'), isNull);
+      await stopOn(tester, 'user', f, 12000);
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      p = await SharedPreferences.getInstance();
+      expect(p.getInt('engSavedRecordings'), 1);
+    });
+
     testWidgets('a blip is deleted and no card offers it', (tester) async {
       final f = File('${dir.path}/echo_1.wav')..writeAsBytesSync(_wavHead(0));
       await pumpHome(tester, running: true);

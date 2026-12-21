@@ -86,6 +86,7 @@ class FileEchoRenderTest {
         rename: (File, File) -> Boolean = { a, b -> a.renameTo(b) },
         stem: String = "echo_song",
         hasSpace: (Long) -> Boolean = { true },
+        diskFull: () -> Boolean = { false },
     ): FileEchoOutcome =
         FileEchoRender.render(
             openSource = { src },
@@ -98,7 +99,24 @@ class FileEchoRenderTest {
             onProgress = { progress += it },
             hasSpace = hasSpace,
             rename = rename,
+            diskFull = diskFull,
         )
+
+    @Test fun writeFailuresOnAFullDiskAreNoSpaceNotWriteFailed() {
+        assertEquals("no_space", run(FakeSource(20_000), failFeedAt = 1, diskFull = { true }).code)
+        assertFalse(tmp.exists())
+        assertEquals("no_space", run(FakeSource(100), finishOk = false, diskFull = { true }).code)
+        assertFalse(tmp.exists())
+        // the copy fallback of the move runs out of space (the free-space probe says so, or the exception does)
+        val noRename: (File, File) -> Boolean = { _, _ -> false }
+        dest.writeText("not a directory")  // the copy then fails with an IOException
+        assertEquals("no_space", run(FakeSource(100), rename = noRename, diskFull = { true }).code)
+        assertEquals("write_failed", run(FakeSource(100), rename = noRename).code)
+        assertFalse(tmp.exists())
+        assertTrue(FileEchoRender.isNoSpace(IOException("write failed: ENOSPC (No space left on device)")))
+        assertTrue(FileEchoRender.isNoSpace(IOException("write failed: EDQUOT (Quota exceeded)")))
+        assertFalse(FileEchoRender.isNoSpace(IOException("write failed: EIO (I/O error)")))
+    }
 
     @Test fun done_movesTempIntoRecordingsAndLeavesNoTemp() {
         val src = FakeSource(5000)

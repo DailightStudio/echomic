@@ -14,6 +14,9 @@ internal object RecordingFiles {
     fun hasFreeSpace(dir: File, needBytes: Long = 0L): Boolean =
         StatFs(dir.absolutePath).availableBytes >= MIN_FREE_BYTES + needBytes
 
+    /** The filesystem holding [dir] is down to its last bytes: a write that just failed was most likely out of space. */
+    fun isNearlyFull(dir: File): Boolean = StatFs(dir.absolutePath).availableBytes < 2L * 1024 * 1024
+
     /** `<stem>.<ext>`, or `<stem>_2.<ext>`, `_3`, ... : the first name not taken (never reuse a name). */
     fun uniqueFile(dir: File, stem: String, ext: String = "wav"): File {
         var file = File(dir, "$stem.$ext")

@@ -130,6 +130,10 @@ class FileEchoPlugin :
                     maxSeconds = maxSeconds,
                     isCancelled = { j.isCancelled },
                     onProgress = { p -> main.post { if (job === j) emit(mapOf("type" to "progress", "p" to p)) } },
+                    diskFull = {
+                        RecordingFiles.isNearlyFull(RecordingFiles.dir(appContext)) ||
+                            RecordingFiles.isNearlyFull(appContext.cacheDir)
+                    },
                     hasSpace = { need ->
                         RecordingFiles.hasFreeSpace(RecordingFiles.dir(appContext), need) &&
                             RecordingFiles.hasFreeSpace(appContext.cacheDir, need)

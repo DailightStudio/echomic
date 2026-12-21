@@ -167,16 +167,26 @@ final class AudioEnginePlugin: NSObject {
     private func recordingsDir() -> URL? { AudioEnginePlugin.recordingsDirectory() }
 
     /// Documents/Recordings (app-private; not exposed to the Files app).
-    static func recordingsDirectory() -> URL? {
+    static func recordingsDirectory() -> URL? { createRecordingsDirectory().url }
+
+    /// Like [recordingsDirectory], with the error of a failed creation (nil error and url: no Documents).
+    static func createRecordingsDirectory() -> (url: URL?, error: Error?) {
         guard let docs = FileManager.default.urls(for: .documentDirectory,
-                                                  in: .userDomainMask).first else { return nil }
+                                                  in: .userDomainMask).first else { return (nil, nil) }
         let dir = docs.appendingPathComponent("Recordings", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         } catch {
-            return nil
+            return (nil, error)
         }
-        return dir
+        return (dir, nil)
+    }
+
+    /// The error says the disk is full (ENOSPC / out-of-space), nothing else.
+    static func isNoSpaceError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return (ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteOutOfSpaceError)
+            || (ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOSPC))
     }
 
     private func doubleArg(_ call: FlutterMethodCall, _ key: String) -> Double? {
@@ -1340,8 +1350,11 @@ final class FileEchoPlugin: NSObject {
             refuse("recording", "the live engine is recording")
             return
         }
-        guard let dir = AudioEnginePlugin.recordingsDirectory() else {
-            refuse("no_space", "Cannot create Recordings folder")
+        let made = AudioEnginePlugin.createRecordingsDirectory()
+        guard let dir = made.url else {
+            // Only a full disk is "no_space"; any other failure to make the folder is a plain refusal.
+            let full = made.error.map(AudioEnginePlugin.isNoSpaceError) ?? false
+            refuse(full ? "no_space" : "io_error", "Cannot create Recordings folder")
             return
         }
         if !Self.hasFreeSpace(dir) {
@@ -1453,7 +1466,7 @@ final class FileEchoPlugin: NSObject {
                 chunk = mono
             }
             Self.fadeOutBeforeCap(chunk, frames: n, channels: outCh, start: fed, cap: capFrames, fade: fadeFrames)
-            if !ofx_feed(handle, chunk, Int32(n)) { return Outcome(code: "write_failed") }
+            if !ofx_feed(handle, chunk, Int32(n)) { return writeFailure([destDir, tmp.deletingLastPathComponent()]) }
             fed += Int64(n)
             let pct = Int(min(Double(fed) / Double(total), 1.0) * 99)
             if pct != lastPct {
@@ -1466,7 +1479,7 @@ final class FileEchoPlugin: NSObject {
         }
         if fed == 0 { return Outcome(code: "unreadable") }
         if job.isCancelled { return Outcome(code: "cancelled") }
-        if !ofx_finish(handle) { return Outcome(code: "write_failed") }
+        if !ofx_finish(handle) { return writeFailure([destDir, tmp.deletingLastPathComponent()]) }
         if job.isCancelled { return Outcome(code: "cancelled") }
 
         let stem = Self.outputStem(url.lastPathComponent)
@@ -1476,11 +1489,24 @@ final class FileEchoPlugin: NSObject {
             dest = destDir.appendingPathComponent("\(stem)_\(n).wav")
             n += 1
         }
-        do { try fm.moveItem(at: tmp, to: dest) } catch { return Outcome(code: "write_failed") }
+        do { try fm.moveItem(at: tmp, to: dest) } catch {
+            return AudioEnginePlugin.isNoSpaceError(error)
+                ? Outcome(code: "no_space") : writeFailure([destDir, tmp.deletingLastPathComponent()])
+        }
         return Outcome(code: "done", path: dest.path)
     }
 
     // MARK: Helpers
+
+    /// A write failed (ofx_feed / ofx_finish only say "false"): no_space if one of the volumes is down to its
+    /// last bytes, else write_failed.
+    private func writeFailure(_ dirs: [URL]) -> Outcome {
+        let full = dirs.contains { dir in
+            let free = (try? dir.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity
+            return (free ?? Int.max) < 2 * 1024 * 1024
+        }
+        return Outcome(code: full ? "no_space" : "write_failed")
+    }
 
     /// `file://...` or a plain path; nil for anything else.
     private static func fileURL(_ s: String) -> URL? {

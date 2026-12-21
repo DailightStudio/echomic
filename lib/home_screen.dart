@@ -223,10 +223,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               final path = event['path'] as String?;
               final durationMs = (event['durationMs'] as num?)?.toInt() ?? 0;
               Analytics.recordStop(reason, durationMs, mr: _mr.playedInTake);
-              if (path != null && reason != 'engine' && durationMs >= 10000) {
+              final failed = reason == 'no_space' || reason == 'error';
+              // A take cut short by a write error is not a "saved recording" for the review prompt.
+              if (path != null && reason != 'engine' && !failed && durationMs >= 10000) {
                 Engagement.recordingSaved();
               }
-              final failed = reason == 'no_space' || reason == 'error';
               if (failed) {
                 Analytics.saveFail('record', Analytics.saveFailReason(reason));
                 _recordingFailed(reason, path, durationMs);
@@ -803,7 +804,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       builder: (_) => PitchScoreSheet(
         score: score,
         best: isBest ? score.total : previous,
-        isNewBest: isBest,
+        // The very first score has nothing to beat: no "new best", no confetti.
+        isNewBest: isBest && previous != null,
       ),
     );
   }
@@ -2461,17 +2463,20 @@ class _PitchConfettiState extends State<PitchConfetti>
     final cs = Theme.of(context).colorScheme;
     return RepaintBoundary(
       child: CustomPaint(
-        painter: _ConfettiPainter(
+        painter: ConfettiPainter(
           _c,
-          [cs.primary, kTune, cs.tertiary, const Color(0xFFFFC857), kRec],
+          [cs.primary, kTune, cs.tertiary, _kConfettiGold, kRec],
         ),
       ),
     );
   }
 }
 
-class _ConfettiPainter extends CustomPainter {
-  _ConfettiPainter(this.t, this.colors) : super(repaint: t);
+const _kConfettiGold = Color(0xFFFFC857);
+
+@visibleForTesting
+class ConfettiPainter extends CustomPainter {
+  ConfettiPainter(this.t, this.colors) : super(repaint: t);
 
   final Animation<double> t;
   final List<Color> colors;
@@ -2519,6 +2524,8 @@ class _ConfettiPainter extends CustomPainter {
     }
   }
 
+  // A fresh list of the same colours is the same burst: compare by value, or every build repaints.
   @override
-  bool shouldRepaint(_ConfettiPainter old) => old.t != t || old.colors != colors;
+  bool shouldRepaint(ConfettiPainter old) =>
+      old.t != t || !listEquals(old.colors, colors);
 }

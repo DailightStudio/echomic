@@ -25,6 +25,9 @@ internal interface EchoSink {
 /** [code]: `done` (then [path] is set), `cancelled`, `unreadable`, `write_failed`, `no_space`. */
 internal class FileEchoOutcome(val code: String, val path: String? = null)
 
+/** [FileEchoRender.moveInto] ran out of space while copying. */
+internal class NoSpaceException : IOException("no space left on device")
+
 /**
  * One render's life cycle, shared by the main thread (cancel) and the render thread (finish). Exactly one of
  * [cancel] and [finish] wins: a cancel that wins frees the plugin's job slot at once even if the worker is stuck
@@ -123,7 +126,8 @@ internal object FileEchoRender {
      *
      * [onProgress] gets 0.0..0.99 whenever the whole percent changes (the `done` event is the 1.0).
      * [hasSpace] is asked, once the format is known and before the temp file exists, whether the worst-case size
-     * fits; no -> `no_space`.
+     * fits; no -> `no_space`. [diskFull] is asked when a write or the move fails: yes -> `no_space` instead of
+     * `write_failed` (the sink only says "false", not why).
      */
     fun render(
         openSource: () -> PcmSource,
@@ -136,6 +140,7 @@ internal object FileEchoRender {
         onProgress: (Double) -> Unit,
         hasSpace: (neededBytes: Long) -> Boolean = { true },
         rename: (File, File) -> Boolean = { a, b -> a.renameTo(b) },
+        diskFull: () -> Boolean = { false },
     ): FileEchoOutcome {
         tmp.delete()
         var source: PcmSource? = null
@@ -183,7 +188,7 @@ internal object FileEchoRender {
                     inBuf
                 }
                 fadeOutBeforeCap(chunk, n, outCh, fed, capFrames, fadeFrames)
-                if (!sink.feed(chunk, n)) return FileEchoOutcome("write_failed")
+                if (!sink.feed(chunk, n)) return writeFailure(diskFull)
                 fed += n
                 val pct = (minOf(fed.toDouble() / total, 1.0) * 99).toInt()
                 if (pct != lastPct) {
@@ -193,9 +198,13 @@ internal object FileEchoRender {
             }
             if (fed == 0L) return FileEchoOutcome("unreadable")
             if (isCancelled()) return FileEchoOutcome("cancelled")
-            if (!sink.finish()) return FileEchoOutcome("write_failed")
+            if (!sink.finish()) return writeFailure(diskFull)
             if (isCancelled()) return FileEchoOutcome("cancelled")
-            val dest = moveInto(tmp, destDir, stem, rename) ?: return FileEchoOutcome("write_failed")
+            val dest = try {
+                moveInto(tmp, destDir, stem, rename, diskFull)
+            } catch (e: NoSpaceException) {
+                return FileEchoOutcome("no_space")
+            } ?: return FileEchoOutcome("write_failed")
             return FileEchoOutcome("done", dest.absolutePath)
         } finally {
             try { sink?.release() } catch (_: Exception) {}
@@ -207,8 +216,11 @@ internal object FileEchoRender {
     /**
      * Puts the finished [tmp] at a free `<stem>.wav` in [destDir]. A rename is atomic; when it fails (different
      * filesystem) the copy goes to `<name>.part` first and is renamed, so no partial `.wav` is ever visible.
+     * A copy that fails for lack of space (ENOSPC in the exception, or [diskFull]) throws [NoSpaceException].
      */
-    fun moveInto(tmp: File, destDir: File, stem: String, rename: (File, File) -> Boolean): File? {
+    fun moveInto(
+        tmp: File, destDir: File, stem: String, rename: (File, File) -> Boolean, diskFull: () -> Boolean = { false },
+    ): File? {
         destDir.mkdirs()
         val dest = RecordingFiles.uniqueFile(destDir, stem)
         if (rename(tmp, dest)) return dest
@@ -217,8 +229,18 @@ internal object FileEchoRender {
             tmp.copyTo(part, overwrite = true)
             if (part.renameTo(dest)) dest else { part.delete(); null }
         } catch (e: IOException) {
+            val full = isNoSpace(e) || diskFull()  // asked before the partial copy frees its space again
             part.delete()
+            if (full) throw NoSpaceException()
             null
         }
+    }
+
+    private fun writeFailure(diskFull: () -> Boolean) = FileEchoOutcome(if (diskFull()) "no_space" else "write_failed")
+
+    /** ENOSPC / EDQUOT as the JDK reports them (`java.io.IOException: write failed: ENOSPC (No space left ...)`). */
+    internal fun isNoSpace(e: IOException): Boolean {
+        val m = e.message ?: return false
+        return m.contains("ENOSPC") || m.contains("EDQUOT") || m.contains("No space left")
     }
 }
