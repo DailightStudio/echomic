@@ -1,0 +1,467 @@
+// ignore_for_file: avoid_print
+//
+// Drives the real iOS platform channels (file echo F3, MR import dir + engine M5/M6) on a
+// simulator, no UI: `flutter test integration_test -d <simulator>` (debug build, so
+// `mrSupported` is true). Inputs are generated here and passed the way `pickUri` returns
+// them: a file:// URL of a file in the app's tmp directory.
+//
+// Optional: --dart-define=M4A_FIXTURE=/abs/path/sine.m4a (made by afconvert in CI) adds the
+// AAC decode checks.
+import 'dart:async';
+import 'dart:io';
+
+import 'package:echomic/file_echo.dart';
+import 'package:echomic/mr_player.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:integration_test/integration_test.dart';
+
+import 'wav_util.dart';
+
+const String _m4aFixture = String.fromEnvironment('M4A_FIXTURE');
+const Timeout _long = Timeout(Duration(minutes: 5));
+
+final Directory _tmp = Directory.systemTemp;
+// <container>/tmp -> <container>
+final String _container = _tmp.parent.path;
+final Directory _recordings = Directory('$_container/Documents/Recordings');
+final Directory _mrDir = Directory('$_container/Library/Application Support/mr');
+final File _renderTemp = File('${_tmp.path}/echo_render.tmp');
+
+const FileEchoPreset _preset = FileEchoPreset('test', 300, 0.4, 0.3);
+
+List<String> _recordingNames() => _recordings.existsSync()
+    ? (_recordings.listSync().map((e) => e.path.split('/').last).toList()..sort())
+    : <String>[];
+
+String _uri(File f) => Uri.file(f.path).toString();
+
+/// One event subscription; the native sink only exists while a listener is attached.
+class _Session {
+  _Session._();
+
+  final events = <FileEchoEvent>[];
+  final _terminal = Completer<FileEchoEvent>();
+  late final StreamSubscription<FileEchoEvent> _sub;
+  void Function(FileEchoEvent)? onEvent;
+
+  static Future<_Session> open() async {
+    final s = _Session._();
+    s._sub = FileEcho.instance.events.listen((e) {
+      s.events.add(e);
+      s.onEvent?.call(e);
+      if (e.terminal && !s._terminal.isCompleted) s._terminal.complete(e);
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    return s;
+  }
+
+  Future<FileEchoEvent> get terminal => _terminal.future.timeout(
+      const Duration(minutes: 4),
+      onTimeout: () => throw TimeoutException('no terminal event; got ${events.length} events'));
+
+  List<double> get progress =>
+      [for (final e in events) if (e.type == 'progress') e.p];
+
+  Future<void> close() => _sub.cancel();
+}
+
+/// Started render; fails the test if the native side refuses it.
+Future<_Session> _render(File input, {int maxSeconds = kFileEchoFreeSeconds}) async {
+  final s = await _Session.open();
+  final refused = await FileEcho.instance
+      .render(uri: _uri(input), maxSeconds: maxSeconds, preset: _preset);
+  if (refused != null) {
+    await s.close();
+    fail('render refused: $refused');
+  }
+  return s;
+}
+
+Future<void> _waitGone(File f, {int seconds = 30}) async {
+  for (var i = 0; i < seconds * 10 && f.existsSync(); i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+  }
+}
+
+void main() {
+  IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+
+  final cleanup = <String>[];
+  File gen(String name, {required int rate, required int channels, required int seconds}) {
+    final f = writeSineWav('${_tmp.path}/$name',
+        rate: rate, channels: channels, seconds: seconds);
+    cleanup.add(f.path);
+    return f;
+  }
+
+  setUpAll(() {
+    print('container=$_container tmp=${_tmp.path}');
+    print('recordings=${_recordings.path} (${_recordingNames().length} files)');
+  });
+
+  tearDown(() async {
+    // Renders write into the app's real recordings dir: remove what the tests made.
+    for (final n in _recordingNames()) {
+      if (n.startsWith('echo_') && n.endsWith('.wav')) {
+        File('${_recordings.path}/$n').deleteSync();
+      }
+    }
+    for (final p in cleanup) {
+      final f = File(p);
+      if (f.existsSync()) f.deleteSync();
+    }
+    cleanup.clear();
+  });
+
+  // ---------------------------------------------------------------- file echo
+  group('file echo', () {
+    test('supported', () async {
+      expect(await FileEcho.instance.supported, isTrue);
+    });
+
+    Future<WavInfo> renderOk(File input, {required int rate, required int channels,
+        required double inSeconds, int maxSeconds = kFileEchoFreeSeconds,
+        required double maxOutSeconds, required double minOutSeconds}) async {
+      final sw = Stopwatch()..start();
+      final s = await _render(input, maxSeconds: maxSeconds);
+      final end = await s.terminal;
+      sw.stop();
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      await s.close();
+      expect(end.type, 'done', reason: 'terminal event: ${end.type} ${end.code}');
+      expect(s.events.last, same(end), reason: 'nothing may follow done');
+      final out = File(end.path!);
+      expect(out.existsSync(), isTrue);
+      // The result is in the recordings dir, named echo_<name>[_N].wav.
+      expect(out.parent.resolveSymbolicLinksSync(), _recordings.resolveSymbolicLinksSync());
+      final base = out.path.split('/').last;
+      expect(base, matches(RegExp(r'^echo_.+\.wav$')));
+      expect(fileEchoTitle(base.substring(0, base.length - 4)), isNotNull);
+      final w = parseWav(out.path);
+      final p = s.progress;
+      print('RESULT ${input.path.split('/').last}: in=${inSeconds}s cap=${maxSeconds}s '
+          '-> out=${w.seconds.toStringAsFixed(3)}s ${w.rate}Hz ${w.channels}ch '
+          '${w.bits}bit peak=${w.peak.toStringAsFixed(3)} bytes=${w.fileBytes} '
+          'render=${sw.elapsedMilliseconds}ms progress=${p.length} events '
+          '(first=${p.isEmpty ? '-' : p.first} last=${p.isEmpty ? '-' : p.last})');
+      expect((w.formatTag, w.bits), (1, 16));
+      expect(w.rate, rate);
+      expect(w.channels, channels);
+      expect(w.sizeConsistent, isTrue,
+          reason: 'data chunk ${w.dataBytes} vs file ${w.fileBytes} (offset ${w.dataOffset})');
+      expect(w.seconds, greaterThanOrEqualTo(minOutSeconds));
+      expect(w.seconds, lessThanOrEqualTo(maxOutSeconds));
+      expect(w.peak, greaterThan(0.01), reason: 'output is silent');
+      expect(p, isNotEmpty, reason: 'no progress event before done');
+      for (var i = 0; i < p.length; i++) {
+        expect(p[i], inInclusiveRange(0.0, 0.99));
+        if (i > 0) expect(p[i], greaterThanOrEqualTo(p[i - 1]));
+      }
+      // The picker's temp copy is removed when the render ends.
+      expect(input.existsSync(), isFalse, reason: 'picked temp copy left behind');
+      expect(_renderTemp.existsSync(), isFalse);
+      return w;
+    }
+
+    test('3 s mono 44.1 kHz renders to a valid WAV', () async {
+      final f = gen('sine3s.wav', rate: 44100, channels: 1, seconds: 3);
+      // Echo/reverb tail follows the input: at most kMaxTailSeconds (8 s).
+      await renderOk(f, rate: 44100, channels: 1, inSeconds: 3,
+          minOutSeconds: 3.0, maxOutSeconds: 11.2);
+    }, timeout: _long);
+
+    test('5 s stereo 48 kHz keeps rate and channels', () async {
+      final f = gen('sine5s_st.wav', rate: 48000, channels: 2, seconds: 5);
+      await renderOk(f, rate: 48000, channels: 2, inSeconds: 5,
+          minOutSeconds: 5.0, maxOutSeconds: 13.2);
+    }, timeout: _long);
+
+    test('75 s input is cut at the 60 s free cap', () async {
+      final f = gen('sine75s.wav', rate: 44100, channels: 1, seconds: 75);
+      expect(fileEchoMaxSeconds(false), 60);
+      await renderOk(f, rate: 44100, channels: 1, inSeconds: 75,
+          maxSeconds: fileEchoMaxSeconds(false),
+          minOutSeconds: 59.9, maxOutSeconds: 68.2);
+    }, timeout: _long);
+
+    test('AAC (m4a) input decodes and renders', () async {
+      if (_m4aFixture.isEmpty || !File(_m4aFixture).existsSync()) {
+        print('SKIP m4a: no M4A_FIXTURE ($_m4aFixture)');
+        return;
+      }
+      final f = File('${_tmp.path}/fixture.m4a')..writeAsBytesSync(File(_m4aFixture).readAsBytesSync());
+      cleanup.add(f.path);
+      await renderOk(f, rate: 44100, channels: 1, inSeconds: 3,
+          minOutSeconds: 2.8, maxOutSeconds: 11.4);
+    }, timeout: _long);
+
+    test('refusals and unreadable inputs map to the codes Dart expects', () async {
+      final before = _recordingNames();
+
+      // Not a file URL -> refused at the call (FileEcho.render returns the code).
+      expect(
+          await FileEcho.instance.render(
+              uri: 'https://example.com/a.wav',
+              maxSeconds: 60,
+              preset: _preset),
+          'bad_args');
+
+      Future<FileEchoEvent> failing(String name, void Function(File) make) async {
+        final f = File('${_tmp.path}/$name');
+        make(f);
+        cleanup.add(f.path);
+        final s = await _render(f);
+        final end = await s.terminal;
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        await s.close();
+        expect(s.events.last, same(end));
+        print('RESULT $name -> ${end.type} ${end.code}');
+        return end;
+      }
+
+      var e = await failing('garbage.wav', (f) => f.writeAsStringSync('this is not audio ' * 200));
+      expect((e.type, e.code), ('error', 'unreadable'));
+      e = await failing('empty.wav', (f) => writeEmptyWav(f.path));
+      expect((e.type, e.code), ('error', 'unreadable'));
+      e = await failing('missing.wav', (f) {}); // never created
+      expect((e.type, e.code), ('error', 'unreadable'));
+
+      expect(_recordingNames(), before, reason: 'a failed render left an output');
+      expect(_renderTemp.existsSync(), isFalse);
+    }, timeout: _long);
+
+    test('cancel mid-render ends with cancelled and leaves no file; second render is busy', () async {
+      // 10 minutes at 44.1 kHz: long enough that the cancel cannot lose to the end.
+      final f = gen('sine600s.wav', rate: 44100, channels: 1, seconds: 600);
+      final before = _recordingNames();
+      final s = await _Session.open();
+      final first = Completer<void>();
+      s.onEvent = (e) {
+        if (e.type == 'progress' && !first.isCompleted) first.complete();
+      };
+      final refused = await FileEcho.instance.render(
+          uri: _uri(f), maxSeconds: kFileEchoPremiumSeconds, preset: _preset);
+      expect(refused, isNull);
+
+      await first.future.timeout(const Duration(minutes: 2));
+      final busy = await FileEcho.instance
+          .render(uri: _uri(f), maxSeconds: 60, preset: _preset);
+      await FileEcho.instance.cancel();
+      final end = await s.terminal;
+      // Whatever the worker still emits must not include a done.
+      await Future<void>.delayed(const Duration(seconds: 2));
+      await s.close();
+      print('RESULT cancel: busy=$busy terminal=${end.type}/${end.code} '
+          'progress events=${s.progress.length} '
+          'last=${s.progress.isEmpty ? '-' : s.progress.last} total events=${s.events.length}');
+      expect(busy, 'busy');
+      if (end.type == 'done') {
+        print('NOTE render finished before the cancel landed (CI is faster than expected)');
+        fail('could not cancel a 600 s render after the first progress event');
+      }
+      expect((end.type, end.code), ('error', 'cancelled'));
+      expect(s.events.where((e) => e.type == 'done'), isEmpty);
+      await _waitGone(_renderTemp);
+      expect(_renderTemp.existsSync(), isFalse, reason: 'temp file left after cancel');
+      expect(_recordingNames(), before, reason: 'cancel left an output');
+      expect(f.existsSync(), isFalse, reason: 'picked temp copy left after cancel');
+
+      // The slot is free again: a render after the cancel starts.
+      final g = gen('sine3s_after.wav', rate: 44100, channels: 1, seconds: 3);
+      final s2 = await _render(g);
+      final end2 = await s2.terminal;
+      await s2.close();
+      expect(end2.type, 'done');
+    }, timeout: _long);
+  });
+
+  // ----------------------------------------------------------------- MR
+  group('MR', () {
+    const audio = MethodChannel('com.dailightstudio.echomic/audio');
+    final mr = MrPlayer.instance;
+    final files = <File>[];
+
+    File put(String name, {int rate = 44100, int channels = 2, int seconds = 3}) {
+      _mrDir.createSync(recursive: true);
+      final f = writeSineWav('${_mrDir.path}/$name',
+          rate: rate, channels: channels, seconds: seconds);
+      files.add(f);
+      return f;
+    }
+
+    tearDownAll(() async {
+      await mr.unload();
+      for (final f in files) {
+        if (f.existsSync()) f.deleteSync();
+      }
+    });
+
+    test('supported in a debug build, empty at start', () async {
+      expect(await mr.supported, isTrue);
+      expect(await mr.unload(), isTrue);
+      final s = await mr.state();
+      print('RESULT mr initial: ${s.state} pos=${s.positionMs} dur=${s.durationMs}');
+      expect(s.state, MrPlayState.none);
+      expect(s.durationMs, 0);
+      expect(await mr.play(), isFalse, reason: 'nothing loaded');
+    });
+
+    test('load reports duration, paused at 0; seek, unload', () async {
+      final f = put('t3s.wav');
+      final r = await mr.load(f.path);
+      print('RESULT mr load: ok=${r.ok} dur=${r.durationMs} err=${r.error}');
+      expect(r.ok, isTrue, reason: 'load error ${r.error}');
+      expect(r.durationMs, 3000);
+
+      var s = await mr.state();
+      expect((s.state, s.positionMs, s.durationMs), (MrPlayState.paused, 0, 3000));
+
+      await mr.seek(1500);
+      s = await mr.state();
+      print('RESULT mr seek 1500: pos=${s.positionMs} state=${s.state}');
+      expect(s.positionMs, 1500);
+      expect(s.state, MrPlayState.paused);
+
+      await mr.seek(-20); // Dart clamps to 0
+      expect((await mr.state()).positionMs, 0);
+
+      await mr.seek(999999); // clamped to the end by the transport
+      s = await mr.state();
+      print('RESULT mr seek past end: pos=${s.positionMs} dur=${s.durationMs}');
+      expect(s.positionMs, inInclusiveRange(2900, 3000));
+
+      expect(await mr.play(), isFalse, reason: 'engine is not running');
+
+      expect(await mr.unload(), isTrue);
+      s = await mr.state();
+      expect((s.state, s.durationMs), (MrPlayState.none, 0));
+    });
+
+    test('mono 22.05 kHz file loads at its own rate', () async {
+      final f = put('t2s_22k.wav', rate: 22050, channels: 1, seconds: 2);
+      final r = await mr.load(f.path);
+      print('RESULT mr 22k mono: ok=${r.ok} dur=${r.durationMs} err=${r.error}');
+      expect(r.ok, isTrue);
+      expect(r.durationMs, 2000);
+      await mr.unload();
+    });
+
+    test('errors: outside mr/, missing, garbage, empty; a failed load unloads', () async {
+      final good = put('good.wav');
+      expect((await mr.load(good.path)).ok, isTrue);
+
+      // A real WAV outside Application Support/mr is refused (only imported files play).
+      final outside = writeSineWav('${_tmp.path}/outside.wav',
+          rate: 44100, channels: 1, seconds: 1);
+      addTearDown(() => outside.deleteSync());
+      var r = await mr.load(outside.path);
+      print('RESULT mr outside: ${r.error}');
+      expect(r.error, 'unreadable');
+      expect((await mr.state()).state, MrPlayState.paused,
+          reason: 'a refused path must not touch the loaded song');
+
+      r = await mr.load('${_mrDir.path}/missing.wav');
+      expect(r.error, 'unreadable');
+      expect((await mr.state()).state, MrPlayState.paused);
+
+      // ".." must not escape mr/.
+      r = await mr.load('${_mrDir.path}/../../../tmp/x.wav');
+      expect(r.error, 'unreadable');
+
+      final garbage = File('${_mrDir.path}/garbage.wav')
+        ..writeAsStringSync('not audio ' * 300);
+      files.add(garbage);
+      r = await mr.load(garbage.path);
+      print('RESULT mr garbage: ${r.error}');
+      expect(r.error, 'unreadable');
+      var s = await mr.state();
+      expect((s.state, s.durationMs), (MrPlayState.none, 0),
+          reason: 'an unreadable file leaves the old song unloaded');
+
+      files.add(writeEmptyWav('${_mrDir.path}/empty.wav'));
+      expect((await mr.load('${_mrDir.path}/empty.wav')).error, 'unreadable');
+
+      // Loads again afterwards.
+      expect((await mr.load(good.path)).ok, isTrue);
+      s = await mr.state();
+      expect(s.state, MrPlayState.paused);
+      await mr.unload();
+    });
+
+    test('channel contract: missing arguments are bad_args, not a crash', () async {
+      await expectLater(audio.invokeMethod('mrSeek'),
+          throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'bad_args')));
+      await expectLater(audio.invokeMethod('mrLoad', <String, Object>{}),
+          throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'bad_args')));
+      // The Dart client maps both to its "failed" values and never throws.
+      expect((await mr.load('')).error, 'unreadable');
+    });
+
+    test('AAC (m4a) loads with ~3 s duration', () async {
+      if (_m4aFixture.isEmpty || !File(_m4aFixture).existsSync()) {
+        print('SKIP mr m4a: no M4A_FIXTURE ($_m4aFixture)');
+        return;
+      }
+      _mrDir.createSync(recursive: true);
+      final f = File('${_mrDir.path}/fixture.m4a')
+        ..writeAsBytesSync(File(_m4aFixture).readAsBytesSync());
+      files.add(f);
+      final r = await mr.load(f.path);
+      print('RESULT mr m4a: ok=${r.ok} dur=${r.durationMs} err=${r.error}');
+      expect(r.ok, isTrue, reason: 'load error ${r.error}');
+      expect(r.durationMs, inInclusiveRange(2800, 3200));
+      await mr.unload();
+    });
+
+    // Last: starting the engine needs an audio device and the microphone permission, which a CI
+    // runner may lack. Then only the play asserts are skipped.
+    test('play through the live engine', () async {
+      var started = false;
+      try {
+        started = await audio.invokeMethod<bool>('start') ?? false;
+      } on PlatformException catch (e) {
+        print('engine start threw ${e.code}: ${e.message}');
+      }
+      if (!started) {
+        print('SKIPPED MR play asserts: audio engine did not start on this runner '
+            '(no audio device or no microphone permission); load/unload/state asserts above ran');
+        return;
+      }
+      try {
+        final f = put('play.wav', seconds: 3);
+        final r = await mr.load(f.path);
+        expect(r.ok, isTrue, reason: 'load error ${r.error}');
+        expect(await mr.play(), isTrue);
+        await Future<void>.delayed(const Duration(milliseconds: 1200));
+        var s = await mr.state();
+        print('RESULT mr playing: ${s.state} pos=${s.positionMs}');
+        expect(s.state, MrPlayState.playing);
+        expect(s.positionMs, greaterThan(300));
+        await mr.pause();
+        s = await mr.state();
+        expect(s.state, MrPlayState.paused);
+        final frozen = s.positionMs;
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+        expect((await mr.state()).positionMs, frozen);
+        // Play to the end: state ended, play again restarts from 0.
+        await mr.seek(2600);
+        expect(await mr.play(), isTrue);
+        await Future<void>.delayed(const Duration(milliseconds: 1500));
+        s = await mr.state();
+        print('RESULT mr end: ${s.state} pos=${s.positionMs}');
+        expect(s.state, MrPlayState.ended);
+        expect(await mr.play(), isTrue);
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        s = await mr.state();
+        expect(s.state, MrPlayState.playing);
+        expect(s.positionMs, lessThan(1500));
+        // Unload while the engine runs and not recording.
+        expect(await mr.unload(), isTrue);
+        expect((await mr.state()).state, MrPlayState.none);
+      } finally {
+        await audio.invokeMethod<void>('stop');
+      }
+    }, timeout: _long);
+  });
+}
