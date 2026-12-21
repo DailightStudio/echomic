@@ -12,6 +12,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RAW = ROOT / "assets/screenshots/raw"
+STATUS_H = 120  # raw Android status bar
 CROP_H = 1940  # raw 1080x2400: keep down to the bottom deck, drop the ad
 SHOTS = [
     ("idle.png", "이어폰 끼고 MR 틀고", "노래하면 노래방 에코!", "내 폰이 노래방 마이크로"),
@@ -36,11 +37,12 @@ def render(raw: Path, l1: str, l2: str, sub: str, W: int, H: int) -> Image.Image
         d.text(((W - d.textlength(txt, font=font)) / 2, y), txt, font=font, fill="white")
     y0 = top + int(310 * k)
     h = H - y0 - int(H * 0.02)
-    w = int(1080 * h / CROP_H)
+    source_height = CROP_H - STATUS_H
+    w = int(1080 * h / source_height)
     if w > W - int(120 * k):  # wide canvas: fit by width instead
         w = W - int(120 * k)
-        h = int(CROP_H * w / 1080)
-    shot = Image.open(raw).convert("RGB").crop((0, 0, 1080, CROP_H)).resize((w, h), Image.LANCZOS)
+        h = int(source_height * w / 1080)
+    shot = Image.open(raw).convert("RGB").crop((0, STATUS_H, 1080, CROP_H)).resize((w, h), Image.LANCZOS)
     r = int(48 * k)
     mask = Image.new("L", (w, h), 0)
     ImageDraw.Draw(mask).rounded_rectangle((0, 0, w, h), r, fill=255)
