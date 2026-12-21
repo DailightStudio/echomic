@@ -151,6 +151,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // (`homeScroll`) are the route's primary scroll view: the iOS status-bar tap
   // scrolls the primary one to the top, and the page is reversed (0 = bottom).
   final ScrollController _pageScroll = ScrollController();
+  // The status-bar tap's scroll of the page while it runs: the page's top
+  // (max extent) when it started, and which tap it is.
+  double? _pageDriveTop;
+  int _pageDrives = 0;
+  // This screen's route, from [_RouteProbe]: the tap is for the screen in front.
+  ModalRoute<Object?>? _route;
   // The take that was just saved, offered for sharing until dismissed.
   _SavedTake? _saved;
   // Short state for the stage header; _hint carries the sentence that says
@@ -199,6 +205,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _pageScroll.addListener(_guardPageDrive);
     StopInterstitial.preload();
     RewardedUnlock.preload();
     Premium.active.addListener(_onPremiumChanged);
@@ -450,15 +457,58 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // iOS status-bar tap. The Scaffold sends the primary scroll view (the
   // settings) to its top. Unpinned they cannot scroll and the page does:
   // reversed, its top is its max extent. Pinned that is 0, where it is.
+  // Not during a session: the top of an unpinned page is a screen away from
+  // Stop, which has to stay within reach while the mic is live.
   @override
   void handleStatusBarTap() {
     super.handleStatusBarTap();
-    if (!_pageScroll.hasClients || ModalRoute.of(context)?.isCurrent == false) {
+    if (_running || !_pageScroll.hasClients || _route?.isCurrent == false) {
       return;
     }
-    _pageScroll.animateTo(_pageScroll.position.maxScrollExtent,
-        duration: const Duration(milliseconds: 1000),
-        curve: Curves.easeOutCirc);
+    final position = _pageScroll.position;
+    final top = position.maxScrollExtent;
+    final drive = ++_pageDrives;
+    _pageDriveTop = top;
+    position
+        .animateTo(top,
+            duration: const Duration(milliseconds: 1000),
+            curve: Curves.easeOutCirc)
+        .whenComplete(() {
+      if (drive == _pageDrives) _pageDriveTop = null;
+    });
+  }
+
+  // The drive is for the page it started on. Its target is a fixed offset, so
+  // when the page changes under it (a card comes or goes, the window is
+  // resized, the chrome is pinned again) it would run on past the new top and
+  // take the buttons off screen with it.
+  void _guardPageDrive() {
+    if (_pageDriveTop != null &&
+        _pageScroll.position.maxScrollExtent != _pageDriveTop) {
+      _stopPageDrive();
+    }
+  }
+
+  // Ends the status-bar tap's scroll where the page is now, or back at the
+  // buttons when a session has just started: Stop stays within reach.
+  void _stopPageDrive() {
+    if (_pageDriveTop == null) return;
+    _pageDriveTop = null;
+    if (!_pageScroll.hasClients) return;
+    final position = _pageScroll.position;
+    position.jumpTo(_running
+        ? 0
+        : clampDouble(position.pixels, position.minScrollExtent,
+            position.maxScrollExtent));
+  }
+
+  // [_running] only changes in here. The status-bar tap's scroll does not
+  // outlive the state it started in: Start does not move on under the thumb.
+  @override
+  void setState(VoidCallback fn) {
+    final was = _running;
+    super.setState(fn);
+    if (_running != was) _stopPageDrive();
   }
 
   @override
@@ -472,6 +522,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _pitch.dispose();
     _pitchTick.dispose();
     _recSeconds.dispose();
+    _pageDriveTop = null;
     _pageScroll.dispose();
     for (final t in _pendingSend.values) {
       t.cancel();
@@ -1213,15 +1264,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       body: SafeArea(
         child: Column(
           children: [
+            _RouteProbe((route) => _route = route),
             // App Review 2.5.14: a clear, always-on indicator while the mic is live.
             // A fixed row outside every scroll view: whatever the window, text size
             // or state does to the page below, it stays on screen for the whole
-            // session. Its height comes off the page's viewport.
+            // session. Its height ([_MicLivePill.rowHeight]) comes off the
+            // page's viewport.
             if (_running)
               MediaQuery.withClampedTextScaling(
                 maxScaleFactor: kPinnedTextScaleMax,
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 4, 20, 2),
+                  padding: _MicLivePill.rowPadding,
                   child: _MicLivePill(recording: _recording),
                 ),
               ),
@@ -1234,7 +1287,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 builder: (context, box) {
                   final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
                   final plans = PinnedPlan.ladder(scale);
-                  final settingsScroll = PrimaryScrollController.maybeOf(context);
+                  final settingsScroll =
+                      PrimaryScrollController.maybeOf(context);
+                  // The page's height during a session, known while idle too
+                  // (the mic row is the only thing a session takes from it).
+                  // The deck is drawn to fit that in either state: by the
+                  // height it has now, Start would move it.
+                  final liveViewport = box.maxHeight -
+                      (_running ? 0 : _MicLivePill.rowHeight(context));
                   // Built once: every plan the layout tries gets this same widget.
                   final settings = SingleChildScrollView(
                     key: const Key('homeScroll'),
@@ -1586,12 +1646,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     reverse: true,
                     child: _FirstFit(
                       count: plans.length,
-                      // A plan is remembered for this window, text size and
-                      // session only. Not for the height left here, which
-                      // the mic row and the banner change as they come and
-                      // go; and idle, where any plan fits, says nothing
-                      // about how to draw the live chrome.
-                      memo: (MediaQuery.sizeOf(context), scale, _running),
+                      scrollFrom: PinnedPlan.scrollFrom(scale),
                       builder: (context, i) {
                         final plan = plans[i];
                         return _PinnedBody(
@@ -1609,14 +1664,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                   level: _rmsLevel)
                               : const SizedBox.shrink()),
                           body: settings,
-                          // The plan draws what is above the buttons. The
-                          // buttons themselves are drawn one way whatever the
-                          // state ([_ControlDeck]), or they would move.
-                          bottom: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (_saved != null)
-                                plan.scaled(_SavedCard(
+                          card: _saved == null
+                              ? const SizedBox.shrink()
+                              : plan.scaled(_SavedCard(
                                   take: _saved!,
                                   running: _running,
                                   onShare: () => _shareRecording(_saved!.path!),
@@ -1626,45 +1676,43 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                   onPremium: () =>
                                       requirePremium(context, 'mr_rec'),
                                 )),
-                              // Keyed: the saved card appears above it when a take ends, and an
-                              // unkeyed deck is rebuilt then (the record button's State with it).
-                              KeyedSubtree(
-                                key: const Key('controlDeck'),
-                                child: _ControlDeck(
-                                  header: _running
-                                      ? plan.scaled(_PinnedMix(
-                                          volume: _masterVolume,
-                                          echo: _echoFeedback,
-                                          capNote: _capActive
-                                              ? '스피커에서는 에코 반복이 최대 ${(kSpeakerMaxFeedback * 100).round()}%예요'
-                                              : null,
-                                          stacked: plan.stacked,
-                                          onVolume: _onVolume,
-                                          onEcho: _onEchoFeedback,
-                                          onChangeEnd: () => _savePrefs(),
-                                        ))
-                                      : null,
-                                  running: _running,
-                                  busy: _busy,
-                                  recording: _recording,
-                                  recSeconds: _recSeconds,
-                                  // The limit is shown as soon as an MR is loaded, before it is played: an MR started after 60 s
-                                  // cuts the take at once.
-                                  freeCapped: () =>
-                                      _mr.loaded != null &&
-                                      !_takeEntitled &&
-                                      !Premium.entitled,
-                                  tuneOn: _tuneOn,
-                                  tuneLatched: _tuneLatched,
-                                  onToggle: _toggle,
-                                  onRecord: _toggleRecording,
-                                  onTunePressed: (down) =>
-                                      _setTune(pressed: down),
-                                  onTuneLatchChanged: (on) =>
-                                      _setTune(latched: on),
-                                ),
-                              ),
-                            ],
+                          // The plan draws what is above the buttons. The
+                          // buttons themselves are drawn one way whatever the
+                          // state ([_ControlDeck]), or they would move.
+                          deck: KeyedSubtree(
+                            key: const Key('controlDeck'),
+                            child: _ControlDeck(
+                              header: _running
+                                  ? plan.scaled(_PinnedMix(
+                                      volume: _masterVolume,
+                                      echo: _echoFeedback,
+                                      capNote: _capActive
+                                          ? '스피커에서는 에코 반복이 최대 ${(kSpeakerMaxFeedback * 100).round()}%예요'
+                                          : null,
+                                      stacked: plan.stacked,
+                                      onVolume: _onVolume,
+                                      onEcho: _onEchoFeedback,
+                                      onChangeEnd: () => _savePrefs(),
+                                    ))
+                                  : null,
+                              viewport: liveViewport,
+                              running: _running,
+                              busy: _busy,
+                              recording: _recording,
+                              recSeconds: _recSeconds,
+                              // The limit is shown as soon as an MR is loaded, before it is played: an MR started after 60 s
+                              // cuts the take at once.
+                              freeCapped: () =>
+                                  _mr.loaded != null &&
+                                  !_takeEntitled &&
+                                  !Premium.entitled,
+                              tuneOn: _tuneOn,
+                              tuneLatched: _tuneLatched,
+                              onToggle: _toggle,
+                              onRecord: _toggleRecording,
+                              onTunePressed: (down) => _setTune(pressed: down),
+                              onTuneLatchChanged: (on) => _setTune(latched: on),
+                            ),
                           ),
                         );
                       },
@@ -1720,7 +1768,8 @@ class PinnedPlan {
   /// 1.0. Plans that would draw the same thing as an earlier one are left out.
   /// Which one is used is decided by laying each out for real ([_FirstFit]):
   /// the first whose chrome leaves [kMinScrollArea]. When none does the chrome
-  /// scrolls, drawn as it was while pinned, else by the last (most compact) plan.
+  /// scrolls, drawn as it is pinned without the saved take's card (from
+  /// [scrollFrom] on), else by the last (most compact) plan.
   static List<PinnedPlan> ladder(double scale) {
     final capped = min(scale, kPinnedTextScaleMax);
     final seen = <(double, bool)>{};
@@ -1736,6 +1785,12 @@ class PinnedPlan {
     ];
   }
 
+  /// The first plan of [ladder] that may draw chrome that scrolls. Past
+  /// [kPinnedTextScaleMax] the one before it follows the system text size
+  /// without a cap, and chrome a screen tall takes the page with it. Up to
+  /// the cap every plan is within it.
+  static int scrollFrom(double scale) => scale > kPinnedTextScaleMax ? 1 : 0;
+
   /// [child] under this plan's text scale. Always the same widget type, so
   /// moving between plans updates the chrome instead of rebuilding its State.
   Widget scaled(Widget child) => MediaQuery.withClampedTextScaling(
@@ -1747,19 +1802,23 @@ class PinnedPlan {
 /// Builds its child during layout: `builder(0)`, `builder(1)`, ... until the
 /// [_PinnedBody] it returns comes out pinned, so the choice is made from the
 /// sizes the widgets really take. When none does the chrome scrolls. It is then
-/// drawn by the option that was pinned last under the same [memo], so the
-/// sliders do not move under a thumb when a card appears and unpins them, else
-/// by the last option (the most compact one). Never by option 0 as such: that
-/// one follows the system text size without a cap.
+/// drawn by the first option, from [scrollFrom] on, that is pinned without the
+/// card: the one that drew it before the card came, so the sliders do not move
+/// under a thumb when a card appears and unpins them. Else by the last option
+/// (the most compact one).
+///
+/// Nothing is remembered from one layout to the next. The option is what the
+/// window, the text size and the state on screen give, however they came about:
+/// an option that was pinned before the banner or the window changed says
+/// nothing about the page there is now.
 class _FirstFit extends RenderObjectWidget {
   const _FirstFit(
-      {required this.count, required this.memo, required this.builder});
+      {required this.count, required this.scrollFrom, required this.builder});
 
   final int count;
 
-  /// What the options are for (window, text size, session). The pinned option
-  /// is forgotten when it changes.
-  final Object memo;
+  /// The first option that may draw chrome that scrolls.
+  final int scrollFrom;
   final Widget Function(BuildContext context, int option) builder;
 
   @override
@@ -1768,13 +1827,13 @@ class _FirstFit extends RenderObjectWidget {
   @override
   RenderObject createRenderObject(BuildContext context) => _RenderFirstFit()
     ..count = count
-    ..memo = memo;
+    ..scrollFrom = scrollFrom;
 
   @override
   void updateRenderObject(BuildContext context, _RenderFirstFit renderObject) =>
       renderObject
         ..count = count
-        ..memo = memo;
+        ..scrollFrom = scrollFrom;
 }
 
 // The single-child, build-in-layout element of LayoutBuilder, with the option
@@ -1855,17 +1914,10 @@ class _FirstFitElement extends RenderObjectElement {
 class _RenderFirstFit extends RenderProxyBox
     with RenderObjectWithLayoutCallbackMixin {
   int count = 1;
+  int scrollFrom = 0;
   void Function(int option)? build;
   int _option = 0;
   bool _mayUnpin = false;
-
-  Object? _memo;
-  int? _lastPinned; // the option that came out pinned last, under [_memo]
-  set memo(Object value) {
-    if (value == _memo) return;
-    _memo = value;
-    _lastPinned = null;
-  }
 
   @override
   void layoutCallback() {
@@ -1889,23 +1941,32 @@ class _RenderFirstFit extends RenderProxyBox
   @override
   void performLayout() {
     final last = count - 1;
-    final fallback = min(_lastPinned ?? last, last);
+    int? bare; // the first option that is pinned without the card
     var pinned = false;
     for (var i = 0; i < count && !pinned; i++) {
-      // The fallback, when it is the last one tried, is laid out either way.
-      pinned = _layoutOption(i, mayUnpin: i == last && i == fallback);
-      if (pinned) _lastPinned = i;
+      // The last one, when no other is to draw the chrome that scrolls, is
+      // laid out either way.
+      pinned = _layoutOption(i, mayUnpin: i == last && bare == null);
+      if (bare == null &&
+          i >= scrollFrom &&
+          (child! as _RenderPinnedBody).pinnedBare) {
+        bare = i;
+      }
     }
-    if (!pinned && fallback != last) _layoutOption(fallback, mayUnpin: true);
+    if (!pinned && bare != null && bare != last) {
+      _layoutOption(bare, mayUnpin: true);
+    }
     size = constraints.constrain(child!.size);
   }
 }
 
-/// [top], [body] and [bottom] in a column [viewport] dp tall, inside a scroll
-/// view. [top] and [bottom] take the height they need. When that leaves [body]
-/// (a scroll view itself) [kMinScrollArea], it gets the rest and they stay
-/// pinned around it. Otherwise [body] is as tall as its content and all three
-/// scroll together in the outer scroll view. Either way nothing can overflow.
+/// [top], [body], [card] and [deck] in a column [viewport] dp tall, inside a
+/// scroll view. [top], [card] and [deck] (the chrome) take the height they
+/// need. When that leaves [body] (a scroll view itself) [kMinScrollArea], it
+/// gets the rest and they stay pinned around it. Otherwise [body] is as tall as
+/// its content and all four scroll together in the outer scroll view. Either
+/// way nothing can overflow. [card] is the chrome that comes and goes within a
+/// state (empty when there is none).
 ///
 /// [settingsScroll] and [pageScroll] are the controllers of [body] and of the
 /// outer scroll view (reversed: 0 is the bottom). Unpinned, [body] cannot
@@ -1919,8 +1980,9 @@ class _PinnedBody extends MultiChildRenderObjectWidget {
     required this.pageScroll,
     required Widget top,
     required Widget body,
-    required Widget bottom,
-  }) : super(children: [top, body, bottom]);
+    required Widget card,
+    required Widget deck,
+  }) : super(children: [top, body, card, deck]);
 
   final double viewport;
   final ScrollController? settingsScroll;
@@ -1962,6 +2024,9 @@ class _RenderPinnedBody extends RenderBox
   /// Whether the last layout pinned the chrome.
   bool pinned = true;
 
+  /// Whether it would have without the card.
+  bool pinnedBare = true;
+
   /// False while [_RenderFirstFit] is trying options: chrome that does not fit
   /// is then only measured, and the body keeps its layout and scroll offset.
   bool _mayUnpin = true;
@@ -1993,12 +2058,16 @@ class _RenderPinnedBody extends RenderBox
   void performLayout() {
     final top = firstChild!;
     final body = childAfter(top)!;
-    final bottom = lastChild!;
+    final card = childAfter(body)!;
+    final deck = lastChild!;
     final wide = BoxConstraints.tightFor(width: constraints.maxWidth);
     top.layout(wide, parentUsesSize: true);
-    bottom.layout(wide, parentUsesSize: true);
-    final chrome = top.size.height + bottom.size.height;
+    card.layout(wide, parentUsesSize: true);
+    deck.layout(wide, parentUsesSize: true);
+    final bare = top.size.height + deck.size.height;
+    final chrome = bare + card.size.height;
     pinned = chrome + kMinScrollArea <= _viewport;
+    pinnedBare = bare + kMinScrollArea <= _viewport;
     if (!pinned && !_mayUnpin) {
       size = constraints.constrain(Size(constraints.maxWidth, _viewport));
       return;
@@ -2022,8 +2091,10 @@ class _RenderPinnedBody extends RenderBox
     _bodyPinned = pinned;
     final height = max(_viewport, chrome + body.size.height);
     (body.parentData! as BoxParentData).offset = Offset(0, top.size.height);
-    (bottom.parentData! as BoxParentData).offset =
-        Offset(0, height - bottom.size.height);
+    (card.parentData! as BoxParentData).offset =
+        Offset(0, height - deck.size.height - card.size.height);
+    (deck.parentData! as BoxParentData).offset =
+        Offset(0, height - deck.size.height);
     size = constraints.constrain(Size(constraints.maxWidth, height));
   }
 
@@ -2113,6 +2184,7 @@ class _SliderTile extends StatelessWidget {
 class _ControlDeck extends StatelessWidget {
   const _ControlDeck({
     this.header,
+    required this.viewport,
     required this.running,
     required this.busy,
     required this.recording,
@@ -2128,6 +2200,10 @@ class _ControlDeck extends StatelessWidget {
 
   /// Pinned 볼륨/에코 above the buttons while singing.
   final Widget? header;
+
+  /// The height (dp) the page has during a session: the same number while
+  /// idle, or the captions picked by it would change on Start.
+  final double viewport;
   final bool running;
   final bool busy;
   final bool recording;
@@ -2142,97 +2218,152 @@ class _ControlDeck extends StatelessWidget {
   final ValueChanged<bool> onTunePressed;
   final ValueChanged<bool> onTuneLatchChanged;
 
+  static const _padding = EdgeInsets.fromLTRB(16, 14, 16, 12);
+
+  /// Every control sits in a slot this tall (the Start/Stop disc fills it).
+  static const double _slot = 84;
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final muted = cs.onSurfaceVariant.withValues(alpha: 0.7);
-    Widget captions(Widget caption, String? sub, {Color? subColor}) => Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            caption,
-            if (sub != null)
-              ExcludeSemantics(
-                child: Text(sub,
-                    textAlign: TextAlign.center,
-                    maxLines: 2,
-                    style: subColor != null
-                        ? tt.bodySmall?.copyWith(
-                            color: subColor, fontWeight: FontWeight.w600)
-                        : tt.bodySmall?.copyWith(color: muted)),
-              ),
-          ],
-        );
-    // Every control sits in an 84dp slot so the captions line up. The deck is
-    // anchored at the bottom with the buttons above their captions, so a
-    // caption that grows a line moves every button. Each column therefore
-    // lays out the captions of all its [states] and shows one: its height is
-    // that of the tallest, whatever the state.
-    Widget column(Widget control, int shown, List<Widget> states) => Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SizedBox(height: 84, child: Center(child: control)),
-            const SizedBox(height: 6),
-            IndexedStack(
-                index: shown, alignment: Alignment.topCenter, children: states),
-          ],
-        );
-    final recordButton = _RecordButton(
-      enabled: running,
-      recording: recording,
-      seconds: recSeconds,
-      freeCapped: freeCapped,
-      onPressed: onRecord,
-    );
-    // Wraps to a second line at large text sizes instead of shrinking.
-    Widget label(String text, {bool enabled = true}) => Text(
-          text,
-          textAlign: TextAlign.center,
-          maxLines: 2,
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w600,
-            color: enabled ? cs.onSurface : muted,
-            fontFeatures: const [FontFeature.tabularFigures()],
-          ),
-        );
 
-    // A take's captions: the time, and what is left of the free MR limit.
-    Widget take(int sec, {required bool capped}) {
-      const timeStyle = TextStyle(
-        fontSize: 15,
-        fontFeatures: [FontFeature.tabularFigures()],
-      );
-      final left = (kMrFreeRecordSeconds - sec).clamp(0, kMrFreeRecordSeconds);
-      return captions(
-        ExcludeSemantics(
-          // One line that must stay whole: shrinks to its third of the deck
-          // when the text is too large for it.
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(_m(sec),
-                    style: timeStyle.copyWith(
-                        color: kRec, fontWeight: FontWeight.w800)),
-                if (capped) ...[
-                  const SizedBox(width: 4),
-                  Text('/ ${_m(kMrFreeRecordSeconds)}',
+    // The captions under the three buttons, one third of the deck each, drawn
+    // up to [maxScale] on [lines] lines at most, the second caption of each
+    // only with [subs].
+    //
+    // The deck is anchored at the bottom with the buttons above their
+    // captions, so a caption that grows a line moves every button. Each third
+    // therefore lays out the captions of all its states and shows one: its
+    // height is that of the tallest, whatever the state.
+    Widget captionRow(
+        {required double maxScale, required int lines, required bool subs}) {
+      final overflow = lines == 1 ? TextOverflow.ellipsis : null;
+      Widget captions(Widget caption, String? sub, {Color? subColor}) => Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              caption,
+              if (subs && sub != null)
+                ExcludeSemantics(
+                  child: Text(sub,
+                      textAlign: TextAlign.center,
+                      maxLines: lines,
+                      overflow: overflow,
+                      style: subColor != null
+                          ? tt.bodySmall?.copyWith(
+                              color: subColor, fontWeight: FontWeight.w600)
+                          : tt.bodySmall?.copyWith(color: muted)),
+                ),
+            ],
+          );
+      // Wraps to a second line at large text sizes instead of shrinking.
+      Widget label(String text, {bool enabled = true}) => Text(
+            text,
+            textAlign: TextAlign.center,
+            maxLines: lines,
+            overflow: overflow,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: enabled ? cs.onSurface : muted,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          );
+
+      // A take's captions: the time, and what is left of the free MR limit.
+      Widget take(int sec, {required bool capped}) {
+        const timeStyle = TextStyle(
+          fontSize: 15,
+          fontFeatures: [FontFeature.tabularFigures()],
+        );
+        final left =
+            (kMrFreeRecordSeconds - sec).clamp(0, kMrFreeRecordSeconds);
+        return captions(
+          ExcludeSemantics(
+            // One line that must stay whole: shrinks to its third of the deck
+            // when the text is too large for it.
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(_m(sec),
                       style: timeStyle.copyWith(
-                          color: cs.onSurface, fontWeight: FontWeight.w600)),
+                          color: kRec, fontWeight: FontWeight.w800)),
+                  if (capped) ...[
+                    const SizedBox(width: 4),
+                    Text('/ ${_m(kMrFreeRecordSeconds)}',
+                        style: timeStyle.copyWith(
+                            color: cs.onSurface, fontWeight: FontWeight.w600)),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
+          capped ? '$left초 남음' : null,
+          subColor: kRec,
+        );
+      }
+
+      Widget third(int shown, List<Widget> states) => IndexedStack(
+          index: shown, alignment: Alignment.topCenter, children: states);
+      return MediaQuery.withClampedTextScaling(
+        maxScaleFactor: maxScale,
+        child: Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: ValueListenableBuilder<int>(
+                  valueListenable: recSeconds,
+                  // The countdown is read per tick; the MR can start mid-take.
+                  builder: (context, sec, _) => third(
+                    recording ? 4 : (running ? 1 : 0),
+                    [
+                      captions(
+                          ExcludeSemantics(child: label('녹음', enabled: false)),
+                          '시작 후 가능'),
+                      captions(ExcludeSemantics(child: label('녹음')), null),
+                      // Both: the longer time is the shorter one where it has
+                      // to shrink to its third.
+                      take(0, capped: true),
+                      take(0, capped: false),
+                      if (recording) take(sec, capped: freeCapped()),
+                    ],
+                  ),
+                ),
+              ),
+              Expanded(
+                child: third(
+                  running ? 1 : 0,
+                  [
+                    for (final text in ['시작', '끝내기'])
+                      ExcludeSemantics(child: label(text)),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: third(
+                  tuneLatched ? 1 : 0,
+                  [
+                    for (final sub in ['누르는 동안', '고정됨'])
+                      captions(
+                          ExcludeSemantics(
+                              child: label('오토튠', enabled: running)),
+                          sub),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
-        capped ? '$left초 남음' : null,
-        subColor: kRec,
       );
     }
 
     return Container(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+      padding: _padding,
       decoration: BoxDecoration(
         color: cs.surfaceContainerHigh,
         borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
@@ -2248,64 +2379,53 @@ class _ControlDeck extends StatelessWidget {
             const Divider(height: 1, color: kPanelBorder),
             const SizedBox(height: 12),
           ],
-          // One text scale for the buttons' row in every state and under
-          // every [PinnedPlan]: with [column] that puts the buttons at the
-          // same height above the deck's bottom edge from Start to Stop.
+          // One text scale for the buttons and their captions in every state
+          // and under every [PinnedPlan]: that puts the buttons at the same
+          // height above the deck's bottom edge from Start to Stop.
           MediaQuery.withClampedTextScaling(
             maxScaleFactor: kPinnedTextScaleMax,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                // One builder for both states: a different widget type here
-                // would rebuild the record button's State when recording toggles.
-                Expanded(
-                  child: ValueListenableBuilder<int>(
-                    valueListenable: recSeconds,
-                    // The countdown is read per tick; the MR can start mid-take.
-                    builder: (context, sec, _) => column(
-                      recordButton,
-                      recording ? 3 : (running ? 1 : 0),
-                      [
-                        captions(
-                            ExcludeSemantics(
-                                child: label('녹음', enabled: false)),
-                            '시작 후 가능'),
-                        captions(ExcludeSemantics(child: label('녹음')), null),
-                        take(0, capped: true),
-                        if (recording) take(sec, capped: freeCapped()),
-                      ],
-                    ),
-                  ),
+                Row(
+                  children: [
+                    for (final control in [
+                      _RecordButton(
+                        enabled: running,
+                        recording: recording,
+                        seconds: recSeconds,
+                        freeCapped: freeCapped,
+                        onPressed: onRecord,
+                      ),
+                      _StartButton(
+                          running: running, busy: busy, onPressed: onToggle),
+                      _TunePad(
+                        enabled: running,
+                        active: tuneOn,
+                        latched: tuneLatched,
+                        onPressed: onTunePressed,
+                        onLatchChanged: onTuneLatchChanged,
+                      ),
+                    ])
+                      Expanded(
+                        child: SizedBox(
+                            height: _slot, child: Center(child: control)),
+                      ),
+                  ],
                 ),
-                Expanded(
-                  child: column(
-                    _StartButton(
-                        running: running, busy: busy, onPressed: onToggle),
-                    running ? 1 : 0,
-                    [
-                      for (final text in ['시작', '끝내기'])
-                        ExcludeSemantics(child: label(text)),
-                    ],
-                  ),
-                ),
-                Expanded(
-                  child: column(
-                    _TunePad(
-                      enabled: running,
-                      active: tuneOn,
-                      latched: tuneLatched,
-                      onPressed: onTunePressed,
-                      onLatchChanged: onTuneLatchChanged,
-                    ),
-                    tuneLatched ? 1 : 0,
-                    [
-                      for (final sub in ['누르는 동안', '고정됨'])
-                        captions(
-                            ExcludeSemantics(
-                                child: label('오토튠', enabled: running)),
-                            sub),
-                    ],
-                  ),
+                // The page shows its bottom [viewport] dp, and the buttons
+                // are above the captions: in a window too short for both, it
+                // is the captions that give way (smaller, then fewer, then
+                // none), not the top of the Stop button.
+                _CaptionFit(
+                  maxHeight: viewport - _slot - _padding.bottom,
+                  children: [
+                    captionRow(
+                        maxScale: kPinnedTextScaleMax, lines: 2, subs: true),
+                    captionRow(maxScale: 1, lines: 1, subs: true),
+                    captionRow(maxScale: 1, lines: 1, subs: false),
+                    const SizedBox.shrink(),
+                  ],
                 ),
               ],
             ),
@@ -2313,6 +2433,93 @@ class _ControlDeck extends StatelessWidget {
         ],
       ),
     );
+  }
+}
+
+/// Shows the first of [children] that is at most [maxHeight] tall, else the
+/// last, and takes its size. Which one is decided in layout, from the height
+/// each really takes (text size, wrapping), like the plans of [_FirstFit].
+/// Nothing in it depends on the state of the session, so neither does the
+/// choice.
+class _CaptionFit extends MultiChildRenderObjectWidget {
+  const _CaptionFit({required this.maxHeight, required super.children});
+
+  final double maxHeight;
+
+  @override
+  MultiChildRenderObjectElement createElement() => _CaptionFitElement(this);
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderCaptionFit(maxHeight);
+
+  @override
+  void updateRenderObject(
+          BuildContext context, _RenderCaptionFit renderObject) =>
+      renderObject.maxHeight = maxHeight;
+}
+
+// The children that are not shown are off stage, as in an IndexedStack.
+class _CaptionFitElement extends MultiChildRenderObjectElement {
+  _CaptionFitElement(_CaptionFit super.widget);
+
+  @override
+  void debugVisitOnstageChildren(ElementVisitor visitor) {
+    final shown = (renderObject as _RenderCaptionFit).shown;
+    for (final child in children) {
+      if (child.renderObject == shown) visitor(child);
+    }
+  }
+}
+
+class _CaptionFitParentData extends ContainerBoxParentData<RenderBox> {}
+
+class _RenderCaptionFit extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _CaptionFitParentData>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _CaptionFitParentData> {
+  _RenderCaptionFit(this._maxHeight);
+
+  double _maxHeight;
+  set maxHeight(double value) {
+    if (value == _maxHeight) return;
+    _maxHeight = value;
+    markNeedsLayout();
+  }
+
+  /// The child the last layout chose. The ones after it were not laid out.
+  RenderBox? shown;
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _CaptionFitParentData) {
+      child.parentData = _CaptionFitParentData();
+    }
+  }
+
+  @override
+  void performLayout() {
+    shown = null;
+    for (var child = firstChild; child != null; child = childAfter(child)) {
+      child.layout(constraints, parentUsesSize: true);
+      shown = child;
+      if (child.size.height <= _maxHeight + precisionErrorTolerance) break;
+    }
+    size = constraints.constrain(shown?.size ?? Size.zero);
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
+      shown?.hitTest(result, position: position) ?? false;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (shown != null) context.paintChild(shown!, offset);
+  }
+
+  @override
+  void visitChildrenForSemantics(RenderObjectVisitor visitor) {
+    if (shown != null) visitor(shown!);
   }
 }
 
@@ -2940,10 +3147,38 @@ class _LiveStage extends StatelessWidget {
 /// says whether anything is being saved. A fixed row above the page, outside
 /// every scroll view: in the live card it scrolled off screen with the card
 /// whenever the chrome could not be pinned.
+/// Hands its route to [onRoute] and draws nothing. A widget of its own: to
+/// read the route is to depend on it, and the screen that did would be rebuilt
+/// with every dialog that opens over it.
+class _RouteProbe extends StatelessWidget {
+  const _RouteProbe(this.onRoute);
+
+  final ValueChanged<ModalRoute<Object?>?> onRoute;
+
+  @override
+  Widget build(BuildContext context) {
+    onRoute(ModalRoute.of(context));
+    return const SizedBox.shrink();
+  }
+}
+
 class _MicLivePill extends StatefulWidget {
   const _MicLivePill({required this.recording});
 
   final bool recording;
+
+  /// Around the pill in its row above the page.
+  static const rowPadding = EdgeInsets.fromLTRB(20, 4, 20, 2);
+
+  /// The pill's height at [scaler]: one line, whatever the window.
+  static double heightAt(TextScaler scaler) => scaler.scale(18).ceilToDouble();
+
+  /// The height the pill's row takes from the page during a session, at the
+  /// text size of [context] (it is drawn up to [kPinnedTextScaleMax]).
+  static double rowHeight(BuildContext context) =>
+      rowPadding.vertical +
+      heightAt(MediaQuery.textScalerOf(context)
+          .clamp(maxScaleFactor: kPinnedTextScaleMax));
 
   @override
   State<_MicLivePill> createState() => _MicLivePillState();
@@ -2989,7 +3224,7 @@ class _MicLivePillState extends State<_MicLivePill>
       // text, narrow window) it shrinks instead of wrapping. The height is a
       // whole number of dp either way: the page is laid out against it.
       child: Container(
-        height: MediaQuery.textScalerOf(context).scale(18).ceilToDouble(),
+        height: _MicLivePill.heightAt(MediaQuery.textScalerOf(context)),
         alignment: AlignmentDirectional.centerStart,
         child: FittedBox(
           key: const Key('micLivePill'),

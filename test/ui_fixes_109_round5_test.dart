@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:echomic/ads.dart';
 import 'package:echomic/home_screen.dart';
 import 'package:echomic/main.dart';
@@ -428,6 +430,9 @@ void main() {
     // 2: unpinned, the chrome was drawn by plan 0 (the system scale without a
     // cap), so at large text the deck grew and Stop jumped when a card came.
     // (Round 6: the plan draws what is above the buttons, not the buttons.)
+    // Round 7: the chrome is still drawn as it was while pinned, but for the
+    // plan at the system scale without a cap, which never draws chrome that
+    // scrolls: past the cap the text above the buttons comes down to it.
     for (final name in ['S23 360x780', 'iPhone SE 375x667']) {
       for (final scale in scales) {
         testWidgets('$name at ${scale}x: a saved take, then dismissed',
@@ -442,7 +447,8 @@ void main() {
           expect(pinned(tester), isFalse);
           expect(tester.getRect(stop()), before);
           for (final chrome in ['liveStage', 'savedCard', 'pinnedMix']) {
-            expect(textScale(tester, find.byKey(Key(chrome))), drawn,
+            expect(textScale(tester, find.byKey(Key(chrome))),
+                min(drawn, kPinnedTextScaleMax),
                 reason: chrome);
           }
           await tester.tap(find.byTooltip('닫기'));
@@ -584,19 +590,20 @@ void main() {
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
     // Round 6: unpinned, the tap scrolls the page, to its top (reversed: its
-    // max extent), from wherever it is.
+    // max extent), from wherever it is. Round 7: not during a session (Stop
+    // stays within reach), so this is the idle page in a short window.
     for (final from in ['top', 'bottom']) {
       testWidgets(
           'a status-bar tap sends the unpinned page to its top, from the $from',
           (tester) async {
-        window(tester, const Size(375, 667), 1.0, top: 20, bottom: 0);
-        await pumpHome(tester, _Show.liveSaved);
+        window(tester, const Size(375, 400), 1.0, top: 20, bottom: 0);
+        await pumpHome(tester, _Show.idle);
         expect(pinned(tester), isFalse);
         final page = position(tester, _page);
         expect(page.pixels, 0);
         page.jumpTo(page.maxScrollExtent);
         await tester.pump();
-        final top = tester.getRect(find.byKey(const Key('liveStage')));
+        final top = tester.getRect(find.byKey(_deck));
         if (from == 'bottom') {
           page.jumpTo(0);
           await tester.pump();
@@ -605,7 +612,8 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(seconds: 2));
         expect(page.pixels, page.maxScrollExtent);
-        expect(tester.getRect(find.byKey(const Key('liveStage'))), top);
+        expect(page.pixels, greaterThan(0));
+        expect(tester.getRect(find.byKey(_deck)), top);
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
     }
   });

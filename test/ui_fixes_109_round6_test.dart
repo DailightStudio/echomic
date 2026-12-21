@@ -229,7 +229,9 @@ void main() {
             deckIcon(Icons.fiber_manual_record, Icons.check_rounded)),
       );
 
-  /// The buttons are where they were at [was], within 1 dp, and on screen.
+  /// The buttons are where they were at [was], within 1 dp, and on screen:
+  /// the whole 84 dp Start/Stop disc inside the page's viewport without
+  /// scrolling (round 7 A), under the mic row when there is one (round 7 B).
   void expectUnmoved(
       WidgetTester tester, ({Offset start, Offset record}) was, String when) {
     final now = buttons(tester);
@@ -238,6 +240,25 @@ void main() {
     expect((now.record - was.record).distance, lessThanOrEqualTo(1),
         reason: 'record moved by ${now.record - was.record} $when');
     expect(startStop().hitTestable(), findsOneWidget, reason: when);
+    final page = tester.getRect(find.byKey(_page));
+    final disc = Rect.fromCircle(center: now.start, radius: 42);
+    expect(position(tester, _page).pixels, 0, reason: when);
+    expect(disc.top, greaterThanOrEqualTo(page.top),
+        reason: 'the Start/Stop disc is cut off at the top $when');
+    expect(disc.bottom, lessThanOrEqualTo(page.bottom), reason: when);
+    final pill = find.byKey(_pill);
+    if (pill.evaluate().isNotEmpty) {
+      final rect = tester.getRect(pill);
+      final screen = Offset.zero & tester.view.physicalSize;
+      expect(rect.height, greaterThan(0), reason: when);
+      expect(rect.top, greaterThanOrEqualTo(tester.view.padding.top),
+          reason: 'the mic row is under the status bar $when');
+      expect(rect.left, greaterThanOrEqualTo(screen.left), reason: when);
+      expect(rect.right, lessThanOrEqualTo(screen.right), reason: when);
+      expect(rect.bottom, lessThanOrEqualTo(page.top),
+          reason: 'the page covers the mic row $when');
+      expect(pill.hitTestable(), findsOneWidget, reason: when);
+    }
     expect(caught(tester), isEmpty, reason: when);
   }
 
@@ -252,6 +273,17 @@ void main() {
     'narrow 300x500': (Size(300, 500), 24.0, 48.0),
     'tablet landscape 1280x800': (Size(1280, 800), 24.0, 24.0),
     'foldable landscape 900x700': (Size(900, 700), 24.0, 24.0),
+    // Round 7 A: split-screen windows shorter than the deck with two lines of
+    // captions under the buttons. The top of Stop was cut off (15 to 30 dp).
+    'short 360x360': (Size(360, 360), 24.0, 48.0),
+    'short 360x330': (Size(360, 330), 24.0, 24.0),
+    'short 411x300': (Size(411, 300), 24.0, 0.0),
+    // Round 7 B: around the height where the live chrome stops being pinned.
+    '360x700': (Size(360, 700), 24.0, 48.0),
+    '360x720': (Size(360, 720), 24.0, 48.0),
+    '393x700': (Size(393, 700), 24.0, 48.0),
+    '360x667': (Size(360, 667), 24.0, 48.0),
+    '393x640': (Size(393, 640), 24.0, 48.0),
   };
   const scales = [1.0, 1.3, 2.0, 3.1];
 
@@ -442,7 +474,8 @@ void main() {
   });
 
   // 3: unpinned, the settings (the primary scroll view) cannot scroll, so the
-  // tap did nothing.
+  // tap did nothing. Round 7 E: it still does nothing during a session, where
+  // the top of the page is a screen away from Stop.
   group('a status-bar tap', () {
     Future<void> tap(WidgetTester tester) async {
       tester.simulateStatusBarTap();
@@ -450,23 +483,48 @@ void main() {
       await tester.pump(const Duration(seconds: 2));
     }
 
+    // Too short for the idle chrome to be pinned.
+    void openShort(WidgetTester tester) =>
+        window(tester, const Size(375, 400), 1.0, top: 20, bottom: 0);
+
     testWidgets('scrolls the unpinned page to its top', (tester) async {
-      open(tester, 'iPhone SE 375x667', 1.0);
+      openShort(tester);
       await pumpHome(tester);
-      await start(tester);
-      await saveTake(tester);
       expect(pinned(tester), isFalse);
       final page = position(tester, _page);
-      // It opens at the bottom (reversed: 0), the live card above the window.
+      // It opens at the bottom (reversed: 0), the settings' top above the window.
       expect(page.pixels, 0);
       final body = tester.getRect(find.byKey(_page));
-      expect(tester.getRect(find.byKey(const Key('liveStage'))).bottom,
-          lessThanOrEqualTo(body.top));
+      expect(tester.getRect(find.byKey(_settings)).top, lessThan(body.top));
       await tap(tester);
       expect(page.maxScrollExtent, greaterThan(0));
       expect(page.pixels, page.maxScrollExtent);
-      expect(tester.getRect(find.byKey(const Key('liveStage'))).top, body.top);
+      expect(tester.getRect(find.byKey(_settings)).top, body.top);
       expect(caught(tester), isEmpty);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+    testWidgets('leaves the unpinned page alone during a session',
+        (tester) async {
+      for (final short in [false, true]) {
+        short ? openShort(tester) : open(tester, 'iPhone SE 375x667', 1.0);
+        await pumpHome(tester);
+        await start(tester);
+        await saveTake(tester);
+        expect(pinned(tester), isFalse);
+        final page = position(tester, _page);
+        expect(page.maxScrollExtent, greaterThan(0));
+        final stop = tester.getRect(startStop());
+        tester.simulateStatusBarTap();
+        for (var i = 0; i < 80; i++) {
+          await tester.pump(const Duration(milliseconds: 25));
+          expect(page.pixels, 0);
+          expect(tester.getRect(startStop()), stop);
+        }
+        expect(startStop().hitTestable(), findsOneWidget);
+        expect(caught(tester), isEmpty);
+        await tester.pumpWidget(const SizedBox());
+        Ads.resetForTesting();
+      }
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
     testWidgets('leaves the pinned page alone', (tester) async {
@@ -485,10 +543,8 @@ void main() {
 
     testWidgets('does not scroll the page under another screen',
         (tester) async {
-      open(tester, 'iPhone SE 375x667', 1.0);
+      openShort(tester);
       await pumpHome(tester);
-      await start(tester);
-      await saveTake(tester);
       expect(pinned(tester), isFalse);
       final navigator = Navigator.of(tester.element(find.byKey(_page)));
       navigator.push(MaterialPageRoute<void>(
@@ -500,6 +556,11 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(seconds: 1));
       expect(position(tester, _page).pixels, 0);
+      // In front again, it does.
+      await tap(tester);
+      final page = position(tester, _page);
+      expect(page.pixels, page.maxScrollExtent);
+      expect(page.pixels, greaterThan(0));
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
   });
 }
