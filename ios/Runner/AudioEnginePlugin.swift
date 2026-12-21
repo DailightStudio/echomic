@@ -36,6 +36,7 @@ final class AudioEnginePlugin: NSObject {
         let eventChannel = FlutterEventChannel(name: eventChannelName,
                                                binaryMessenger: messenger)
         let instance = AudioEnginePlugin()
+        isRecordingProvider = { [weak instance] in instance?.engine.isRecording ?? false }
         channel.setMethodCallHandler { call, result in
             instance.handle(call, result: result)
         }
@@ -157,11 +158,16 @@ final class AudioEnginePlugin: NSObject {
         }
     }
 
-    private static let minFreeBytes: Int64 = 200 * 1024 * 1024
+    static let minFreeBytes: Int64 = 200 * 1024 * 1024
     private static let maxRecordSeconds = 600
 
+    /// Whether the live engine records (main thread); read by FileEchoPlugin, which refuses to render then.
+    static var isRecordingProvider: () -> Bool = { false }
+
+    private func recordingsDir() -> URL? { AudioEnginePlugin.recordingsDirectory() }
+
     /// Documents/Recordings (app-private; not exposed to the Files app).
-    private func recordingsDir() -> URL? {
+    static func recordingsDirectory() -> URL? {
         guard let docs = FileManager.default.urls(for: .documentDirectory,
                                                   in: .userDomainMask).first else { return nil }
         let dir = docs.appendingPathComponent("Recordings", isDirectory: true)
@@ -789,7 +795,10 @@ final class MrImportPlugin: NSObject {
     private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         switch call.method {
         case "pick":
-            pickFile(result)
+            pickFile(result, kind: "pick")
+        case "pickUri":
+            // Same picker, no import: the picker's temp copy goes to file echo as it is.
+            pickFile(result, kind: "pickUri")
         case "deviceSongs":
             deviceSongs(result)
         case "cancelImport":
@@ -831,8 +840,8 @@ final class MrImportPlugin: NSObject {
 
     // MARK: pick (Files / iCloud Drive / provider apps)
 
-    private func pickFile(_ result: @escaping FlutterResult) {
-        guard beginPending("pick", result) else { return }
+    private func pickFile(_ result: @escaping FlutterResult, kind: String) {
+        guard beginPending(kind, result) else { return }
         guard let top = topViewController() else {
             result(FlutterError(code: "no_activity", message: "no view controller", details: nil))
             return
@@ -842,10 +851,23 @@ final class MrImportPlugin: NSObject {
         picker.allowsMultipleSelection = false
         picker.delegate = self
         picker.presentationController?.delegate = self
-        pendingKind = "pick"
+        pendingKind = kind
         pendingResult = result
         pickerOpen = true
         top.present(picker, animated: true)
+    }
+
+    /// `pickUri` answer: the picker's temp copy (`asCopy`) as a file URL, its name and duration. The copy is
+    /// removed by FileEchoPlugin when the render ends; one an abandoned flow leaves behind is removed by the
+    /// next pick (or purged by the system, it lives in the tmp directory). Work queue only.
+    private var lastPickedCopy: URL?
+
+    private func describePicked(_ url: URL) -> [String: Any] {
+        if let old = lastPickedCopy, old != url { FileEchoPlugin.removePickedCopy(old) }
+        lastPickedCopy = url
+        var r: [String: Any] = ["uri": url.absoluteString, "name": url.lastPathComponent]
+        if let ms = Self.probe(url) { r["durationMs"] = ms }
+        return r
     }
 
     // MARK: deviceSongs (music library; imports one song instead of listing)
@@ -1126,16 +1148,16 @@ extension MrImportPlugin: UIDocumentPickerDelegate, MPMediaPickerControllerDeleg
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         pickerOpen = false
-        guard pendingKind == "pick", let result = takePending() else { return }
+        guard let kind = pendingKind, kind == "pick" || kind == "pickUri", let result = takePending() else { return }
         guard let url = urls.first else { result(nil); return }
         work.async { [self] in
-            reply(result, importFile(url, removeSource: true))
+            reply(result, kind == "pickUri" ? describePicked(url) : importFile(url, removeSource: true))
         }
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
         pickerOpen = false
-        if pendingKind == "pick" { takePending()?(nil) }
+        if pendingKind == "pick" || pendingKind == "pickUri" { takePending()?(nil) }
     }
 
     func mediaPicker(_ mediaPicker: MPMediaPickerController, didPickMediaItems mediaItemCollection: MPMediaItemCollection) {
@@ -1160,7 +1182,7 @@ extension MrImportPlugin: UIDocumentPickerDelegate, MPMediaPickerControllerDeleg
         guard pickerOpen else { return }
         pickerOpen = false
         switch pendingKind {
-        case "pick": takePending()?(nil)
+        case "pick", "pickUri": takePending()?(nil)
         case "deviceSongs": takePending()?(["granted": true, "items": []])
         default: break
         }
@@ -1176,6 +1198,325 @@ extension MrImportPlugin: FlutterStreamHandler {
         let pending = held
         held.removeAll()
         pending.forEach { events($0) }
+        return nil
+    }
+
+    func onCancel(withArguments arguments: Any?) -> FlutterError? {
+        eventSink = nil
+        return nil
+    }
+}
+
+// MARK: - File echo
+
+/// One render's life cycle, shared by the main thread (cancel) and the render queue (finish). Exactly one of
+/// `cancel()` and `finish()` wins: a cancel that wins frees the plugin's job slot at once, the worker then emits
+/// nothing and removes whatever it produced; a render that finished first cannot be cancelled any more.
+final class FileEchoJob {
+    private let lock = NSLock()
+    private var state = 0  // 0 running, 1 cancelled, 2 finished
+
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return state == 1 }
+
+    func cancel() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if state != 0 { return false }
+        state = 1
+        return true
+    }
+
+    func finish() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if state != 0 { return false }
+        state = 2
+        return true
+    }
+}
+
+/// "Add echo to a file" (plan_grow_109 F3), same channel / event contract as Android's FileEchoPlugin:
+/// AVAudioFile decode in chunks, the shared C++ OfflineFx + WavWriter (ofx_* in DspBridge), result as
+/// `Documents/Recordings/echo_<name>.wav`. The file comes from MrImportPlugin's `pickUri` (the app's one
+/// document picker): a file URL of the picker's temp copy, removed here when the render ends.
+///
+/// Methods (channel `com.dailightstudio.echomic/file_echo`):
+///  - `supported` -> true.
+///  - `render {uri, maxSeconds, delayMs, feedback, tone, reverbMix}` -> true once started; refused with a
+///    FlutterError code `bad_args` | `busy` | `recording` | `no_space`.
+///  - `cancel` -> nil; the running render ends with an `error` event, code `cancelled`, at once.
+/// Events (`.../file_echo_events`): `{type: progress, p: 0..0.99}`, `{type: done, path}`,
+/// `{type: error, code: unreadable | write_failed | no_space | cancelled}`.
+///
+/// The WAV is written to `tmp/echo_render.tmp` and moved into the recordings directory only after the writer
+/// closed; cancel and errors delete it, and a leftover one (killed process) is deleted on register.
+final class FileEchoPlugin: NSObject {
+
+    static let shared = FileEchoPlugin()
+
+    private static let channelName = "com.dailightstudio.echomic/file_echo"
+    private static let eventChannelName = "com.dailightstudio.echomic/file_echo_events"
+    private static let chunkFrames = 4096
+    private static let minSeconds = 1
+    private static let maxSeconds = 600
+    /// OfflineFx::kMinSampleRate / kMaxSampleRate / kMaxTailSeconds (offline_fx.h).
+    private static let minRate = 8000
+    private static let maxRate = 192000
+    private static let tailSeconds = 8
+    /// When maxSeconds cuts the file the last part of the input fades out so the dry signal does not click.
+    private static let capFadeMs = 30
+    private static let stemMax = 60
+
+    /// One render at a time; also what keeps the temp file single-owner.
+    private let work = DispatchQueue(label: "file-echo")
+    // Main thread only.
+    private var eventSink: FlutterEventSink?
+    private var job: FileEchoJob?
+
+    static func register(with messenger: FlutterBinaryMessenger) {
+        let channel = FlutterMethodChannel(name: channelName, binaryMessenger: messenger)
+        let events = FlutterEventChannel(name: eventChannelName, binaryMessenger: messenger)
+        channel.setMethodCallHandler { call, result in
+            shared.handle(call, result: result)
+        }
+        events.setStreamHandler(shared)
+        // Behind any render already queued, so it cannot delete a live file.
+        shared.work.async { try? FileManager.default.removeItem(at: tempURL()) }
+    }
+
+    private static func tempURL() -> URL {
+        URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("echo_render.tmp")
+    }
+
+    // MARK: Method channel
+
+    private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        switch call.method {
+        case "supported":
+            result(true)
+        case "render":
+            render(call, result: result)
+        case "cancel":
+            if let j = job, j.cancel() {
+                job = nil
+                emit(["type": "error", "code": "cancelled"])
+            }
+            result(nil)
+        default:
+            result(FlutterMethodNotImplemented)
+        }
+    }
+
+    private func render(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        let args = call.arguments as? [String: Any] ?? [:]
+        guard let uri = args["uri"] as? String, let url = Self.fileURL(uri),
+              let maxS = (args["maxSeconds"] as? NSNumber)?.intValue else {
+            result(FlutterError(code: "bad_args", message: "uri (file) and maxSeconds required", details: nil))
+            return
+        }
+        let delayMs = (args["delayMs"] as? NSNumber)?.floatValue ?? 0
+        let feedback = (args["feedback"] as? NSNumber)?.floatValue ?? 0
+        let tone = (args["tone"] as? NSNumber)?.floatValue ?? 0
+        let reverbMix = (args["reverbMix"] as? NSNumber)?.floatValue ?? 0
+        if job != nil {
+            result(FlutterError(code: "busy", message: "a render is running", details: nil))
+            return
+        }
+        if AudioEnginePlugin.isRecordingProvider() {
+            result(FlutterError(code: "recording", message: "the live engine is recording", details: nil))
+            return
+        }
+        guard let dir = AudioEnginePlugin.recordingsDirectory() else {
+            result(FlutterError(code: "no_space", message: "Cannot create Recordings folder", details: nil))
+            return
+        }
+        if !Self.hasFreeSpace(dir) {
+            result(FlutterError(code: "no_space", message: "Less than 200 MB free", details: nil))
+            return
+        }
+        let j = FileEchoJob()
+        job = j
+        work.async { [self] in
+            let outcome = runRender(url: url, destDir: dir, maxSeconds: min(max(maxS, Self.minSeconds), Self.maxSeconds),
+                                    delayMs: delayMs, feedback: feedback, tone: tone, reverbMix: reverbMix, job: j)
+            if j.finish() {
+                DispatchQueue.main.async { [self] in
+                    guard job === j else { return }
+                    job = nil
+                    if outcome.code == "done" {
+                        emit(["type": "done", "path": outcome.path ?? ""])
+                    } else {
+                        emit(["type": "error", "code": outcome.code])
+                    }
+                }
+            } else if outcome.code == "done", let p = outcome.path {
+                // Cancelled (already reported) just after the last check: leave no file behind.
+                try? FileManager.default.removeItem(atPath: p)
+            }
+        }
+        result(true)
+    }
+
+    private func emit(_ event: [String: Any]) {
+        eventSink?(event)
+    }
+
+    // MARK: Render (work queue)
+
+    private struct Outcome {
+        let code: String  // done | cancelled | unreadable | write_failed | no_space
+        var path: String?
+    }
+
+    private func runRender(url: URL, destDir: URL, maxSeconds: Int, delayMs: Float, feedback: Float,
+                           tone: Float, reverbMix: Float, job: FileEchoJob) -> Outcome {
+        let fm = FileManager.default
+        let tmp = Self.tempURL()
+        try? fm.removeItem(at: tmp)
+        let scoped = url.startAccessingSecurityScopedResource()
+        var sink: OpaquePointer?
+        defer {
+            if let s = sink { ofx_end(s) }
+            try? fm.removeItem(at: tmp)  // no-op after a successful move
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            Self.removePickedCopy(url)
+        }
+
+        // DRM or an unsupported format fails here.
+        guard let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: true) else {
+            return Outcome(code: "unreadable")
+        }
+        if job.isCancelled { return Outcome(code: "cancelled") }
+        let format = file.processingFormat
+        let sr = Int(format.sampleRate.rounded())
+        let srcCh = Int(format.channelCount)
+        if sr < Self.minRate || sr > Self.maxRate || srcCh <= 0 { return Outcome(code: "unreadable") }
+        let outCh = srcCh <= 2 ? srcCh : 1
+        let capFrames = Int64(maxSeconds) * Int64(sr)
+        let fileFrames = file.length
+        let needSeconds = fileFrames > 0 ? Int(min(Int64(maxSeconds), (fileFrames + Int64(sr) - 1) / Int64(sr))) : maxSeconds
+        let need = Int64(sr) * Int64(outCh) * 2 * Int64(needSeconds + Self.tailSeconds)
+        if !Self.hasFreeSpace(destDir, need: need) || !Self.hasFreeSpace(tmp.deletingLastPathComponent(), need: need) {
+            return Outcome(code: "no_space")
+        }
+        guard let handle = tmp.path.withCString({
+            ofx_begin($0, Int32(sr), Int32(outCh), delayMs, feedback, tone, reverbMix)
+        }) else { return Outcome(code: "write_failed") }
+        sink = handle
+
+        let total = fileFrames > 0 ? max(min(capFrames, fileFrames), 1) : capFrames
+        // The cap cuts the input (not a natural end of the file): fade its last frames out.
+        let capCuts = fileFrames <= 0 || fileFrames > capFrames
+        let fadeFrames = capCuts ? Int(min(capFrames, Int64(sr) * Int64(Self.capFadeMs) / 1000)) : 0
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(Self.chunkFrames)) else {
+            return Outcome(code: "unreadable")
+        }
+        let mono = UnsafeMutablePointer<Float>.allocate(capacity: Self.chunkFrames)
+        defer { mono.deallocate() }
+        var fed: Int64 = 0
+        var lastPct = -1
+        while fed < capFrames {
+            if job.isCancelled { return Outcome(code: "cancelled") }
+            if fileFrames > 0 && file.framePosition >= fileFrames { break }
+            do {
+                try file.read(into: buffer, frameCount: AVAudioFrameCount(Self.chunkFrames))
+            } catch {
+                return Outcome(code: "unreadable")
+            }
+            let got = Int(buffer.frameLength)
+            if got <= 0 { break }
+            guard let data = buffer.floatChannelData?[0] else { return Outcome(code: "unreadable") }
+            let n = Int(min(Int64(got), capFrames - fed))
+            var chunk = data
+            if srcCh > 2 {
+                // OfflineFx handles mono and stereo; anything wider is averaged to mono.
+                let inv = 1 / Float(srcCh)
+                for f in 0..<n {
+                    var sum: Float = 0
+                    for c in 0..<srcCh { sum += data[f * srcCh + c] }
+                    mono[f] = sum * inv
+                }
+                chunk = mono
+            }
+            Self.fadeOutBeforeCap(chunk, frames: n, channels: outCh, start: fed, cap: capFrames, fade: fadeFrames)
+            if !ofx_feed(handle, chunk, Int32(n)) { return Outcome(code: "write_failed") }
+            fed += Int64(n)
+            let pct = Int(min(Double(fed) / Double(total), 1.0) * 99)
+            if pct != lastPct {
+                lastPct = pct
+                let p = Double(pct) / 100
+                DispatchQueue.main.async { [self] in
+                    if self.job === job, !job.isCancelled { emit(["type": "progress", "p": p]) }
+                }
+            }
+        }
+        if fed == 0 { return Outcome(code: "unreadable") }
+        if job.isCancelled { return Outcome(code: "cancelled") }
+        if !ofx_finish(handle) { return Outcome(code: "write_failed") }
+        if job.isCancelled { return Outcome(code: "cancelled") }
+
+        let stem = Self.outputStem(url.lastPathComponent)
+        var dest = destDir.appendingPathComponent("\(stem).wav")
+        var n = 2
+        while fm.fileExists(atPath: dest.path) {
+            dest = destDir.appendingPathComponent("\(stem)_\(n).wav")
+            n += 1
+        }
+        do { try fm.moveItem(at: tmp, to: dest) } catch { return Outcome(code: "write_failed") }
+        return Outcome(code: "done", path: dest.path)
+    }
+
+    // MARK: Helpers
+
+    /// `file://...` or a plain path; nil for anything else.
+    private static func fileURL(_ s: String) -> URL? {
+        if s.hasPrefix("/") { return URL(fileURLWithPath: s) }
+        guard let u = URL(string: s), u.isFileURL else { return nil }
+        return u
+    }
+
+    /// [need] more than the 200 MB margin is free on the volume of [dir].
+    private static func hasFreeSpace(_ dir: URL, need: Int64 = 0) -> Bool {
+        let free = (try? dir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+            .volumeAvailableCapacityForImportantUsage ?? 0
+        return free >= AudioEnginePlugin.minFreeBytes + need
+    }
+
+    /// Deletes [url] only when it is the document picker's temp copy (inside the tmp directory).
+    static func removePickedCopy(_ url: URL) {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath().path
+        let p = url.resolvingSymlinksInPath().path
+        if p.hasPrefix(tmpDir + "/") { try? FileManager.default.removeItem(at: url) }
+    }
+
+    /// Linear fade-out of the last [fade] frames before [cap], in place, for a chunk of [frames] interleaved
+    /// [channels]-channel frames starting at global frame [start]. The last frame keeps 1/(fade+1) of its level.
+    private static func fadeOutBeforeCap(_ buf: UnsafeMutablePointer<Float>, frames: Int, channels: Int,
+                                         start: Int64, cap: Int64, fade: Int) {
+        if fade <= 0 { return }
+        let first = max(cap - Int64(fade) - start, 0)
+        if first >= Int64(frames) { return }
+        for f in Int(first)..<frames {
+            let g = Float(cap - (start + Int64(f))) / Float(fade + 1)
+            for c in 0..<channels { buf[f * channels + c] *= g }
+        }
+    }
+
+    /// `echo_<name without extension>`: no path characters, at most 60 chars, `echo_audio` when empty.
+    static func outputStem(_ displayName: String) -> String {
+        var base = displayName
+        if let dot = base.lastIndex(of: "."), dot != base.startIndex { base = String(base[..<dot]) }
+        let bad = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "\\/:*?\"<>|"))
+        let mapped = String(String.UnicodeScalarView(base.unicodeScalars.map { bad.contains($0) ? Unicode.Scalar(UInt8(32)) : $0 }))
+        let words = mapped.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        let clean = String(words.trimmingCharacters(in: CharacterSet(charactersIn: ".")).prefix(stemMax))
+            .trimmingCharacters(in: .whitespaces)
+        return "echo_" + (clean.isEmpty ? "audio" : clean)
+    }
+}
+
+extension FileEchoPlugin: FlutterStreamHandler {
+    func onListen(withArguments arguments: Any?,
+                  eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+        eventSink = events
         return nil
     }
 

@@ -5,6 +5,10 @@
 // Relative include so no HEADER_SEARCH_PATHS build setting is needed.
 #include "../../android/app/src/main/cpp/pitch_corrector.h"
 #include "../../android/app/src/main/cpp/mr_player.h"
+#include "../../android/app/src/main/cpp/offline_fx.h"
+
+#include <new>
+#include <vector>
 
 struct PitchCorrectorHandle {
     PitchCorrector pc;
@@ -79,6 +83,44 @@ int64_t mr_position_ms(const MrPlayerHandle* h) { return h->mr.positionMs(); }
 int mr_state(const MrPlayerHandle* h) { return h->mr.state(); }
 
 int mr_end_count(const MrPlayerHandle* h) { return static_cast<int>(h->mr.endCount()); }
+
+struct OfxHandle {
+    OfflineFx fx;
+    WavWriter wav;
+    std::vector<float> buf;
+    int channels = 1;
+};
+
+OfxHandle* ofx_begin(const char* path, int sampleRate, int channels, float delayMs, float feedback,
+                     float tone, float reverbMix) {
+    if (!path) return nullptr;
+    auto* s = new (std::nothrow) OfxHandle();
+    if (!s) return nullptr;
+    const bool ok = s->fx.prepare(sampleRate, channels, delayMs, feedback, tone, reverbMix) &&
+                    s->wav.open(path, sampleRate, channels);
+    if (!ok) { delete s; return nullptr; }
+    s->channels = channels;
+    return s;
+}
+
+bool ofx_feed(OfxHandle* h, float* buf, int frames) {
+    if (!buf || frames <= 0) return false;
+    h->fx.process(buf, frames);
+    return h->wav.write(buf, frames);
+}
+
+bool ofx_finish(OfxHandle* h) {
+    constexpr int kTailChunk = 4096;
+    h->buf.resize(static_cast<size_t>(kTailChunk) * h->channels);
+    bool ok = true;
+    for (int n; ok && (n = h->fx.processTail(h->buf.data(), kTailChunk)) > 0;) {
+        ok = h->wav.write(h->buf.data(), n);
+    }
+    const bool closed = h->wav.close();
+    return ok && closed;
+}
+
+void ofx_end(OfxHandle* h) { delete h; }
 
 struct AtomicFloat {
     std::atomic<float> v;

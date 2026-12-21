@@ -59,6 +59,21 @@ int mr_state(const MrPlayerHandle* _Nonnull h);
 // Songs that played to their end since creation (wraps; compare for inequality only).
 int mr_end_count(const MrPlayerHandle* _Nonnull h);
 
+// File echo (offline render of a decoded file; android/app/src/main/cpp/offline_fx.h, plan_grow_109 F3).
+// One session per render, used by one thread (the render worker): echo -> reverb -> limiter, written as a
+// 16-bit WAV. Same chain and writer as Android's nativeOfx*.
+typedef struct OfxHandle OfxHandle;
+
+// NULL on any failure (rate outside 8000..192000, channels outside 1..2, cannot create the file).
+OfxHandle* _Nullable ofx_begin(const char* _Nonnull path, int sampleRate, int channels,
+                               float delayMs, float feedback, float tone, float reverbMix);
+// buf: interleaved float, frames * channels; processed in place, then written. False on a write error.
+bool ofx_feed(OfxHandle* _Nonnull h, float* _Nonnull buf, int frames);
+// Renders the tail, patches the header, closes the file. True only when the file is complete.
+bool ofx_finish(OfxHandle* _Nonnull h);
+// Frees the session (closes the file unpatched if ofx_finish was not reached).
+void ofx_end(OfxHandle* _Nullable h);
+
 // Lock-free float cell for main-thread -> render-thread parameter handoff
 // (std::atomic<float>, relaxed store/load; same design as the Android echo
 // params). Create/destroy on the control thread only; store/load any thread.

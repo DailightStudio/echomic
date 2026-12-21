@@ -19,6 +19,9 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         if let registrar = engine.registrar(forPlugin: "MrImportPlugin") {
             MrImportPlugin.register(with: registrar.messenger())
         }
+        if let registrar = engine.registrar(forPlugin: "FileEchoPlugin") {
+            FileEchoPlugin.register(with: registrar.messenger())
+        }
 
         let controller = FlutterViewController(engine: engine, nibName: nil, bundle: nil)
         let window = UIWindow(windowScene: windowScene)
