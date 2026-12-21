@@ -676,10 +676,13 @@ final class AudioEngine: NSObject {
     /// How often a running recording looks at the free space (tap thread, never the render thread).
     private static let spaceCheckInterval: TimeInterval = 1
 
-    /// Free bytes on the volume holding `url`; nil when it cannot be read.
+    /// Free bytes on the volume holding `url`, as writes see them (`volumeAvailableCapacityKey`, not the
+    /// "important usage" figure, which counts purgeable space a write cannot use); nil when unreadable.
+    /// A fresh URL per read: resource values are cached on a URL, and this one is read every second.
     private static func freeBytes(_ url: URL) -> Int64? {
-        (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-            .volumeAvailableCapacityForImportantUsage
+        let fresh = URL(fileURLWithPath: url.path)
+        return (try? fresh.resourceValues(forKeys: [.volumeAvailableCapacityKey]))
+            .flatMap { $0.volumeAvailableCapacity }.map { Int64($0) }
     }
 
     /// A reading below `min` is low; an unreadable one (nil) says nothing.
@@ -702,8 +705,7 @@ final class AudioEngine: NSObject {
     }
 
     private static func isVolumeNearlyFull(_ url: URL) -> Bool {
-        let free = (try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity
-        return (free ?? Int.max) < 2 * 1024 * 1024
+        (freeBytes(url) ?? Int64.max) < 2 * 1024 * 1024
     }
 
     /// Tap thread, recLock held: voice += the MR the singer heard while singing this buffer (delayed by

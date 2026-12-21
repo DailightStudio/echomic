@@ -260,6 +260,8 @@ void main() {
   tearDown(() {
     Analytics.logTap = null;
     sessionClock = DateTime.now;
+    final watch = Stopwatch()..start();
+    recordClock = () => watch.elapsed;
     MrController.available = false;
     Premium.reset();
     Ads.removed.value = false;
@@ -776,9 +778,14 @@ void main() {
     // ---- free cap: a saved take with the MR in it stops at 60 s without Premium ----
     group('free cap', () {
       late DateTime now;
+      var mono = Duration.zero; // the take's clock: never jumps
       final t0 = DateTime(2026, 12, 21, 12);
 
-      void moveTo(int seconds) => now = t0.add(Duration(seconds: seconds));
+      void moveTo(int seconds) {
+        now = t0.add(Duration(seconds: seconds));
+        mono = Duration(seconds: seconds);
+      }
+
       int stopCalls() =>
           audioCalls.where((c) => c.method == 'stopRecording').length;
 
@@ -826,7 +833,9 @@ void main() {
 
       setUp(() {
         now = t0;
+        mono = Duration.zero;
         sessionClock = () => now;
+        recordClock = () => mono;
       });
 
       testWidgets('a take with the MR is stopped and saved at 60 s',
@@ -857,6 +866,47 @@ void main() {
         expect(prefs.getInt('engSavedRecordings'), 1);
         // the MR keeps playing: nothing was sent to pause it
         expect(audioCalls.map((c) => c.method), isNot(contains('mrPause')));
+      });
+
+      testWidgets('the wall clock set back mid-take does not lift the cap',
+          (tester) async {
+        await startTake(tester);
+        await level(tester, 30);
+        // the user sets the clock back 2 h: only the monotonic clock moves on
+        now = t0.subtract(const Duration(hours: 2));
+        mono = const Duration(seconds: 59);
+        await send(tester, {'type': 'level', 'rms': 0.1, 'mrState': 2});
+        expect(stopCalls(), 0);
+        mono = const Duration(seconds: 60);
+        await send(tester, {'type': 'level', 'rms': 0.1, 'mrState': 2});
+        expect(stopCalls(), 1, reason: 'capped at 60 s of the take');
+      });
+
+      testWidgets('a wall clock forward correction does not cut early',
+          (tester) async {
+        await startTake(tester);
+        await level(tester, 10);
+        now = t0.add(const Duration(hours: 3));
+        await send(tester, {'type': 'level', 'rms': 0.1, 'mrState': 2});
+        expect(stopCalls(), 0);
+      });
+
+      testWidgets('a user stop in flight stays a user stop at the cap',
+          (tester) async {
+        final semantics = tester.ensureSemantics();
+        await startTake(tester);
+        await level(tester, 59);
+        await tester.tap(find.bySemanticsLabel('녹음 정지'));
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump();
+        expect(stopCalls(), 1, reason: 'the user stop');
+        await level(tester, 61); // native has not answered yet
+        expect(stopCalls(), 1, reason: 'the cap does not stop a second time');
+        await nativeStop(tester, 59500);
+        expect(logged['record_stop']!['reason'], 'user');
+        expect(find.text(kMrFreeCapMessage), findsNothing);
+        expect(find.byType(SnackBar), findsNothing);
+        semantics.dispose();
       });
 
       testWidgets('the 프리미엄 action logs the gate and opens the sheet',

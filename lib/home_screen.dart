@@ -109,6 +109,13 @@ String _stoppedMessage(String? reason) => switch (reason) {
 @visibleForTesting
 DateTime Function() sessionClock = DateTime.now;
 
+/// Monotonic clock for the length of a take (the free cap): unlike [sessionClock] it ignores wall clock
+/// changes. The level events carry no recorded duration, so the take is timed from the record-start event.
+@visibleForTesting
+Duration Function() recordClock = _processUptime;
+final Stopwatch _uptimeWatch = Stopwatch()..start();
+Duration _processUptime() => _uptimeWatch.elapsed;
+
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -123,9 +130,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   EchoSession? _session;
   bool _busy = false;
   bool _recording = false;
-  DateTime? _recStart;
+  Duration? _recStart; // recordClock at the record-start event
   // A stop for the MR free cap is on its way: native reports it as a user stop, the reason is ours.
   bool _mrCapStop = false;
+  // The user's own stop is on its way: it keeps its reason, the cap must not claim it.
+  bool _userStopPending = false;
   // Momentary auto-tune: on while the pad is pressed or the latch is set.
   bool _tunePressed = false;
   bool _tuneLatched = false;
@@ -215,7 +224,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             }
             final recStart = _recStart;
             if (recStart != null) {
-              final elapsed = sessionClock().difference(recStart);
+              final elapsed = recordClock() - recStart;
               _recSeconds.value = elapsed.inSeconds;
               _checkMrFreeCap(elapsed);
             }
@@ -247,8 +256,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               if (reason == _kLowSpaceReason) _lowSpaceNotice();
             }
             _mrCapStop = false;
+            _userStopPending = false;
             if (rec && !_recording) {
-              _recStart = sessionClock();
+              _recStart = recordClock();
             }
             _mr.setRecording(rec);
             if (!rec) _recStart = null;
@@ -717,6 +727,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   /// The MR and the monitoring keep running; only the recording stops.
   void _checkMrFreeCap(Duration elapsed) {
     if (_mrCapStop ||
+        _userStopPending ||
         !mrFreeCapReached(
             mrPlayed: _mr.playedInTake,
             elapsed: elapsed,
@@ -778,7 +789,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     try {
       if (_recording) {
         _haptic();
-        await _engine.stopRecording();
+        if (!_mrCapStop) _userStopPending = true;
+        try {
+          await _engine.stopRecording();
+        } catch (_) {
+          _userStopPending = false;
+          rethrow;
+        }
         return;
       }
       final result = await _engine.startRecording();
