@@ -56,7 +56,15 @@ const String _kFreqShiftKey = 'freqShift2';
 // Speaker mode: platform echo cancellation while the built-in speaker plays.
 const String _kSpeakerAecKey = 'speakerAec';
 const bool _kDefaultSpeakerAec = true;
-const String _kSpeakerHint = '스피커로 쓰면 스피커 모드가 자동으로 켜져 하울링을 줄입니다. 이어폰을 쓰면 더 또렷합니다.';
+// Echo-feedback ceiling in speaker mode: the comb's peak gain is 1/(1-fb), so
+// 0.35 (the karaoke preset) is +3.7 dB and leaves the frequency shifter's
+// ~6 dB anti-howl margin intact. The stored/UI value is left alone.
+const double kSpeakerMaxFeedback = 0.35;
+double effectiveFeedback(double fb, bool speakerMode) =>
+    speakerMode ? min(fb, kSpeakerMaxFeedback) : fb;
+
+const String _kSpeakerHint =
+    '스피커로 쓰면 스피커 모드가 자동으로 켜져 하울링을 줄입니다. 이어폰을 쓰면 더 또렷합니다.';
 
 const String _kGuideShownKey = 'guideShown';
 const String _kPitchViewKey = 'pitchView';
@@ -70,8 +78,7 @@ String _signedDb(double db) {
   return '${r > 0 ? '+' : ''}$r dB';
 }
 
-const String _kStartFailed =
-    '마이크를 시작하지 못했습니다. 마이크를 쓰는 다른 앱을 닫고 다시 시작해 주세요.';
+const String _kStartFailed = '마이크를 시작하지 못했습니다. 마이크를 쓰는 다른 앱을 닫고 다시 시작해 주세요.';
 const int _kHeadsetHintSessions = 3;
 const String _kBackgroundHint = '앱 화면을 연 채로 시작을 눌러 주세요.';
 const String _kRestartHint = '오디오 상태를 받지 못했습니다. 앱을 닫았다가 다시 열어 주세요.';
@@ -157,8 +164,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             final rms = (event['rms'] as double? ?? 0.0).clamp(0.0, 1.0);
             if ((rms - _rmsLevel.value).abs() > 0.005) _rmsLevel.value = rms;
             if (_pitchView) {
-              final m = _pitchSmoother
-                  .add((event['hz'] as num?)?.toDouble() ?? 0);
+              final m =
+                  _pitchSmoother.add((event['hz'] as num?)?.toDouble() ?? 0);
               // Nothing to redraw while silent: skip the 20 Hz repaint.
               final changed =
                   m != null || _pitchHistory.values.any((v) => v != null);
@@ -303,13 +310,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _applyRoute(RouteInfo info) {
     if (!mounted) return;
+    final wasSpeakerAec = _speakerAec;
     setState(() {
       _output = info.output;
       _latencyMs = info.latencyMs;
       _speakerAec = info.speakerAec;
       if (_running) _status = _runningStatus();
     });
+    if (info.speakerAec != wasSpeakerAec) _sendFeedback();
   }
+
+  Future<void> _sendFeedback() =>
+      _engine.setEchoFeedback(effectiveFeedback(_echoFeedback, _speakerAec));
 
   // [since]: the _routeEvents count when this read was asked for; defaults to
   // now. Delayed reads pass the count from when they were scheduled.
@@ -457,13 +469,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _reverbMix = preset.reverb;
     });
     _engine.setEchoDelay(_echoDelayMs);
-    _engine.setEchoFeedback(_echoFeedback);
+    _sendFeedback();
     _engine.setReverbMix(_reverbMix);
     _savePrefs();
   }
 
   bool _isPresetActive(_Preset p) =>
-      _echoDelayMs == p.delayMs && _echoFeedback == p.feedback && _reverbMix == p.reverb;
+      _echoDelayMs == p.delayMs &&
+      _echoFeedback == p.feedback &&
+      _reverbMix == p.reverb;
 
   // Puts every advanced control back where a fresh install has it.
   void _resetAdvanced() {
@@ -515,8 +529,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     } catch (e) {
       debugPrint('share failed: $e');
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('공유할 수 없습니다.')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('공유할 수 없습니다.')));
       }
     }
   }
@@ -558,15 +572,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
     final on = _tuneOn;
     if (on == wasOn) return;
-    _engine.setAutotuneHold(on).catchError(
-        (Object e) => debugPrint('setAutotuneHold failed: $e'));
+    _engine
+        .setAutotuneHold(on)
+        .catchError((Object e) => debugPrint('setAutotuneHold failed: $e'));
     if (on) {
       _tuneStart = DateTime.now();
     } else {
       final started = _tuneStart;
       _tuneStart = null;
       if (started != null) {
-        Analytics.autotuneHold(DateTime.now().difference(started).inMilliseconds);
+        Analytics.autotuneHold(
+            DateTime.now().difference(started).inMilliseconds);
       }
     }
   }
@@ -601,7 +617,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final adShown = await StopInterstitial.maybeShow(played);
     if (played < const Duration(seconds: 60)) return;
     await Engagement.realSessionEnded();
-    await Reminder.maybeScheduleAfterSession(endedAt: endedAt, adShown: adShown);
+    await Reminder.maybeScheduleAfterSession(
+        endedAt: endedAt, adShown: adShown);
     await Engagement.maybeAskReview(
       adShown: adShown,
       canPrompt: () => mounted && !_running && !_busy,
@@ -640,8 +657,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       } else {
         final PermissionStatus mic = await Permission.microphone.request();
         if (!mic.isGranted) {
-          Analytics.startFailed(
-              mic.isPermanentlyDenied ? 'permission_permanent' : 'permission_denied');
+          Analytics.startFailed(mic.isPermanentlyDenied
+              ? 'permission_permanent'
+              : 'permission_denied');
           setState(() {
             _status = '권한 필요';
             _hint = '마이크 권한을 허용해야 시작할 수 있습니다.';
@@ -650,7 +668,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
                 content: Text('설정에서 마이크 권한을 허용해 주세요'),
-                action: SnackBarAction(label: '설정 열기', onPressed: openAppSettings),
+                action:
+                    SnackBarAction(label: '설정 열기', onPressed: openAppSettings),
               ),
             );
           }
@@ -678,7 +697,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         await _engine.setBoost(_boostEnabled);
         await _engine.setGain(_gain);
         await _engine.setEchoDelay(_echoDelayMs);
-        await _engine.setEchoFeedback(_echoFeedback);
+        await _sendFeedback();
         await _engine.setReverbMix(_reverbMix);
         await _engine.setMasterVolume(_masterVolume);
         await _engine.setGateThreshold(_gateThresholdDb);
@@ -712,8 +731,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     } catch (e) {
       debugPrint('toggle failed: $e');
       if (!_running && !engineStarted) {
-        Analytics.startFailed(
-            e is PlatformException && e.code == 'background' ? 'background' : 'error');
+        Analytics.startFailed(e is PlatformException && e.code == 'background'
+            ? 'background'
+            : 'error');
       }
       if (e is PlatformException && e.code == 'background') {
         setState(() {
@@ -813,10 +833,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                   ChoiceChip(
                                     showCheckmark: false,
                                     visualDensity: VisualDensity.compact,
-                                    padding:
-                                        const EdgeInsets.symmetric(horizontal: 6),
-                                    labelPadding:
-                                        const EdgeInsets.only(left: 2, right: 4),
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 6),
+                                    labelPadding: const EdgeInsets.only(
+                                        left: 2, right: 4),
                                     label: Text(preset.name),
                                     selected: _isPresetActive(preset),
                                     onSelected: (_) => _applyPreset(preset),
@@ -842,11 +862,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               value: _echoFeedback,
                               min: 0.0,
                               max: 0.8,
-                              valueLabel: '${(_echoFeedback * 100).round()}%',
+                              valueLabel: _speakerAec &&
+                                      _echoFeedback > kSpeakerMaxFeedback
+                                  ? '${(_echoFeedback * 100).round()}% (스피커 모드 최대 ${(kSpeakerMaxFeedback * 100).round()}%)'
+                                  : '${(_echoFeedback * 100).round()}%',
                               onChanged: (v) {
                                 setState(() => _echoFeedback = v);
-                                _sendParam('echoFeedback',
-                                    () => _engine.setEchoFeedback(v));
+                                _sendParam('echoFeedback', _sendFeedback);
                               },
                               onChangeEnd: (_) => _savePrefs(),
                             ),
