@@ -299,6 +299,47 @@ void main() {
       }
     });
 
+    // A slow vibrato leaves a fraction of a cycle on a note this short, and
+    // the smoother holds its last pitch for 2 frames past the end: together a
+    // slope of up to twice the vibrato's amplitude over 300-600 ms. Accuracy,
+    // lowest of 20 seeds, 1fb07b3 -> before this fix (b5cdfb4) -> now:
+    // 4 Hz +-50 c, 6 frames 59 -> 0 -> 85; 4 Hz +-60 c, 11 frames 65 -> 6 -> 79;
+    // 4.5 Hz +-50 c, 6 frames 52 -> 79 -> 86 (only the 4 Hz ones were charged).
+    test(
+        'notes of 300-550 ms with a slow vibrato score no lower than at 1fb07b3',
+        () {
+      for (final (hz, cents, lo, hi, floor) in [
+        (4.0, 40.0, 6, 6, 68),
+        (4.0, 50.0, 6, 6, 59),
+        (4.0, 50.0, 6, 11, 61),
+        (4.0, 60.0, 6, 6, 51),
+        (4.0, 60.0, 10, 10, 65),
+        (4.0, 60.0, 11, 11, 65),
+        (4.5, 50.0, 6, 6, 52),
+        (4.5, 50.0, 6, 11, 64),
+        (4.5, 60.0, 6, 6, 42),
+      ]) {
+        final t = accuracyOverSeeds(
+            (s) => shortNotes(s,
+                vibratoCents: cents,
+                vibratoHz: hz,
+                minFrames: lo,
+                maxFrames: hi),
+            seeds: kSeeds20);
+        expect(lowest(t), greaterThanOrEqualTo(floor),
+            reason: '+-$cents cents at $hz Hz, $lo-$hi frames: $t');
+      }
+    });
+
+    test('a slope of the same size between neighbours is still a glide', () {
+      // The note above, but continuous with the next one: the runs are cut by
+      // steps, not bounded by silence, so the trend still counts.
+      final t = overSeeds(
+          (s) => glide(0.2, vibratoCents: 50, vibratoHz: 4.0, seed: s),
+          seeds: kSeeds20);
+      expect(highest(t), lessThanOrEqualTo(30), reason: '$t');
+    });
+
     test('the way people sing scores within 4 of what it did', () {
       // singer(), seeds 1-20, as 74029dc scored them. Now 87 86 88 89 88 92
       // 87 88 89 88 91 87 90 90 90 93 90 88 90 87.
@@ -375,8 +416,7 @@ void main() {
     // as 40-43, now 39-40.
     for (final off in [10.0, 20.0, 30.0, 40.0]) {
       test('${off.round()} cents flat', () {
-        final plain = accuracyOverSeeds(
-            (s) => song(seed: s, offsetCents: -off),
+        final plain = accuracyOverSeeds((s) => song(seed: s, offsetCents: -off),
             seeds: kSeeds20);
         for (final a in plain) {
           expect(a, closeTo(100 - 2 * off, 2), reason: '$plain');
@@ -439,7 +479,8 @@ void main() {
       expect(lowest(t), greaterThanOrEqualTo(95), reason: '$t');
     });
 
-    test('+-200 and +-250 cents are scored wherever the smoother lets a note '
+    test(
+        '+-200 and +-250 cents are scored wherever the smoother lets a note '
         'through', () {
       // Nearly every frame reaches the scorer at every rate (99-100 %), with
       // two exceptions that are the smoother's, not the scorer's:

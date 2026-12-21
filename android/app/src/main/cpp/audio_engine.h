@@ -83,6 +83,7 @@ public:
     void mrMarkEnd()                      { mr_.markEnd(); }
     int64_t mrPositionMs() const          { return mr_.positionMs(); }
     int mrState() const                   { return mr_.state(); }
+    int mrEndCount() const                { return static_cast<int>(mr_.endCount()); }
     // Re-reads the stream latencies and moves the recording delay when they changed by >= 10 ms (never
     // while recording). Skips the tick when a stream (re)open holds the lifecycle lock.
     void updateMrRecordDelay();

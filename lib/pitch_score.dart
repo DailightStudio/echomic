@@ -87,6 +87,11 @@ class PitchScorer {
   /// notes, not one.
   static const double _stepSemitones = 0.75;
 
+  /// A run of at most this many frames (600 ms: 300-550 ms of voice plus the
+  /// frames the smoother holds at its end) with silence on both sides is one
+  /// short note, not a stretch of a glide.
+  static const int _shortNoteFrames = 12;
+
   final List<double> _run = <double>[]; // raw frames of the current run
   double _runSum = 0; // sum of _run, kept so a frame is O(1)
   final List<double> _window =
@@ -98,6 +103,9 @@ class PitchScorer {
   int _low = 0;
   int _high = 0;
   int _voicedFrames = 0;
+  // Whether the run began after silence (or at the start) rather than being
+  // the part of continuous voicing left after a step or the length cap.
+  bool _afterSilence = true;
 
   int get _minHeldFrames => (minHeldMs / frameMs).ceil();
 
@@ -112,11 +120,12 @@ class PitchScorer {
     _low = 0;
     _high = 0;
     _voicedFrames = 0;
+    _afterSilence = true;
   }
 
   void add(double? midi) {
     if (midi == null || !midi.isFinite) {
-      _closeRun();
+      _closeRun(silenceAfter: true);
       _window.clear();
       _windowSum = 0;
       return;
@@ -257,7 +266,9 @@ class PitchScorer {
     return value < lo || value > hi;
   }
 
-  void _closeRun() {
+  /// Ends the run. [silenceAfter]: it ended because voicing stopped, not
+  /// because a step or the length cap cut it.
+  void _closeRun({bool silenceAfter = false}) {
     final n = _run.length;
     if (n >= _minHeldFrames) {
       // The way into a note and out of it are not the note: a frame at either
@@ -295,12 +306,17 @@ class PitchScorer {
       // glide tilts both the same way. Within the slack the note is held and
       // the trend costs nothing; beyond it the run is a glide and all of the
       // trend counts as off-pitch.
-      final slack = math.max(
-          _driftSlack, _driftPerSecond * (n - 1) * frameMs / 1000);
-      final both =
-          slope * whole > 0 ? math.min(slope.abs(), whole.abs()) : 0.0;
+      final slack =
+          math.max(_driftSlack, _driftPerSecond * (n - 1) * frameMs / 1000);
+      final both = slope * whole > 0 ? math.min(slope.abs(), whole.abs()) : 0.0;
       final trend = both * (n - 1);
-      final drift = trend > slack ? trend : 0.0;
+      // A short note with silence on both sides has no neighbours to glide
+      // from or to. A vibrato cycle cut short and the frames the smoother
+      // holds at the end look just like a slow slope over 300-600 ms (up to
+      // about twice the vibrato's amplitude), and a run of such length from
+      // an actual glide is cut by its steps, not bounded by silence.
+      final short = _afterSilence && silenceAfter && n <= _shortNoteFrames;
+      final drift = trend > slack && !short ? trend : 0.0;
       _noteDevCents.add(math.max((center - note).abs(), drift) * 100);
       _noteFrames.add(n);
       for (var i = 1; i < n; i++) {
@@ -311,6 +327,7 @@ class PitchScorer {
     }
     _run.clear();
     _runSum = 0;
+    _afterSilence = silenceAfter;
   }
 
   /// Null until there is enough singing to judge (20 s voiced, 8 held notes).
@@ -325,6 +342,7 @@ class PitchScorer {
       .._low = _low
       .._high = _high
       .._voicedFrames = _voicedFrames
+      .._afterSilence = _afterSilence
       .._run.addAll(_run);
     snap._closeRun();
     if (snap._noteDevCents.length < minHeldNotes) return null;

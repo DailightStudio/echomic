@@ -50,6 +50,7 @@ class MrTransportTest {
         override fun markEnd() { log += "end" }
         override fun positionMs() = 0L
         override fun state() = st
+        override fun endCount() = 0
     }
 
     private inner class FakeSource(
@@ -242,6 +243,55 @@ class MrTransportTest {
         assertEquals(0, nat.pushed)
         nat.consumed = 1
         waitFor("push after block") { nat.pushed > 0 }
+    }
+
+    // A handover that arrives while the previous one's guard is still armed (no block has stored a tail
+    // since) must not loosen it: the content of the full ring is still "in flight" for the old block.
+    private fun fullRingPlaying(): Triple<FakeNative, MrTransport, Map<String, () -> PcmSource>> {
+        val nat = FakeNative(running = true)
+        nat.st = MrTransport.STATE_PLAYING
+        val sources = mapOf<String, () -> PcmSource>(
+            "a" to { FakeSource("a", 2_000_000) },
+            "b" to { FakeSource("b", 2_000_000) },
+        )
+        val t = make(nat, sources)
+        load(t, "a")
+        val cap = nat.capacity - MrTransport.SEEK_RESERVE_FRAMES
+        waitFor("guarded prefill") { nat.pushed > cap - MrTransport.CHUNK_FRAMES }
+        nat.consumed = 1  // a block stored its tail: guard released
+        waitFor("full ring") { nat.freeFrames() < MrTransport.CHUNK_FRAMES }
+        return Triple(nat, t, sources)
+    }
+
+    @Test fun secondSeekWhileGuardArmedKeepsTheGuard() {
+        val (nat, t, _) = fullRingPlaying()
+        t.seek(2000)
+        t.seek(3000)
+        waitFor("beginSeek 3000") { "beginSeek(3000)" in log }
+        Thread.sleep(150)
+        assertEquals(0, nat.pushed)
+        nat.consumed = 1
+        waitFor("push after block") { nat.pushed > 0 }
+    }
+
+    @Test fun seekAfterLoadWhileGuardArmedKeepsTheGuard() {
+        val (nat, t, _) = fullRingPlaying()
+        assertNull(load(t, "b").error)
+        t.seek(3000)
+        waitFor("beginSeek 3000") { "beginSeek(3000)" in log }
+        Thread.sleep(150)
+        assertEquals(0, nat.pushed)
+    }
+
+    @Test fun loadAfterSeekWhileGuardArmedKeepsTheGuard() {
+        val (nat, t, _) = fullRingPlaying()
+        t.seek(2000)
+        waitFor("beginSeek 2000") { "beginSeek(2000)" in log }
+        val loads = nat.loaded
+        assertNull(load(t, "b").error)
+        assertEquals(loads + 1, nat.loaded)
+        Thread.sleep(150)
+        assertEquals(0, nat.pushed)
     }
 
     @Test fun staleThreadNeverTouchesTheNextOwner() {

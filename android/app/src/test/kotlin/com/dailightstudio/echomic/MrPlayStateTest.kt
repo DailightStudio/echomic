@@ -98,6 +98,26 @@ class MrPlayStateTest {
         assertTrue(s.onPlay(ended))
     }
 
+    // Seek to ~the end, play: the restart plays a few ms and ends again before a poll sees anything but
+    // ENDED. Native's end count moved on, so that is a real end: the focus must go.
+    @Test fun restartThatEndedAgainWithinOnePollAbandonsFocus() {
+        val s = MrPlayState()
+        assertTrue(s.onPoll(ended, 1))
+        s.onSeek(ended, 1)
+        assertFalse(s.onPlay(ended, 1))
+        assertFalse("the restart has not ended yet", s.onPoll(ended, 1))
+        assertTrue("it ended again: no focus kept forever", s.onPoll(ended, 2))
+        assertTrue("and the next play must rewind", s.onPlay(ended, 2))
+    }
+
+    @Test fun rewindThatEndedAgainWithinOnePollAbandonsFocus() {
+        val s = MrPlayState()
+        assertTrue(s.onPlay(ended, 1))
+        assertFalse(s.onPoll(ended, 1))
+        assertTrue(s.onPoll(ended, 2))
+        assertTrue(s.onPlay(ended, 2))
+    }
+
     @Test fun errorAbandonsAndOtherStatesDoNot() {
         val s = MrPlayState()
         assertTrue(s.onPoll(MrPlayState.STATE_ERROR))

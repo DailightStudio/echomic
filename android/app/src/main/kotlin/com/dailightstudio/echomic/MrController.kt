@@ -55,7 +55,7 @@ class MrController(
                 if (ms == null) {
                     result.error("bad_args", "ms missing", null)
                 } else {
-                    state.onSeek(nat.state())
+                    state.onSeek(nat.state(), nat.endCount())
                     transport.seek(ms)
                     result.success(null)
                 }
@@ -84,7 +84,7 @@ class MrController(
 
     /** Every poll tick, with the native state: after the end of the track or an error nothing plays. */
     fun onPoll(nativeState: Int) {
-        if (state.onPoll(nativeState)) focus.abandon()
+        if (state.onPoll(nativeState, nat.endCount())) focus.abandon()
     }
 
     /** Debug builds: 10 s of 440 Hz mono at 44.1 kHz through the transport (the single producer). */
@@ -155,7 +155,7 @@ class MrController(
         // A denied request (e.g. during a call) still plays: the mic session is the product and a
         // device that refuses focus must not lose the feature. Loss later pauses us.
         focus.request()
-        if (state.onPlay(s)) transport.seek(0)  // ended, no seek of the user waiting: replay from the start
+        if (state.onPlay(s, nat.endCount())) transport.seek(0)  // ended, no seek of the user waiting: replay from the start
         nat.setPlaying(true)
         transport.wake()
         return true

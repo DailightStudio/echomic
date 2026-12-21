@@ -250,6 +250,9 @@ public:
     int64_t positionFrames() const { return posFrames_.load(std::memory_order_relaxed); }
     int64_t durationMs() const { return durationMs_.load(std::memory_order_relaxed); }
     uint32_t underruns() const { return underruns_.load(std::memory_order_relaxed); }
+    // Counts every time the audio thread reached the end of a song (state() turning kStateEnded);
+    // never reset. A reader that saw kStateEnded earlier tells a new end from the old one by it.
+    uint32_t endCount() const { return endCount_.load(std::memory_order_relaxed); }
     int state() const {
         if (!loaded_.load(std::memory_order_relaxed)) return kStateNone;
         if (unsupp_.load(std::memory_order_relaxed)) return kStateError;
@@ -526,6 +529,7 @@ private:
                         MR_TEST_ON_END(this);
                         // a load() published since this block started owns ended_/playing_ now
                         if (cfFlushGen_.load(std::memory_order_relaxed) == seenFlush_) {
+                            endCount_.fetch_add(1, std::memory_order_relaxed);
                             ended_.store(true, std::memory_order_relaxed);
                             playing_.store(false, std::memory_order_relaxed);
                         }
@@ -593,6 +597,7 @@ private:
     std::atomic<int64_t> posFrames_{0}, posMs_{0}, durationFrames_{0}, durationMs_{0};
     std::atomic<int> fileRate_{0};
     std::atomic<uint32_t> underruns_{0};
+    std::atomic<uint32_t> endCount_{0};
     std::atomic<int64_t> histLo_{0}, histHi_{0};
 
     // consumer-owned

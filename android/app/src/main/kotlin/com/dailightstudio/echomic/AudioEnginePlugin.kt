@@ -84,6 +84,7 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
         override fun markEnd() = nativeMrMarkEnd()
         override fun positionMs() = nativeMrPositionMs()
         override fun state() = nativeMrState()
+        override fun endCount() = nativeMrEndCount()
     }
     private val mrLazy = lazy {
         MrController(appContext, mrNative, ::nativeIsRunning, ::nativeIsRecording) { eventSink?.success(it) }
@@ -489,6 +490,7 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
     private external fun nativeMrMarkEnd()
     private external fun nativeMrPositionMs(): Long
     private external fun nativeMrState(): Int
+    private external fun nativeMrEndCount(): Int
     private external fun nativeMrUpdateDelay()
 
     companion object {

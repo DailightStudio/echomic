@@ -79,13 +79,12 @@ List<double?> song({
     final len = minFrames + rnd.nextInt(maxFrames - minFrames + 1);
     final phase = rnd.nextDouble() * 2 * math.pi;
     for (var i = 0; i < len; i++) {
-      final scoop =
-          i < scoopFrames ? -scoopCents * (1 - i / scoopFrames) : 0.0;
+      final scoop = i < scoopFrames ? -scoopCents * (1 - i / scoopFrames) : 0.0;
       final left = len - 1 - i;
       final fall =
           left < fallFrames ? -fallCents * (1 - left / fallFrames) : 0.0;
-      final vib = vibratoCents *
-          math.sin(2 * math.pi * vibratoHz * i * 0.05 + phase);
+      final vib =
+          vibratoCents * math.sin(2 * math.pi * vibratoHz * i * 0.05 + phase);
       final jitter = jitterCents == 0 ? 0.0 : jitterCents * _gauss(wobble);
       out.add(note + (offsetCents + scoop + fall + vib + jitter) / 100);
     }
@@ -128,8 +127,7 @@ List<double?> singer({
     final vibHz = 5 + 1.2 * rnd.nextDouble();
     final phase = rnd.nextDouble() * 2 * math.pi;
     for (var i = 0; i < len; i++) {
-      final scoop =
-          i < scoopFrames ? -scoopCents * (1 - i / scoopFrames) : 0.0;
+      final scoop = i < scoopFrames ? -scoopCents * (1 - i / scoopFrames) : 0.0;
       final left = len - 1 - i;
       final fall =
           left < fallFrames ? -fallCents * (1 - left / fallFrames) : 0.0;
@@ -233,8 +231,7 @@ List<double?> siren(double stPerFrame,
     for (var f = 0; f < frames; f++)
       60 +
           semitones * (1 - (2 * ((f % period) / period) - 1).abs()) +
-          (vibratoCents *
-                      math.sin(2 * math.pi * vibratoHz * f * 0.05 + phase) +
+          (vibratoCents * math.sin(2 * math.pi * vibratoHz * f * 0.05 + phase) +
                   jitterCents * _gauss(rnd)) /
               100,
   ];
@@ -285,8 +282,7 @@ int middle(List<int?> totals) {
 }
 
 int mean(List<int?> totals) =>
-    (totals.map((t) => t ?? 0).reduce((a, b) => a + b) / totals.length)
-        .round();
+    (totals.map((t) => t ?? 0).reduce((a, b) => a + b) / totals.length).round();
 
 const List<int> kSeeds20 = [
   1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, //
@@ -315,8 +311,17 @@ List<double?> fall100(int seed) =>
     song(seed: seed, fallCents: 100, fallFrames: 3);
 List<double?> fall150Short(int seed) =>
     song(seed: seed, maxFrames: 12, fallCents: 150, fallFrames: 4);
-List<double?> shortNotes(int seed, {double vibratoCents = 30}) =>
-    song(seed: seed, maxFrames: 11, vibratoCents: vibratoCents);
+List<double?> shortNotes(int seed,
+        {double vibratoCents = 30,
+        double vibratoHz = 5.5,
+        int minFrames = 6,
+        int maxFrames = 11}) =>
+    song(
+        seed: seed,
+        minFrames: minFrames,
+        maxFrames: maxFrames,
+        vibratoCents: vibratoCents,
+        vibratoHz: vibratoHz);
 
 /// Accuracy (not the total) of [make] over [seeds].
 List<int?> accuracyOverSeeds(List<double?> Function(int seed) make,
@@ -342,7 +347,8 @@ void main() {
   for (final c in [50.0, 100.0, 200.0, 250.0]) {
     for (final hz in [3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5]) {
       final reach = reachingOverPhases(c, hz);
-      row('+-${c.round()} c $hz Hz, 2 s notes, 20 phases',
+      row(
+          '+-${c.round()} c $hz Hz, 2 s notes, 20 phases',
           '${_spread(overPhases(c, hz))}, '
               '${reach.reduce(math.min)}-${reach.reduce(math.max)}% reach it');
     }
@@ -366,36 +372,42 @@ void main() {
   for (final v in [0.05, 0.1, 0.2]) {
     for (final c in [30.0, 40.0, 60.0]) {
       for (final hz in [4.5, 5.5]) {
-        row('glide $v, +-${c.round()} c $hz Hz vibrato (20 seeds)',
+        row(
+            'glide $v, +-${c.round()} c $hz Hz vibrato (20 seeds)',
             _three(overSeeds(
                 (s) => glide(v, vibratoCents: c, vibratoHz: hz, seed: s),
                 seeds: kSeeds20)));
       }
     }
     for (final j in [15.0, 20.0, 25.0]) {
-      row('glide $v, jitter sd ${j.round()} c (20 seeds)',
+      row(
+          'glide $v, jitter sd ${j.round()} c (20 seeds)',
           _three(overSeeds((s) => glide(v, jitterCents: j, seed: s),
               seeds: kSeeds20)));
     }
-    row('glide $v, +-40 c 5.5 Hz, jitter 15 c (20 seeds)',
+    row(
+        'glide $v, +-40 c 5.5 Hz, jitter 15 c (20 seeds)',
         _three(overSeeds(
             (s) => glide(v, vibratoCents: 40, jitterCents: 15, seed: s),
             seeds: kSeeds20)));
   }
   for (final v in [0.05, 0.1, 0.2]) {
     for (final c in [30.0, 50.0, 60.0]) {
-      row('siren $v, +-${c.round()} c 5.5 Hz vibrato (20 seeds)',
+      row(
+          'siren $v, +-${c.round()} c 5.5 Hz vibrato (20 seeds)',
           _three(overSeeds((s) => siren(v, vibratoCents: c, seed: s),
               seeds: kSeeds20)));
     }
-    row('siren $v, jitter sd 20 c (20 seeds)',
+    row(
+        'siren $v, jitter sd 20 c (20 seeds)',
         _three(overSeeds((s) => siren(v, jitterCents: 20, seed: s),
             seeds: kSeeds20)));
   }
 
   for (final (sec, c) in [(8.0, 40.0), (4.0, 25.0), (2.0, 25.0), (4.0, 40.0)]) {
     for (final vib in [0.0, 30.0]) {
-      row('$sec s notes, +${c.round()} -> -${c.round()} c, '
+      row(
+          '$sec s notes, +${c.round()} -> -${c.round()} c, '
           '+-${vib.round()} c vibrato',
           scoreSung(driftingNotes(
                   seconds: sec, fromCents: c, toCents: -c, vibratoCents: vib))
@@ -403,14 +415,17 @@ void main() {
     }
   }
 
-  row('melisma: 7 x 150 ms after each note (20 seeds)',
+  row(
+      'melisma: 7 x 150 ms after each note (20 seeds)',
       '${_three(overSeeds(melisma, seeds: kSeeds20))} '
           'mean ${mean(overSeeds(melisma, seeds: kSeeds20))}');
   for (final off in [0.0, -10.0, -20.0, -30.0, -40.0]) {
-    row('accuracy, sung ${off.round()} c off (20 seeds)',
+    row(
+        'accuracy, sung ${off.round()} c off (20 seeds)',
         _three(accuracyOverSeeds((s) => song(seed: s, offsetCents: off),
             seeds: kSeeds20)));
-    row('accuracy, singer ${off.round()} c off (20 seeds)',
+    row(
+        'accuracy, singer ${off.round()} c off (20 seeds)',
         _three(accuracyOverSeeds((s) => singer(seed: s, offsetCents: off),
             seeds: kSeeds20)));
   }
@@ -418,13 +433,28 @@ void main() {
       _three(overSeeds(fall100, seeds: kSeeds20)));
   row('fall 150 c / 200 ms, 6-12 fr (20 seeds)',
       _three(overSeeds(fall150Short, seeds: kSeeds20)));
-  row('scoop + fall 100 c, 6-12 fr, breaths (20 seeds)',
+  row(
+      'scoop + fall 100 c, 6-12 fr, breaths (20 seeds)',
       '${_three(overSeeds(scoopAndFall, seeds: kSeeds20))} '
           'mean ${mean(overSeeds(scoopAndFall, seeds: kSeeds20))}');
   for (final c in [0.0, 30.0, 50.0]) {
-    row('6-11 fr notes, +-${c.round()} c (20 seeds)',
-        _three(overSeeds((s) => shortNotes(s, vibratoCents: c),
-            seeds: kSeeds20)));
+    row(
+        '6-11 fr notes, +-${c.round()} c (20 seeds)',
+        _three(
+            overSeeds((s) => shortNotes(s, vibratoCents: c), seeds: kSeeds20)));
+  }
+  // A slow vibrato leaves a fraction of a cycle on a short note, which reads
+  // as a slope: accuracy, lowest..median..highest of 20 seeds.
+  for (final hz in [4.0, 4.5]) {
+    for (final (c, lo, hi) in [(50.0, 6, 6), (60.0, 6, 6), (60.0, 11, 11)]) {
+      row(
+          '${lo == hi ? '$lo' : '$lo-$hi'} fr notes, +-${c.round()} c at $hz Hz '
+          '(accuracy, 20 seeds)',
+          _three(accuracyOverSeeds(
+              (s) => shortNotes(s,
+                  vibratoCents: c, vibratoHz: hz, minFrames: lo, maxFrames: hi),
+              seeds: kSeeds20)));
+    }
   }
   final people = overSeeds((s) => singer(seed: s), seeds: kSeeds20);
   row('singer (20 seeds)', '${_three(people)} mean ${mean(people)}');

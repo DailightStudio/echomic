@@ -22,6 +22,9 @@ interface MrNative {
     fun markEnd()
     fun positionMs(): Long
     fun state(): Int
+
+    /** Song ends the audio thread has reached so far (wraps). */
+    fun endCount(): Int
 }
 
 /**
@@ -149,6 +152,7 @@ class MrTransport(
         override fun markEnd() = own(Unit) { nat.markEnd() }
         override fun positionMs() = own(0L) { nat.positionMs() }
         override fun state() = own(0) { nat.state() }
+        override fun endCount() = own(0) { nat.endCount() }
     }
 
     private var source: PcmSource? = null
@@ -170,8 +174,13 @@ class MrTransport(
     private var guardPushed = 0
 
     private fun armGuard(freeBefore: Int) {
+        val limit = ringFrames - maxOf(ringFrames - freeBefore, SEEK_RESERVE_FRAMES)
+        // A guard still armed (no block finished since: the free count is exactly what our pushes left)
+        // keeps protecting the original content: [freeBefore] no longer counts it, so the new limit
+        // alone would be looser. Only a stored tail lets go.
+        val stillArmed = guardOn && freeBefore == ringFrames - guardPushed
+        guardLimit = if (stillArmed) minOf(guardLimit, limit) else limit
         guardPushed = 0
-        guardLimit = ringFrames - maxOf(ringFrames - freeBefore, SEEK_RESERVE_FRAMES)
         // Not running: no audio block can be in flight. Running and already below the full ring: a
         // block stored its tail between the handover and this read, room() sees that and disarms.
         guardOn = n.isRunning()

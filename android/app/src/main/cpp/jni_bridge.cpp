@@ -285,6 +285,12 @@ Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeMrState(JNIEnv * /*env*/
     return gEngine ? static_cast<jint>(gEngine->mrState()) : 0;
 }
 
+// Number of song ends the audio thread has reached (wraps): see MrPlayState.
+JNIEXPORT jint JNICALL
+Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeMrEndCount(JNIEnv * /*env*/, jobject /*thiz*/) {
+    return gEngine ? static_cast<jint>(gEngine->mrEndCount()) : 0;
+}
+
 JNIEXPORT void JNICALL
 Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeMrUpdateDelay(
     JNIEnv * /*env*/, jobject /*thiz*/) {
