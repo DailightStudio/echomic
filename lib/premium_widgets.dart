@@ -8,24 +8,17 @@ class PremiumPill extends StatelessWidget {
   const PremiumPill({super.key});
 
   @override
-  Widget build(BuildContext context) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-        decoration: BoxDecoration(
-          color: kPremium,
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: const Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.workspace_premium_rounded, size: 14, color: kPremiumOn),
-            SizedBox(width: 3),
-            Text('프리미엄',
-                style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: kPremiumOn)),
-          ],
-        ),
+  Widget build(BuildContext context) => const Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.workspace_premium_outlined, size: 14, color: kPremium),
+          SizedBox(width: 3),
+          Text('프리미엄',
+              style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: kPremium)),
+        ],
       );
 }
 
@@ -53,9 +46,9 @@ class PremiumChip extends StatelessWidget {
     final crown = premium
         ? Padding(
             padding: const EdgeInsets.only(right: 4),
-            child: Icon(Icons.workspace_premium_rounded,
+            child: Icon(Icons.workspace_premium_outlined,
                 size: locked ? 16 : 14,
-                color: locked ? kPremium : kPremium.withValues(alpha: 0.8),
+                color: kPremium,
                 semanticLabel: '프리미엄'),
           )
         : null;
@@ -76,10 +69,19 @@ class PremiumChip extends StatelessWidget {
           const BoxConstraints.tightFor(width: 16, height: 16),
       visualDensity: VisualDensity.compact,
       padding: const EdgeInsets.symmetric(horizontal: 6),
-      side: locked ? const BorderSide(color: kPremium, width: 1.2) : null,
+      backgroundColor: premium ? kPremiumTint : null,
+      side: locked
+          ? const BorderSide(color: kPremium, width: 1.2)
+          : premium
+              ? BorderSide(color: kPremium.withValues(alpha: 0.45))
+              : null,
       label: Row(
         mainAxisSize: MainAxisSize.min,
-        children: [if (crown != null) crown, Text(label)],
+        children: [
+          if (crown != null) crown,
+          Text(label,
+              style: premium ? const TextStyle(color: kPremium) : null),
+        ],
       ),
       selected: selected,
       onSelected: (_) => onSelected(),
@@ -118,32 +120,27 @@ class LockedSlider extends StatelessWidget {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.only(top: 6),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+        child: SizedBox(
+          height: 48,
+          child: Row(
             children: [
-              Row(
-                children: [
-                  Expanded(child: Text(label, style: tt.bodyMedium)),
-                  const PremiumPill(),
-                ],
+              SizedBox(
+                width: 88,
+                child: Text(label, style: tt.bodyMedium, maxLines: 2),
               ),
-              Opacity(
-                opacity: 0.4,
-                child: SizedBox(
-                  height: 48,
-                  child: ExcludeSemantics(
-                    child: Slider(
-                      value: value,
-                      min: min,
-                      max: max,
-                      padding: const EdgeInsets.symmetric(horizontal: 9),
-                      onChanged: null,
-                    ),
+              Expanded(
+                child: Opacity(
+                  opacity: 0.4,
+                  child: Slider(
+                    value: value,
+                    min: min,
+                    max: max,
+                    padding: const EdgeInsets.symmetric(horizontal: 9),
+                    onChanged: null,
                   ),
                 ),
               ),
+              const PremiumPill(),
             ],
           ),
         ),

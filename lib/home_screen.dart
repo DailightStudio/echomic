@@ -1568,31 +1568,20 @@ class _SliderTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final tt = Theme.of(context).textTheme;
     final enabled = onChanged != null;
-    // ~64dp: label/value row, then the slider with trimmed vertical padding.
-    return Padding(
-      padding: const EdgeInsets.only(top: 6),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+    // One 48dp row: label, slider, value. TalkBack otherwise reads a bare
+    // "slider, 35%" with no name.
+    return SizedBox(
+      height: 48,
+      child: Row(
         children: [
-          Row(
-            children: [
-              Expanded(child: Text(label, style: tt.bodyMedium)),
-              Text(
-                valueLabel,
-                style: tt.labelLarge?.copyWith(
-                  color: enabled ? kNeonA : Theme.of(context).disabledColor,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
-              ),
-            ],
+          SizedBox(
+            width: 88,
+            child: Text(label, style: tt.bodyMedium, maxLines: 2),
           ),
-          // TalkBack otherwise reads a bare "slider, 35%" with no name.
-          Semantics(
-            label: label,
-            value: valueLabel,
-            // 48dp to touch, the track stays 4dp thin in the middle.
-            child: SizedBox(
-              height: 48,
+          Expanded(
+            child: Semantics(
+              label: label,
+              value: valueLabel,
               child: Slider(
                 value: value,
                 min: min,
@@ -1600,6 +1589,20 @@ class _SliderTile extends StatelessWidget {
                 padding: const EdgeInsets.symmetric(horizontal: 9),
                 onChanged: onChanged,
                 onChangeEnd: onChangeEnd,
+              ),
+            ),
+          ),
+          SizedBox(
+            width: 64,
+            child: Text(
+              valueLabel,
+              textAlign: TextAlign.end,
+              style: tt.labelLarge?.copyWith(
+                fontWeight: FontWeight.w700,
+                color: enabled
+                    ? const Color(0xFFC9A8FF)
+                    : Theme.of(context).disabledColor,
+                fontFeatures: const [FontFeature.tabularFigures()],
               ),
             ),
           ),

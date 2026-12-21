@@ -9,3 +9,21 @@ const Color kStageBg = Color(0xFF0E0B14);
 const Color kPremium = Color(0xFFFFC857); // gold: crowns, premium pills, trial badge
 const Color kPremiumOn = Color(0xFF2A1E00); // text/icons on a gold fill
 const Color kLive = kRec; // "mic is live" pill
+
+// 1.0.9 mockup refresh tokens.
+const Color kPanel = Color(0xFF211E2A);
+const Color kPanelBorder = Color(0x0FFFFFFF); // white 6%
+const Color kChipFill = Color(0xFF262231);
+const Color kChipSelected = Color(0xFF442868);
+const Color kTrackOff = Color(0xFF40394D);
+const Color kPremiumTint = Color(0xFF31261F);
+const List<Color> kPremiumGradient = [Color(0xFFFFDA88), Color(0xFFFFBF59)];
+const List<Color> kNeonGradient = [kNeonA, kNeonB];
+const Color kFastFill = Color(0xFF163633);
+const Color kSlowFill = Color(0xFF392822);
+const Color kNeutralLine = Color(0xFF5A4F7A);
+const Color kWatchFill = Color(0xFF322A44);
+const List<Color> kCoverGradient = [Color(0xFFD879B9), Color(0xFF582B94)];
+const double kRadiusPanel = 24;
+const double kRadiusButton = 16;
+const double kRadiusSheet = 28;

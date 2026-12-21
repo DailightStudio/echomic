@@ -39,29 +39,65 @@ class EchomicApp extends StatelessWidget {
         backgroundColor: Colors.transparent,
         elevation: 0,
         scrolledUnderElevation: 0,
-        centerTitle: true,
+        centerTitle: false,
         foregroundColor: cs.onSurface,
         titleTextStyle: TextStyle(
             fontSize: 18, fontWeight: FontWeight.w600, color: cs.onSurface),
       ),
       cardTheme: CardThemeData(
-        color: cs.surfaceContainer,
+        color: kPanel,
         elevation: 0,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(kRadiusPanel),
+          side: const BorderSide(color: kPanelBorder),
+        ),
+      ),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: cs.surfaceContainerHighest,
+        actionTextColor: const Color(0xFFCDB4FF),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      ),
+      bottomSheetTheme: const BottomSheetThemeData(
+        backgroundColor: Color(0xFF1B1824),
+        showDragHandle: true,
+        shape: RoundedRectangleBorder(
+          borderRadius:
+              BorderRadius.vertical(top: Radius.circular(kRadiusSheet)),
+        ),
+      ),
+      // Width stays free: Size.fromHeight would make every button in a Row
+      // demand infinite width.
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          minimumSize: const Size(64, 52),
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(kRadiusButton)),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          minimumSize: const Size(64, 52),
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(kRadiusButton)),
+        ),
       ),
       sliderTheme: const SliderThemeData(
         trackHeight: 4,
         thumbShape: RoundSliderThumbShape(enabledThumbRadius: 9),
         overlayShape: RoundSliderOverlayShape(overlayRadius: 24),
         activeTrackColor: kNeonA,
+        inactiveTrackColor: kTrackOff,
+        thumbColor: Color(0xFFE6D6FF),
       ),
       chipTheme: ChipThemeData(
         shape: const StadiumBorder(),
-        selectedColor: kNeonA.withValues(alpha: 0.25),
+        backgroundColor: kChipFill,
+        selectedColor: kChipSelected,
         side: WidgetStateBorderSide.resolveWith((states) =>
             states.contains(WidgetState.selected)
                 ? const BorderSide(color: kNeonA)
-                : BorderSide(color: cs.outlineVariant)),
+                : BorderSide.none),
       ),
     );
   }

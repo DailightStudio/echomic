@@ -84,7 +84,7 @@ void main() {
   Slider toneSlider(WidgetTester tester) =>
       tester.widget<Slider>(find.descendant(
           of: find
-              .ancestor(of: find.text('에코 음색'), matching: find.byType(Column))
+              .ancestor(of: find.text('에코 음색'), matching: find.byType(Row))
               .first,
           matching: find.byType(Slider)));
 

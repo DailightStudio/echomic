@@ -1,0 +1,194 @@
+import 'package:flutter/material.dart';
+
+import 'ui_colors.dart';
+
+/// Rounded dark card used by the 1.0.9 screens (the mockups' "panel").
+class Panel extends StatelessWidget {
+  const Panel({
+    super.key,
+    required this.child,
+    this.padding = const EdgeInsets.all(16),
+    this.margin,
+  });
+
+  final Widget child;
+  final EdgeInsetsGeometry padding;
+  final EdgeInsetsGeometry? margin;
+
+  @override
+  Widget build(BuildContext context) => Container(
+        margin: margin,
+        padding: padding,
+        decoration: BoxDecoration(
+          color: kPanel,
+          borderRadius: BorderRadius.circular(kRadiusPanel),
+          border: Border.all(color: kPanelBorder),
+        ),
+        child: child,
+      );
+}
+
+/// A [FilledButton] (so finders and a11y roles still match) painted with a
+/// gradient. Pass [child] to override the label/icon row (e.g. a spinner).
+class GradientButton extends StatelessWidget {
+  const GradientButton({
+    super.key,
+    this.label,
+    this.icon,
+    this.child,
+    this.onPressed,
+    this.colors = kNeonGradient,
+    this.foreground = Colors.white,
+  }) : assert(label != null || child != null);
+
+  final String? label;
+  final IconData? icon;
+  final Widget? child;
+  final VoidCallback? onPressed;
+  final List<Color> colors;
+  final Color foreground;
+
+  @override
+  Widget build(BuildContext context) {
+    final content = child ??
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (icon != null) ...[Icon(icon, size: 20), const SizedBox(width: 8)],
+            Flexible(child: Text(label!, textAlign: TextAlign.center)),
+          ],
+        );
+    final radius = BorderRadius.circular(kRadiusButton);
+    return Opacity(
+      opacity: onPressed == null ? 0.4 : 1,
+      child: Ink(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(colors: colors),
+          borderRadius: radius,
+        ),
+        child: FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: Colors.transparent,
+            disabledBackgroundColor: Colors.transparent,
+            foregroundColor: foreground,
+            disabledForegroundColor: foreground,
+            shadowColor: Colors.transparent,
+            shape: RoundedRectangleBorder(borderRadius: radius),
+            textStyle: const TextStyle(fontWeight: FontWeight.w700),
+          ),
+          onPressed: onPressed,
+          child: content,
+        ),
+      ),
+    );
+  }
+}
+
+/// Logo mark plus the app name, left-aligned in the app bar.
+class AppLogo extends StatelessWidget {
+  const AppLogo({super.key});
+
+  @override
+  Widget build(BuildContext context) => Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ExcludeSemantics(
+            child: ShaderMask(
+              blendMode: BlendMode.srcIn,
+              shaderCallback: (r) =>
+                  const LinearGradient(colors: kNeonGradient).createShader(r),
+              child: const Icon(Icons.graphic_eq_rounded, size: 26),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Text('에코마이크',
+              style: Theme.of(context)
+                  .textTheme
+                  .titleLarge
+                  ?.copyWith(fontWeight: FontWeight.w700)),
+        ],
+      );
+}
+
+/// 40 dp round close button for bottom sheets.
+class SheetCloseButton extends StatelessWidget {
+  const SheetCloseButton({super.key});
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+        tooltip: '닫기',
+        icon: const Icon(Icons.close_rounded),
+        style: IconButton.styleFrom(
+          backgroundColor: Theme.of(context).colorScheme.surfaceContainerHighest,
+          fixedSize: const Size(40, 40),
+        ),
+        onPressed: () => Navigator.of(context).maybePop(),
+      );
+}
+
+/// A raster slot under `assets/images/mockup_109/`. While the file is missing
+/// (or fails to decode) [fallback] is drawn at the same size.
+class MockupImage extends StatelessWidget {
+  const MockupImage({
+    super.key,
+    required this.name,
+    required this.width,
+    required this.height,
+    required this.fallback,
+    this.fit = BoxFit.contain,
+    this.alignment = Alignment.center,
+  });
+
+  final String name;
+  final double width;
+  final double height;
+  final Widget fallback;
+  final BoxFit fit;
+  final Alignment alignment;
+
+  @override
+  Widget build(BuildContext context) => Image.asset(
+        'assets/images/mockup_109/$name',
+        width: width,
+        height: height,
+        fit: fit,
+        alignment: alignment,
+        excludeFromSemantics: true,
+        errorBuilder: (_, __, ___) =>
+            SizedBox(width: width, height: height, child: fallback),
+      );
+}
+
+/// Stand-in for `hero_mic.webp`: a violet/pink glow with a faint mic.
+Widget heroFallback() => const DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: RadialGradient(
+          center: Alignment(0.4, -0.2),
+          radius: 0.9,
+          colors: [
+            Color(0x59FF4FA3), // kNeonB @35%
+            Color(0x409B5CFF), // kNeonA @25%
+            Color(0x00000000),
+          ],
+        ),
+      ),
+      child: Center(
+        child: ExcludeSemantics(
+          child: Icon(Icons.mic_rounded, size: 96, color: Color(0x2EFFFFFF)),
+        ),
+      ),
+    );
+
+/// Stand-in for `premium_crown.webp`: a gold disc with a crown.
+Widget crownFallback(double size) => ExcludeSemantics(
+      child: Container(
+        width: size,
+        height: size,
+        decoration: const BoxDecoration(
+          shape: BoxShape.circle,
+          gradient: LinearGradient(colors: kPremiumGradient),
+        ),
+        child: Icon(Icons.workspace_premium_rounded,
+            size: size * 0.55, color: kPremiumOn),
+      ),
+    );
