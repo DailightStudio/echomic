@@ -6,10 +6,13 @@ import 'package:echomic/analytics.dart';
 import 'package:echomic/file_echo.dart';
 import 'package:echomic/premium.dart';
 import 'package:echomic/recordings_screen.dart';
+import 'package:echomic/ui_colors.dart';
 import 'package:echomic/waveform.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import 'contrast.dart';
 
 const _echoChannel = MethodChannel('com.dailightstudio.echomic/file_echo');
 const _echoEvents = EventChannel('com.dailightstudio.echomic/file_echo_events');
@@ -463,6 +466,19 @@ void main() {
       await t.pump();
       expect(progress(t), closeTo(60000 / 204000, 1e-9));
       expect(calls.first.arguments['uri'], 'content://x');
+    });
+
+    testWidgets('the unplayed bars are 3:1 against the neon and the sheet',
+        (t) async {
+      await t.pumpWidget(sheet(uri: 'content://x'));
+      await t.pump();
+      final p = t
+          .widget<CustomPaint>(find.byWidgetPredicate(
+              (w) => w is CustomPaint && w.painter is WaveformPainter))
+          .painter! as WaveformPainter;
+      // The unplayed bars lie right of the playhead, where the track colour is
+      // not tinted (the tint ends at the playhead).
+      expectWaveformReadable(p, [kTrackOff]);
     });
 
     testWidgets('the tint ends exactly at the playhead of the bars', (t) async {

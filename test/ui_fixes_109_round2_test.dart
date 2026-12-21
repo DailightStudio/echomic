@@ -231,10 +231,12 @@ void main() {
       expect(scaleOf(), closeTo(14 * 1.3, 0.01), reason: '640 dp is short');
       await tester.pumpWidget(const SizedBox());
 
-      await phone(tester, 2.0, const Size(360, 800));
+      // Tall enough for the live card and the stacked sliders at 2.0x with the
+      // scroll area still usable (round 3: the cap follows the real body height).
+      await phone(tester, 2.0, const Size(360, 1100));
       await goLive(tester);
       expect(scaleOf(), closeTo(28, 0.01),
-          reason: '800 dp keeps the system scale');
+          reason: '1100 dp keeps the system scale');
       final s = find.descendant(
           of: find.byKey(const Key('pinnedMix')),
           matching: find.byType(Slider));

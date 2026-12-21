@@ -20,6 +20,7 @@ import 'package:in_app_purchase_platform_interface/in_app_purchase_platform_inte
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'consent_mock.dart';
+import 'contrast.dart';
 
 /// The trial note keeps its words whole with U+2060 between letters (see keepWords).
 String _plain(String s) => s.replaceAll('\u2060', '');
@@ -125,6 +126,33 @@ void main() {
     expect(tester.widget<FilledButton>(primary).onPressed != null, buy);
     expect(tester.widget<TextButton>(secondary).onPressed != null, restore);
   }
+
+  testWidgets('a disabled restore link looks disabled and stays readable',
+      (tester) async {
+    await tester
+        .pumpWidget(const MaterialApp(home: Scaffold(body: PremiumSheet())));
+    final secondary = find.widgetWithText(TextButton, '구매 복원');
+    TextDecoration? underline() => tester
+        .widget<Text>(
+            find.descendant(of: secondary, matching: find.byType(Text)))
+        .style
+        ?.decoration;
+    expect(underline(), TextDecoration.underline, reason: 'enabled: a link');
+
+    Purchases.state.value = StoreState.busy;
+    await tester.pump();
+    expect(tester.widget<TextButton>(secondary).onPressed, isNull);
+    expect(underline() ?? TextDecoration.none, TextDecoration.none,
+        reason: 'disabled: plain text, not a link');
+    final theme = Theme.of(tester.element(secondary));
+    final grey = tester
+        .widget<TextButton>(secondary)
+        .style!
+        .foregroundColor!
+        .resolve({WidgetState.disabled})!;
+    expect(
+        contrast(grey, theme.colorScheme.surface), greaterThanOrEqualTo(4.5));
+  });
 
   testWidgets('sheet follows listing, pending and busy states', (tester) async {
     await tester

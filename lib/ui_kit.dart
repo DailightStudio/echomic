@@ -250,12 +250,22 @@ class OutlinedSliderTrackShape extends RoundedRectSliderTrackShape {
         sliderTheme: sliderTheme,
         isEnabled: isEnabled,
         isDiscrete: isDiscrete);
-    context.canvas.drawRRect(
-        RRect.fromRectAndRadius(rect, Radius.circular(rect.height / 2)),
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1
-          ..color = kTrackEdge);
+    // Only the inactive part: the active fill is taller than the track rect
+    // (6 dp against 4 dp), so an outline over it would show as a stripe inside the fill.
+    final canvas = context.canvas;
+    final x = thumbCenter.dx;
+    canvas
+      ..save()
+      ..clipRect(textDirection == TextDirection.ltr
+          ? Rect.fromLTRB(x, rect.top - 1, rect.right + 1, rect.bottom + 1)
+          : Rect.fromLTRB(rect.left - 1, rect.top - 1, x, rect.bottom + 1))
+      ..drawRRect(
+          RRect.fromRectAndRadius(rect, Radius.circular(rect.height / 2)),
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1
+            ..color = kTrackEdge)
+      ..restore();
   }
 }
 
@@ -282,5 +292,5 @@ class OutlinedTrack extends StatelessWidget {
 /// ("녹/음을").
 String keepWords(String text) => text.splitMapJoin(
       RegExp(r'[^\s\u2060]+'),
-      onMatch: (m) => m[0]!.split('').join('\u2060'),
+      onMatch: (m) => m[0]!.characters.join('\u2060'),
     );

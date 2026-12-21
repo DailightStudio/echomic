@@ -65,11 +65,11 @@ class PremiumChip extends StatelessWidget {
       avatarBoxConstraints:
           const BoxConstraints.tightFor(width: 16, height: 16),
       visualDensity: VisualDensity.compact,
-      padding: const EdgeInsets.symmetric(horizontal: 6),
-      // A 16 dp slot on each side is the whole inset (as wide as the slot on the
-      // left plus the default 8 dp label padding on both sides), so the label is
-      // centred and the chip is no wider than with the slot on the left alone.
-      labelPadding: EdgeInsets.zero,
+      // The label sits 4 dp from the check slot (the check must not touch it). Both
+      // sides of the label are 22 dp (left: 2 + 16 slot + 4; right: 16 mirror + 6), so it
+      // stays centred and the chip is as wide as before the gap.
+      padding: const EdgeInsets.only(left: 2, right: 6),
+      labelPadding: const EdgeInsets.only(left: 4),
       backgroundColor: premium ? kPremiumTint : null,
       side: locked
           ? const BorderSide(color: kPremium, width: 1.2)

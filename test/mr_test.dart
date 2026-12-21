@@ -10,6 +10,7 @@ import 'package:echomic/mr.dart';
 import 'package:echomic/mr_import.dart';
 import 'package:echomic/mr_player.dart';
 import 'package:echomic/premium.dart';
+import 'package:echomic/ui_colors.dart';
 import 'package:echomic/waveform.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -17,6 +18,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'consent_mock.dart';
+import 'contrast.dart';
 
 const _audio = MethodChannel('com.dailightstudio.echomic/audio');
 const _peaksCh = MethodChannel('com.dailightstudio.echomic/peaks');
@@ -1490,6 +1492,21 @@ void main() {
         final sem = find.bySemanticsLabel('재생 위치');
         expect(sem, findsOneWidget);
         expect(tester.getSize(sem).height, greaterThanOrEqualTo(48));
+      });
+
+      testWidgets('the unplayed bars are 3:1 against the neon and the card',
+          (tester) async {
+        peaksReply = (_) async => {
+              'peaks': Uint8List.fromList(List.filled(kPeakCount, 100)),
+              'durationMs': 90000,
+              'cached': false,
+            };
+        nativeFiles = [_file('a.mp3')];
+        await pumpHome(tester);
+        await loadFromRecent(tester);
+        final p =
+            tester.widget<CustomPaint>(painter()).painter! as WaveformPainter;
+        expectWaveformReadable(p, [kPanel]);
       });
 
       testWidgets('a tap at 75% of the waveform seeks to about 75%',

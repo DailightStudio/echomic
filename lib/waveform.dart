@@ -140,6 +140,7 @@ class WaveformPainter extends CustomPainter {
     required this.peaks,
     required this.progress,
     required this.unplayed,
+    this.unplayedEdge,
     required this.playhead,
     this.played = kNeonGradient,
     this.barWidth = 3,
@@ -151,10 +152,17 @@ class WaveformPainter extends CustomPainter {
   final double progress;
   final List<Color> played;
   final Color unplayed;
+
+  /// Hairline drawn around each unplayed bar, when set. A single flat colour cannot be 3:1
+  /// against both the neon played bars and the dark background, so the bar is a dark body
+  /// ([unplayed], 3:1 against the neon) with a light outline (3:1 against the background).
+  final Color? unplayedEdge;
   final Color playhead;
   final double barWidth;
   final double gap;
   final double span;
+
+  static const _edgeWidth = 0.8;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -173,13 +181,27 @@ class WaveformPainter extends CustomPainter {
       ..shader = LinearGradient(colors: played)
           .createShader(Rect.fromLTWH(0, 0, x < 1 ? 1 : x, h));
     final unplayedPaint = Paint()..color = unplayed;
+    final edge = unplayedEdge;
+    final edgePaint = edge == null
+        ? null
+        : (Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = _edgeWidth
+          ..color = edge);
     final r = Radius.circular(barWidth / 2);
     for (var i = 0; i < bars.length; i++) {
       final bx = left + i * (barWidth + gap);
       final bh = (h * bars[i]).clamp(barWidth < h ? barWidth : h, h).toDouble();
       final rect = Rect.fromLTWH(bx, (h - bh) / 2, barWidth, bh);
+      final isPlayed = bx + barWidth / 2 <= x;
       canvas.drawRRect(RRect.fromRectAndRadius(rect, r),
-          bx + barWidth / 2 <= x ? playedPaint : unplayedPaint);
+          isPlayed ? playedPaint : unplayedPaint);
+      if (!isPlayed && edgePaint != null) {
+        // Inset by half the stroke so the outline stays inside the bar's footprint.
+        canvas.drawRRect(
+            RRect.fromRectAndRadius(rect.deflate(_edgeWidth / 2), r),
+            edgePaint);
+      }
     }
     final lx = x.clamp(1.0, w - 1 < 1 ? 1.0 : w - 1);
     canvas.drawLine(
@@ -195,6 +217,7 @@ class WaveformPainter extends CustomPainter {
       !identical(old.peaks, peaks) ||
       old.progress != progress ||
       old.unplayed != unplayed ||
+      old.unplayedEdge != unplayedEdge ||
       old.playhead != playhead ||
       !listEquals(old.played, played) ||
       old.barWidth != barWidth ||

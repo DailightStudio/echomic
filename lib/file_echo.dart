@@ -599,7 +599,8 @@ class _RangeBar extends StatelessWidget {
                           painter: WaveformPainter(
                             peaks: peaks,
                             progress: fraction,
-                            unplayed: kTrackEdge,
+                            unplayed: kTrackOff,
+                            unplayedEdge: kTrackEdge,
                             playhead: Colors.white,
                           ),
                         ),

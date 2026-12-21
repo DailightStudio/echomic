@@ -14,7 +14,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  setUp(() => SharedPreferences.setMockInitialValues({}));
+  setUp(() {
+    Ads.resetForTesting();
+    SharedPreferences.setMockInitialValues({});
+  });
   tearDown(() {
     Ads.removed.value = false;
     Premium.reset();
@@ -121,8 +124,10 @@ void main() {
     expect(tester.getSize(find.byType(AdBanner)), Size.zero);
   });
 
-  testWidgets('granting entitlement collapses and disposes an active banner',
-      (tester) async {
+  /// The ad plugin and consent mocked so a banner can be sized and "requested".
+  /// Returns the ids requested so far; [sizeCalls] collects the size lookups.
+  List<int> mockBannerPlugin(WidgetTester tester, List<String> sizeCalls,
+      {List<int>? disposed}) {
     final consentChannel = MethodChannel(
       'plugins.flutter.io/google_mobile_ads/ump',
       StandardMethodCodec(UserMessagingCodec()),
@@ -133,7 +138,6 @@ void main() {
     );
     final messenger = tester.binding.defaultBinaryMessenger;
     final requestedIds = <int>[];
-    final disposedIds = <int>[];
     addTearDown(() {
       messenger.setMockMethodCallHandler(consentChannel, null);
       messenger.setMockMethodCallHandler(adChannel, null);
@@ -155,28 +159,71 @@ void main() {
           return null;
         case 'MobileAds#initialize':
           return InitializationStatus({});
-        // What a phone reports: the large slot is about twice the height of the
-        // creative AdMob serves into it, a dead band around the ad.
+        // google_mobile_ads >= 9.2 sizes the large anchored banner natively
+        // (9.1 ignored isLarge, so the slot was twice the creative); 200 is
+        // what the mock reports for it. The standard anchored one is never used.
         case 'AdSize#getLargeAnchoredAdaptiveBannerAdSize':
+          sizeCalls.add(call.method);
           return 200;
         case 'AdSize#getAnchoredAdaptiveBannerAdSize':
+          sizeCalls.add(call.method);
           return 100;
         case 'loadBannerAd':
           requestedIds.add(call.arguments['adId'] as int);
           return null;
         case 'disposeAd':
-          disposedIds.add(call.arguments['adId'] as int);
+          disposed?.add(call.arguments['adId'] as int);
           return null;
         default:
           throw MissingPluginException(call.method);
       }
     });
 
+    return requestedIds;
+  }
+
+  testWidgets('a tall phone gets the large anchored banner, no dead band',
+      (tester) async {
+    tester.view.physicalSize = const Size(411, 891);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final sizeCalls = <String>[];
+    final requestedIds = mockBannerPlugin(tester, sizeCalls);
+    await tester.pumpWidget(const MaterialApp(home: Center(child: AdBanner())));
+    await tester.pumpAndSettle();
+    expect(sizeCalls, ['AdSize#getLargeAnchoredAdaptiveBannerAdSize']);
+    expect(tester.getSize(find.byType(AdBanner)).height, 200);
+    expect(requestedIds, hasLength(1));
+  });
+
+  testWidgets('a short phone gets the 50 dp banner so the settings keep room',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, kLargeBannerMinScreenHeight - 1);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final sizeCalls = <String>[];
+    final requestedIds = mockBannerPlugin(tester, sizeCalls);
+    await tester.pumpWidget(const MaterialApp(home: Center(child: AdBanner())));
+    await tester.pumpAndSettle();
+    expect(sizeCalls, isEmpty);
+    expect(tester.getSize(find.byType(AdBanner)),
+        Size(AdSize.banner.width.toDouble(), 50));
+    expect(requestedIds, hasLength(1));
+  });
+
+  testWidgets('granting entitlement collapses and disposes an active banner',
+      (tester) async {
+    tester.view.physicalSize = const Size(411, 891);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final disposedIds = <int>[];
+    final requestedIds =
+        mockBannerPlugin(tester, <String>[], disposed: disposedIds);
     expect(Ads.removed.value, isFalse);
     await tester.pumpWidget(const MaterialApp(home: Center(child: AdBanner())));
     await tester.pumpAndSettle();
     final banner = find.byType(AdBanner);
-    expect(tester.getSize(banner).height, 100);
+    expect(tester.getSize(banner).height, 200);
     expect(requestedIds, hasLength(1));
     expect(disposedIds, isEmpty);
 

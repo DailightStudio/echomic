@@ -422,8 +422,11 @@ class _PremiumSheetState extends State<PremiumSheet> {
           style: TextButton.styleFrom(
               foregroundColor: theme.colorScheme.onSurfaceVariant,
               disabledForegroundColor: theme.colorScheme.onSurfaceVariant),
-          child: const Text('구매 복원',
-              style: TextStyle(decoration: TextDecoration.underline)),
+          // Disabled drops the underline: same grey, so only the underline tells a link from plain text.
+          child: Text('구매 복원',
+              style: ready || pending
+                  ? const TextStyle(decoration: TextDecoration.underline)
+                  : null),
         ),
       ],
     );

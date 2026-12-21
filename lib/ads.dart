@@ -79,6 +79,10 @@ class Ads {
 
   static Future<void>? _ready;
 
+  /// A later test must not await a future from an earlier test's fake-async zone.
+  @visibleForTesting
+  static void resetForTesting() => _ready = null;
+
   /// Idempotent. Resolves once ads may be requested (consent gathered or not
   /// required). Never throws — a consent/SDK failure just means no banner.
   static Future<void> init() => enabled ? (_ready ??= _init()) : Future.value();
@@ -112,6 +116,11 @@ class Ads {
     return done.future;
   }
 }
+
+/// Screens shorter than this (dp) get the 50 dp banner instead of the large
+/// anchored one (112-128 dp); see [_AdBannerState._load].
+@visibleForTesting
+const double kLargeBannerMinScreenHeight = 700;
 
 /// Anchored adaptive banner pinned under the Start button. Reserves its slot as
 /// soon as the size is known, before the ad arrives: if the slot appeared on
@@ -160,20 +169,21 @@ class _AdBannerState extends State<AdBanner> {
     final width = MediaQuery.sizeOf(context).width.truncate();
     if (width <= 0) return; // runs again when the window metrics arrive
     _requested = true;
-    _load(width);
+    _load(width, MediaQuery.sizeOf(context).height);
   }
 
-  Future<void> _load(int width) async {
+  Future<void> _load(int width, double screenHeight) async {
     await Ads.init();
     if (!mounted || !Ads.enabled) return;
     if (!await ConsentInformation.instance.canRequestAds()) return;
     if (!mounted || !Ads.enabled) return;
-    // The standard anchored size, not the "large" one: a large slot is about twice as tall as the
-    // creative AdMob serves into it (128 dp slot, 64 dp ad on a 411 dp phone), and the ad sits in
-    // the middle, leaving a dead band above and below it.
-    final size =
-        // ignore: deprecated_member_use
-        await AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(width);
+    // The large anchored banner (twice the height of the standard one, so it earns more),
+    // but only where the screen can spare it: on a short phone the live card, the
+    // volume/echo sliders and the Start button leave the settings no room beside it.
+    // (google_mobile_ads 9.1 ignored "large" natively and left a dead band; fixed in 9.2.)
+    final AdSize? size = screenHeight >= kLargeBannerMinScreenHeight
+        ? await AdSize.getLargeAnchoredAdaptiveBannerAdSize(width)
+        : AdSize.banner;
     if (!mounted || !Ads.enabled || size == null) return;
     setState(() => _size = size);
     _request(size);
