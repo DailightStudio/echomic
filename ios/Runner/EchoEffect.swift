@@ -39,7 +39,6 @@ final class EchoEffect {
     // the audible output is forced dry.
     private var belowMinDelay: Bool = true
     private var tone: Float = 0
-    private var toneCoef: Float = 1
     // Per-channel low-pass state, sized in prepare().
     private var lp: [Float] = []
 
@@ -52,7 +51,6 @@ final class EchoEffect {
         buffer = [Float](repeating: 0, count: maxFrames * self.channelCount)
         writeIndex = 0
         lp = [Float](repeating: 0, count: self.channelCount)
-        setTone(tone)
     }
 
     func reset() {
@@ -74,17 +72,13 @@ final class EchoEffect {
         feedback = min(max(value, 0), 0.95)  // keep the loop stable
     }
 
-    /// 0 = off (exact bypass), 1 = darkest (corner ~1.8 kHz). Corner is
-    /// 18 kHz * 10^-t, clamped below Nyquist; coefficient a = 1 - exp(-2*pi*fc/sr).
+    /// 0 = off (exact bypass), 1 = darkest (corner ~1.8 kHz). Only the clamped
+    /// tone is stored here; the coefficient is derived on the render side from the
+    /// sample rate in effect, so a route restart cannot leave a stale coefficient.
     func setTone(_ value: Float) {
         var t = value
         if !(t > 0) { t = 0 }  // also catches NaN
         if t > 1 { t = 1 }
-        var fc = 18_000 * powf(10, -t)
-        let maxFc = 0.45 * sampleRate
-        if fc > maxFc { fc = maxFc }
-        let a = 1 - expf(-6.2831853 * fc / sampleRate)
-        toneCoef = t < EchoEffect.toneOffBelow ? 1 : a
         tone = t
     }
 
@@ -97,8 +91,12 @@ final class EchoEffect {
         // Delay line keeps running even while bypassed, so a later delay
         // increase resumes from a live feedback tail instead of dead silence.
         let bypass = belowMinDelay
-        let toneA = toneCoef
-        let toneOn = tone >= EchoEffect.toneOffBelow
+        let toneNow = tone
+        let toneOn = toneNow >= EchoEffect.toneOffBelow
+        // Corner is 18 kHz * 10^-t, clamped below Nyquist; a = 1 - exp(-2*pi*fc/sr).
+        let sr = sampleRate
+        let fc = min(18_000 * powf(10, -toneNow), 0.45 * sr)
+        let toneA = 1 - expf(-6.2831853 * fc / sr)
 
         for frame in 0..<frameCount {
             var readIndex = writeIndex - delay
@@ -114,6 +112,7 @@ final class EchoEffect {
                 if toneOn {
                     var s = lp[ch]
                     s += toneA * (delayed - s)
+                    if abs(s) < 1e-20 { s = 0 }  // flush subnormals so silence stays silent
                     lp[ch] = s
                     delayed = s
                 } else {
