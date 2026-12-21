@@ -39,10 +39,17 @@ String fileEchoLenBucket(int? durationMs) {
 /// Display title of a rendered file (`echo_<name>[_N]`, as the native side
 /// names it), null for any other recording.
 String? fileEchoTitle(String base) {
-  const prefix = 'echo_';
-  if (!base.startsWith(prefix) || base.length == prefix.length) return null;
-  return '${base.substring(prefix.length)} (에코)';
+  if (!base.startsWith(_renderPrefix) || base.length == _renderPrefix.length) {
+    return null;
+  }
+  return '${base.substring(_renderPrefix.length)} (에코)';
 }
+
+const String _renderPrefix = 'echo_';
+
+/// True for a user-typed name that would pass for a render. The list tells
+/// renders apart by this prefix alone, so renaming a recording to it is refused.
+bool fileEchoNameReserved(String name) => name.startsWith(_renderPrefix);
 
 /// "m:ss" of a duration in milliseconds.
 String fileEchoClock(int ms) {
@@ -207,6 +214,11 @@ Future<String?> addEchoToFile(
 
   final progress = ValueNotifier<double>(0);
   final terminal = Completer<FileEchoEvent>();
+  // A route handle, not a dialog context: a render that fails at once is
+  // removed even before the dialog's first frame. Taken before any await past
+  // here, while [context] is known to be mounted.
+  final nav = Navigator.of(context);
+  final host = ModalRoute.of(context);
   // Listen first: the native sink only exists once a listener is attached.
   final sub = client.events.listen((e) {
     if (e.terminal) {
@@ -227,10 +239,17 @@ Future<String?> addEchoToFile(
     say(_startError(refused));
     return null;
   }
+  // The screen was left while the render started (popped, or still animating
+  // out: mounted but no longer the current route). No dialog may open over
+  // whatever is showing now, so the render is stopped instead.
+  if (!context.mounted || !(host?.isCurrent ?? true)) {
+    unawaited(client.cancel());
+    await sub.cancel();
+    progress.dispose();
+    Analytics.fileEcho('cancel', bucket, premium);
+    return null;
+  }
 
-  // A route handle, not a dialog context: a render that fails at once is
-  // removed even before the dialog's first frame.
-  final nav = Navigator.of(context);
   final route = DialogRoute<void>(
     context: context,
     barrierDismissible: false,

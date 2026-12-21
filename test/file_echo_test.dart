@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:echomic/ads.dart';
@@ -62,6 +63,14 @@ void main() {
       expect(fileEchoTitle('echo_'), isNull);
       expect(fileEchoTitle('20260101_101010'), isNull);
       expect(fileEchoTitle('my echo_x'), isNull);
+    });
+
+    test('a typed name cannot take the render prefix', () {
+      // Renames are refused when this is true, so `echo_*` stays ours.
+      expect(fileEchoNameReserved('echo_mine'), isTrue);
+      expect(fileEchoNameReserved('echo_'), isTrue);
+      expect(fileEchoNameReserved('my echo_x'), isFalse);
+      expect(fileEchoNameReserved('echo'), isFalse);
     });
 
     test('clock', () => expect(fileEchoClock(185000), '3:05'));
@@ -175,7 +184,16 @@ void main() {
     }
 
     Future<void> mount(WidgetTester t,
-        {bool supported = true, int durationMs = 180000}) async {
+        {bool supported = true,
+        int durationMs = 180000,
+        int otherFiles = 0,
+        Completer<void>? renderGate,
+        bool pushed = false}) async {
+      for (var i = 0; i < otherFiles; i++) {
+        // Sorts above `echo_Song`, so the new file ends up at the bottom.
+        File('${dir.path}/zz_${i.toString().padLeft(3, '0')}.wav')
+            .writeAsBytesSync(List.filled(64, 0));
+      }
       messenger.setMockMethodCallHandler(_echoChannel, (c) async {
         calls.add(c);
         switch (c.method) {
@@ -183,6 +201,10 @@ void main() {
             if (!supported) throw MissingPluginException();
             return true;
           case 'render':
+            if (renderGate != null) {
+              await renderGate.future;
+              return true;
+            }
             // The result lands in the recordings directory, then `done`.
             File('${dir.path}/echo_Song.wav')
                 .writeAsBytesSync(List.filled(64, 0));
@@ -209,8 +231,16 @@ void main() {
       });
       messenger.setMockStreamHandler(
           _echoEvents, MockStreamHandler.inline(onListen: (a, sink) {}));
-      await t.pumpWidget(const MaterialApp(
-          home: RecordingsScreen(echoPresets: _presets, echoSelected: 0)));
+      const screen = RecordingsScreen(echoPresets: _presets, echoSelected: 0);
+      await t.pumpWidget(MaterialApp(
+          home: pushed
+              ? Builder(
+                  builder: (c) => TextButton(
+                      onPressed: () => Navigator.of(c).push(
+                          MaterialPageRoute<void>(builder: (_) => screen)),
+                      child: const Text('open')))
+              : screen));
+      if (pushed) await t.tap(find.text('open'));
       await settle(t);
     }
 
@@ -273,6 +303,58 @@ void main() {
       await settle(t);
       expect(find.text('처음 1분만 만들기'), findsNothing);
       expect(find.text('만들기'), findsOneWidget);
+    });
+
+    // Leaving the list while the native render is starting: no dialog over
+    // the previous screen, the render is cancelled, the event is logged.
+    for (final settled in [true, false]) {
+      testWidgets(
+          'leaving the list during render start cancels it '
+          '(${settled ? 'unmounted' : 'still animating out'})', (t) async {
+        final logged = <String, Map<String, Object>>{};
+        Analytics.logTap = (n, p) => logged[n] = p;
+        final gate = Completer<void>();
+        await mount(t, durationMs: 30000, renderGate: gate, pushed: true);
+        await t.tap(find.text('파일에 에코 넣기'));
+        await settle(t);
+        await t.tap(find.text('만들기'));
+        await t.pump(const Duration(milliseconds: 100));
+        expect(calls.any((c) => c.method == 'render'), isTrue);
+
+        Navigator.of(t.element(find.byType(RecordingsScreen))).pop();
+        await t.pump(settled
+            ? const Duration(seconds: 1)
+            : const Duration(milliseconds: 50));
+        gate.complete();
+        await t.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 60)));
+        await t.pump(const Duration(milliseconds: 50));
+        await t.pump(const Duration(seconds: 1));
+
+        expect(t.takeException(), isNull);
+        expect(find.text('에코 넣는 중'), findsNothing);
+        expect(calls.any((c) => c.method == 'cancel'), isTrue);
+        expect(logged['file_echo']?['file_echo_result'], 'cancel');
+      });
+    }
+
+    testWidgets('the new file is scrolled into view when its row is not built',
+        (t) async {
+      await mount(t, durationMs: 30000, otherFiles: 40);
+      expect(find.text('Song (에코)'), findsNothing);
+      await t.tap(find.text('파일에 에코 넣기'));
+      await settle(t);
+      await t.tap(find.text('만들기'));
+      for (var i = 0;
+          i < 20 && find.text('Song (에코)').evaluate().isEmpty;
+          i++) {
+        await settle(t);
+      }
+      await t.pump(const Duration(milliseconds: 500));
+      final row = find.text('Song (에코)');
+      expect(row, findsOneWidget);
+      final y = t.getCenter(row).dy;
+      expect(y, inInclusiveRange(0, t.view.physicalSize.height));
     });
 
     testWidgets('disabled while echo is running', (t) async {

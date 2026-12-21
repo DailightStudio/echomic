@@ -77,6 +77,7 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
   // The file just rendered: scrolled into view once the list has it.
   String? _newPath;
   final GlobalKey _newKey = GlobalKey();
+  final ScrollController _scroll = ScrollController();
 
   @override
   void initState() {
@@ -96,6 +97,7 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
   void dispose() {
     _completeSub?.cancel();
     _player.dispose();
+    _scroll.dispose();
     super.dispose();
   }
 
@@ -243,10 +245,7 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
     _newPath = path;
     await _load();
     if (!mounted) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final c = _newKey.currentContext;
-      if (c != null) Scrollable.ensureVisible(c, alignment: 0.2);
-    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _revealNew());
     final done = path;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
@@ -264,6 +263,28 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
           },
         ),
       ));
+  }
+
+  // By file name: the plugin's path and the directory listing may spell the
+  // folder differently, the name is the same.
+  bool _isNew(File f) =>
+      _newPath != null && _name(f) == _newPath!.split(RegExp(r'[\\/]')).last;
+
+  /// Brings the new row into view. A lazy list has not built a row far off
+  /// screen, so first jump to its estimated offset, then align it once built.
+  void _revealNew({bool jumped = false}) {
+    if (!mounted) return;
+    final c = _newKey.currentContext;
+    if (c != null) {
+      Scrollable.ensureVisible(c, alignment: 0.2);
+      return;
+    }
+    final i = _files.indexWhere(_isNew);
+    if (jumped || i < 0 || !_scroll.hasClients) return;
+    // Rows are ~ListTile height plus the 10 px separator.
+    _scroll.jumpTo((i * 82.0).clamp(0.0, _scroll.position.maxScrollExtent));
+    WidgetsBinding.instance
+        .addPostFrameCallback((_) => _revealNew(jumped: true));
   }
 
   Future<void> _stopIfPlaying(File f) async {
@@ -308,7 +329,9 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
     // Path separators / reserved chars would escape the folder or fail on FAT.
     if (name.isEmpty ||
         RegExp(r'[\\/:*?"<>|]').hasMatch(name) ||
-        name.startsWith('.')) {
+        name.startsWith('.') ||
+        // `echo_*` marks a rendered file in the list; a rename must not fake it.
+        fileEchoNameReserved(name)) {
       _snack('사용할 수 없는 이름입니다.');
       return;
     }
@@ -376,6 +399,7 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
               ? _EmptyRecordings(
                   onAddEcho: _echoSupported && echoEnabled ? _addEcho : null)
               : ListView.separated(
+                  controller: _scroll,
                   padding:
                       EdgeInsets.fromLTRB(16, 8, 16, _echoSupported ? 88 : 24),
                   itemCount: _files.length,
@@ -384,7 +408,7 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
                     final f = _files[i];
                     final playing = _playing == f.path;
                     return Card(
-                      key: f.path == _newPath ? _newKey : null,
+                      key: _isNew(f) ? _newKey : null,
                       margin: EdgeInsets.zero,
                       clipBehavior: Clip.antiAlias,
                       child: ListTile(
