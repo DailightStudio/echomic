@@ -1,0 +1,457 @@
+// MrPlayer (android/app/src/main/cpp/mr_player.h) gates, plan_grow_109 step M1.
+// Run: build with the NDK clang to its own binary (not run.sh's shared ./sim), push, run on an emulator:
+//   clang++ --target=x86_64-linux-android30 -O2 -std=c++17 -static-libstdc++ -I ../../android/app/src/main/cpp mr_sim.cpp -o mr_sim
+//
+//  1. Equal rates, volume 1: output byte-identical to the input (after the 5 ms start fade-in).
+//  2. 1 kHz at 44.1->48, 48->44.1, 22.05->48: THD+N <= -70 dB. 18 kHz at 44.1->48 within 1 dB.
+//     23 kHz at 48->44.1 <= -60 dB.
+//  3. 600 s at 44.1->48 consumes 600*44100 +-1 file frames; positionMs error <= 1 ms.
+//  4. Seek: no old-position sample after the apply block, new position exact, max step <= 0.01.
+//  5. Pause/resume: no step > 0.01, position frozen while paused.
+//  6. Producer stall: zeros, underrun counted, no position jump > one block on resume.
+//  7. readAt(t - D) equals the render output D frames earlier for D in {0, 1, 480, 14400}; out-of-window zeros.
+//  8. Two-thread stress, 60 s sim time, random chunk sizes / seeks / block sizes: ramp never reorders.
+//  9. CPU per 192-frame block at 44.1->48 (reported).
+// Exit code != 0 if any gate fails.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+#include "mr_player.h"
+
+static const double PI = 3.14159265358979323846;
+static int g_fail = 0;
+static void gate(const char* n, const char* name, bool ok, const char* fmt = "", ...) {
+    printf("gate %s %s: %s", n, name, ok ? "PASS" : "FAIL");
+    if (fmt[0]) { va_list a; va_start(a, fmt); printf(" ("); vprintf(fmt, a); printf(")"); va_end(a); }
+    puts(""); if (!ok) ++g_fail;
+}
+
+typedef std::function<float(int64_t)> Gen;
+
+static uint32_t g_rng = 12345;
+static uint32_t rnd() { g_rng = g_rng * 1664525u + 1013904223u; return g_rng >> 8; }
+
+// Rig: one player, a generator for the file, a producer cursor.
+struct Rig {
+    std::unique_ptr<MrPlayer> p{new MrPlayer};
+    int fr, sr;
+    int64_t next = 0, limit;
+    int64_t t = 0;  // stream time
+    Gen gen;
+    Rig(int fr_, int sr_, Gen g, int64_t lim, bool loadIt = true) : fr(fr_), sr(sr_), limit(lim), gen(g) {
+        p->prepare(sr);
+        if (loadIt) p->load(fr, lim);
+    }
+    void fill() {  // producer: push as much as fits
+        std::vector<float> tmp(4096);
+        for (;;) {
+            int n = (int)std::min<int64_t>(std::min(p->freeFrames(), 4096), limit - next);
+            if (n <= 0) break;
+            for (int i = 0; i < n; ++i) tmp[i] = gen(next + i);
+            int k = p->pushInterleaved(tmp.data(), n, 1);
+            next += k;
+            if (k < n) break;
+        }
+    }
+    void block(std::vector<float>& out, int n) {  // fill, render n frames, append
+        fill();
+        size_t o = out.size();
+        out.resize(o + n);
+        p->render(out.data() + o, n, 1, t);
+        t += n;
+    }
+};
+
+// Triangle test signal: positive tri in the first half of the file, negative in the second.
+static const int64_t kHalf = 240000;
+static double triReal(double n) {
+    double ph = std::fmod(n, 4000.0) / 4000.0;
+    return 0.1 + 0.8 * (1.0 - std::fabs(2.0 * ph - 1.0));
+}
+static float signalF(int64_t n) { return (float)(n < kHalf ? triReal((double)n) : -triReal((double)n)); }
+static double signalR(double n) { return n < (double)kHalf ? triReal(n) : -triReal(n); }
+
+static float maxStep(const std::vector<float>& y, size_t a, size_t b) {
+    float m = 0;
+    for (size_t i = std::max<size_t>(a, 1); i < b && i < y.size(); ++i) m = std::max(m, std::fabs(y[i] - y[i - 1]));
+    return m;
+}
+
+// ---- gate 1 ------------------------------------------------------------------------------------
+static void gate1() {
+    const int N = 20000;
+    std::vector<float> in(N);
+    for (int i = 0; i < N; ++i) in[i] = ((int)(rnd() % 20000) - 10000) / 11111.0f;
+    Rig r(48000, 48000, [&](int64_t n) { return in[(size_t)n]; }, N);
+    r.p->setVolume(1.0f);
+    r.p->setPlaying(true);
+    std::vector<float> out;
+    for (int b = 0; b < 100; ++b) r.block(out, 192);
+    const int from = 300, to = 19200;
+    bool same = std::memcmp(out.data() + from, in.data() + from, (size_t)(to - from) * sizeof(float)) == 0;
+    gate("1", "equal rates byte-identical", same, "%d samples after the fade-in", to - from);
+}
+
+// ---- gate 2 ------------------------------------------------------------------------------------
+// Renders `secs` of a sine through fr->sr and returns the stream-rate output.
+static std::vector<float> runTone(int fr, int sr, double freq, float amp, double secs) {
+    const int64_t total = (int64_t)(secs * fr) + 4000;
+    Rig r(fr, sr, [&](int64_t n) { return (float)(amp * std::sin(2.0 * PI * freq * (double)n / fr)); }, total);
+    r.p->setPlaying(true);
+    std::vector<float> out;
+    const int64_t want = (int64_t)(secs * sr);
+    while ((int64_t)out.size() < want) r.block(out, 192);
+    return out;
+}
+// Fit a sine at freq over [skip, skip + sr) (one second: integer cycles) -> amplitude and residual dB.
+static void fitTone(const std::vector<float>& y, int sr, double freq, size_t skip, double& amp, double& residDb) {
+    const size_t N = (size_t)sr;
+    double sa = 0, sb = 0;
+    for (size_t i = 0; i < N; ++i) {
+        double ph = 2.0 * PI * freq * (double)(skip + i) / sr;
+        sa += y[skip + i] * std::sin(ph); sb += y[skip + i] * std::cos(ph);
+    }
+    sa *= 2.0 / N; sb *= 2.0 / N;
+    amp = std::sqrt(sa * sa + sb * sb);
+    double er = 0;
+    for (size_t i = 0; i < N; ++i) {
+        double ph = 2.0 * PI * freq * (double)(skip + i) / sr;
+        double e = y[skip + i] - sa * std::sin(ph) - sb * std::cos(ph);
+        er += e * e;
+    }
+    double rms = std::sqrt(er / N), sig = amp / std::sqrt(2.0);
+    residDb = 20.0 * std::log10(std::max(rms, 1e-20) / sig);
+}
+static void gate2() {
+    struct C { int fr, sr; } cs[3] = {{44100, 48000}, {48000, 44100}, {22050, 48000}};
+    for (auto c : cs) {
+        auto y = runTone(c.fr, c.sr, 1000.0, 0.5f, 1.3);
+        double amp, db; fitTone(y, c.sr, 1000.0, 4800, amp, db);
+        char nm[64]; snprintf(nm, sizeof nm, "1 kHz THD+N %d->%d", c.fr, c.sr);
+        gate("2a", nm, db <= -70.0, "%.1f dB, level %.3f dB", db, 20 * std::log10(amp / 0.5));
+    }
+    {
+        auto y = runTone(44100, 48000, 18000.0, 0.5f, 1.3);
+        double amp, db; fitTone(y, 48000, 18000.0, 4800, amp, db);
+        double lvl = 20 * std::log10(amp / 0.5);
+        gate("2b", "18 kHz 44.1->48 within 1 dB", std::fabs(lvl) <= 1.0, "%.2f dB", lvl);
+    }
+    {
+        auto y = runTone(48000, 44100, 23000.0, 0.5f, 1.3);
+        double e = 0; size_t n = 44100;
+        for (size_t i = 0; i < n; ++i) e += (double)y[4800 + i] * y[4800 + i];
+        double db = 20 * std::log10(std::sqrt(e / n) / (0.5 / std::sqrt(2.0)) + 1e-20);
+        gate("2c", "23 kHz 48->44.1 rejected", db <= -60.0, "%.1f dB", db);
+    }
+}
+
+// ---- gate 3 ------------------------------------------------------------------------------------
+static void gate3() {
+    const int64_t secs = 600, fr = 44100, sr = 48000;
+    const int64_t totalIn = secs * fr, totalOut = secs * sr;
+    std::vector<float> pat(4410);
+    for (size_t i = 0; i < pat.size(); ++i) pat[i] = (float)(0.3 * std::sin(2 * PI * 1000.0 * i / fr));
+    Rig r(fr, sr, [&](int64_t n) { return pat[(size_t)(n % 4410)]; }, totalIn + 100000);
+    r.p->setPlaying(true);
+    std::vector<float> out;
+    int64_t worstMs = 0, rendered = 0;
+    while (rendered < totalOut) {
+        out.clear();
+        int n = (int)std::min<int64_t>(960, totalOut - rendered);
+        r.block(out, n);
+        rendered += n;
+        int64_t elapsedMs = rendered * 1000 / sr;  // position is at the next output sample
+        worstMs = std::max<int64_t>(worstMs, std::llabs(r.p->positionMs() - elapsedMs));
+    }
+    int64_t consumed = r.p->positionFrames();
+    gate("3", "600 s 44.1->48 consumes 26460000 +-1", std::llabs(consumed - totalIn) <= 1 && worstMs <= 1,
+         "consumed %lld (delta %lld), worst positionMs error %lld ms", (long long)consumed,
+         (long long)(consumed - totalIn), (long long)worstMs);
+}
+
+// ---- gate 4 ------------------------------------------------------------------------------------
+static bool seekCase(int fr, int sr, int blk, const char* label, float& worstStep, double& worstErr) {
+    const int64_t P1 = 100000, P2 = 300000;
+    Rig r(fr, sr, signalF, 1000000);
+    r.p->beginSeek(P1);
+    r.next = P1;
+    r.p->setPlaying(true);
+    std::vector<float> out;
+    r.block(out, blk);                       // applies the first seek
+    for (int i = 0; i < 40; ++i) r.block(out, blk);
+    const size_t seekAt = out.size();
+    const float lastOld = out.back();
+    r.p->beginSeek(P2);
+    r.next = P2;
+    // The producer cannot push into the old, full ring until the consumer applies the seek.
+    std::vector<float> o2(blk);
+    r.p->render(o2.data(), blk, 1, r.t);     // apply block (nothing new pushed yet: ramp only)
+    r.t += blk;
+    out.insert(out.end(), o2.begin(), o2.end());
+    while (out.size() < seekAt + 4000) r.block(out, blk);
+    const int fade = (int)(0.005 * sr + 0.5);
+    bool ok = true;
+    // (a) first `fade` samples after the seek: the declick ramp from the last old sample, never above it.
+    for (int k = 0; k < fade; ++k) {
+        float y = out[seekAt + k];
+        if (!(y <= lastOld + 1e-6f && y >= -1e-6f)) ok = false;
+        if (k > 0 && y > out[seekAt + k - 1] + 1e-7f) ok = false;
+    }
+    // (b) afterwards the new (negative) region only: any old (positive) sample would be a leak.
+    for (size_t k = seekAt + fade; k < out.size(); ++k) if (out[k] > 1e-6f) ok = false;
+    // (c) new position exact after the fade-in: out[seekAt + fade + m] = f(P2 + m*fr/sr)
+    worstErr = 0;
+    const double ratio = (double)fr / sr;
+    for (int m = fade + 20; m < 3000; ++m)
+        worstErr = std::max(worstErr, std::fabs((double)out[seekAt + fade + m] - signalR((double)P2 + m * ratio)));
+    const double tol = (fr == sr) ? 1e-6 : 1.5e-3;
+    if (worstErr > tol) ok = false;
+    worstStep = maxStep(out, seekAt - 1, seekAt + 4000);
+    if (worstStep > 0.01f) ok = false;
+    printf("   seek %s: leak/ramp ok=%d step %.5f err %.2e (tol %.0e)\n", label, ok, worstStep, worstErr, tol);
+    return ok;
+}
+static void gate4() {
+    float s1, s2, s3; double e1, e2, e3;
+    bool a = seekCase(48000, 48000, 192, "48->48 blk192", s1, e1);
+    bool b = seekCase(44100, 48000, 192, "44.1->48 blk192", s2, e2);
+    bool c = seekCase(44100, 48000, 96, "44.1->48 blk96", s3, e3);
+    gate("4", "seek: no old samples, exact, step <= 0.01", a && b && c, "max step %.5f", std::max(s1, std::max(s2, s3)));
+}
+
+// ---- gate 5 ------------------------------------------------------------------------------------
+static void gate5() {
+    bool ok = true; float worst = 0; int64_t frozenMax = 0;
+    struct C { int fr, sr; } cs[2] = {{48000, 48000}, {44100, 48000}};
+    for (auto c : cs) {
+        Rig r(c.fr, c.sr, signalF, 200000);
+        r.p->setPlaying(true);
+        std::vector<float> out;
+        for (int i = 0; i < 20; ++i) r.block(out, 192);
+        for (int cycle = 0; cycle < 3; ++cycle) {
+            r.p->setPlaying(false);
+            for (int i = 0; i < 4; ++i) r.block(out, 192);   // fade-out (240) done within 2 blocks
+            int64_t pos = r.p->positionFrames();
+            size_t zs = out.size();
+            for (int i = 0; i < 10; ++i) {
+                r.block(out, 192);
+                if (r.p->positionFrames() != pos) ok = false;
+            }
+            for (size_t k = zs; k < out.size(); ++k) if (out[k] != 0.0f) ok = false;
+            frozenMax = std::max(frozenMax, pos);
+            r.p->setPlaying(true);
+            for (int i = 0; i < 10; ++i) r.block(out, 192);
+            if (r.p->positionFrames() <= pos) ok = false;
+        }
+        float st = maxStep(out, 0, out.size());
+        worst = std::max(worst, st);
+        if (st > 0.01f) ok = false;
+    }
+    gate("5", "pause/resume click-free, position frozen", ok, "max step %.5f", worst);
+}
+
+// ---- gate 6 ------------------------------------------------------------------------------------
+static void gate6() {
+    bool ok = true; int64_t worstJump = 0; uint32_t under = 0;
+    struct C { int fr, sr; } cs[2] = {{48000, 48000}, {44100, 48000}};
+    for (auto c : cs) {
+        int64_t caseJump = 0;
+        Rig r(c.fr, c.sr, signalF, 100000);
+        r.limit = 3000;                      // producer stalls after 3000 frames
+        r.p->setPlaying(true);
+        std::vector<float> out;
+        std::vector<int64_t> pos;
+        for (int i = 0; i < 60; ++i) { r.block(out, 192); pos.push_back(r.p->positionFrames()); }
+        under = r.p->underruns();
+        if (under == 0) ok = false;
+        if (pos.back() > 3000) ok = false;
+        // after the stall everything is exactly zero and the position is frozen
+        size_t tailFrom = out.size() - 20 * 192;
+        for (size_t k = tailFrom; k < out.size(); ++k) if (out[k] != 0.0f) ok = false;
+        if (pos[pos.size() - 1] != pos[pos.size() - 20]) ok = false;
+        int64_t before = pos.back();
+        r.limit = 100000;                    // producer resumes
+        for (int i = 0; i < 30; ++i) {
+            r.block(out, 192);
+            int64_t pp = r.p->positionFrames();
+            int64_t jump = pp - before; before = pp;
+            caseJump = std::max(caseJump, jump);
+        }
+        worstJump = std::max(worstJump, caseJump);
+        if (caseJump > (int64_t)(192.0 * c.fr / c.sr + 2)) ok = false;
+        if (r.p->positionFrames() <= pos.back()) ok = false;
+    }
+    gate("6", "producer stall: zeros, underrun counted, no jump", ok, "underruns %u, worst jump %lld frames/192-block",
+         under, (long long)worstJump);
+}
+
+// ---- gate 7 ------------------------------------------------------------------------------------
+static void gate7() {
+    bool ok = true;
+    const int fr = 44100, sr = 48000;
+    Rig r(fr, sr, [&](int64_t n) { return (float)(0.5 * std::sin(2 * PI * 440.0 * (double)n / fr)); }, 1 << 30);
+    r.p->setPlaying(true);
+    std::vector<float> rec;
+    const int sizes[3] = {96, 192, 1024};
+    while (rec.size() < 200000) r.block(rec, sizes[rnd() % 3]);   // more than the history length
+    const int64_t hi = (int64_t)rec.size();
+    const int64_t lo = hi - (MrPlayer::kHistFrames - MrPlayer::kHistGuard);
+    auto expect = [&](int64_t tt) -> float { return (tt >= lo && tt < hi) ? rec[(size_t)tt] : 0.0f; };
+    const int Ds[4] = {0, 1, 480, 14400};
+    std::vector<float> got(192 * 2), voice(192);
+    int checked = 0;
+    for (int D : Ds) {
+        const int64_t t0 = hi - 192;                     // last rendered block
+        r.p->readAt(got.data(), 192, 1, t0 - D);
+        for (int i = 0; i < 192; ++i) if (got[i] != expect(t0 - D + i)) ok = false;
+        // mixRecord path (voice silent, amplitude below the limiter threshold)
+        r.p->setRecordDelayFrames(D);
+        std::fill(voice.begin(), voice.end(), 0.0f);
+        r.p->mixRecord(voice.data(), 192, 1, t0);
+        for (int i = 0; i < 192; ++i) if (voice[i] != expect(t0 - D + i)) ok = false;
+        checked += 2;
+    }
+    // stereo copy
+    r.p->readAt(got.data(), 96, 2, hi - 96 - 480);
+    for (int i = 0; i < 96; ++i) if (got[2 * i] != got[2 * i + 1] || got[2 * i] != expect(hi - 96 - 480 + i)) ok = false;
+    // out of window: future, before the start, older than the history, straddling both edges
+    int64_t probes[] = {hi, hi + 5000, -3000, lo - 5000, hi - 100, lo - 10, 0};
+    for (int64_t t0 : probes) {
+        r.p->readAt(got.data(), 192, 1, t0);
+        for (int i = 0; i < 192; ++i) if (got[i] != expect(t0 + i)) ok = false;
+    }
+    r.p->readAt(got.data(), 192, 1, hi + 1);
+    for (int i = 0; i < 192; ++i) if (got[i] != 0.0f) ok = false;
+    gate("7", "readAt/mixRecord(t-D) matches render, out-of-window zeros", ok, "%d D checks, history %d frames",
+         checked, MrPlayer::kHistFrames - MrPlayer::kHistGuard);
+}
+
+// ---- gate 8 ------------------------------------------------------------------------------------
+static void gate8() {
+    const float kU = 1.0f / 16777216.0f;     // ramp value of file frame n is (n+1) * 2^-24
+    const int64_t kMaxFrame = 16000000;
+    std::unique_ptr<MrPlayer> p(new MrPlayer);
+    p->prepare(48000);
+    p->load(48000, kMaxFrame);
+    p->setPlaying(true);
+    std::atomic<bool> stop{false};
+    std::mutex lm;
+    std::vector<int64_t> targets{0};
+    std::atomic<int64_t> seeks{0};
+    std::thread prod([&] {
+        uint32_t s = 777;
+        auto rn = [&] { s = s * 1664525u + 1013904223u; return s >> 8; };
+        int64_t next = 0;
+        auto last = std::chrono::steady_clock::now();
+        std::vector<float> tmp(4096);
+        while (!stop.load()) {
+            auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::microseconds>(now - last).count() > 300 + (int)(rn() % 4000)) {
+                last = now;
+                int64_t T = rn() % 10000000;
+                { std::lock_guard<std::mutex> g(lm); targets.push_back(T); }
+                p->beginSeek(T);
+                next = T;
+                seeks++;
+            }
+            int n = std::min(p->freeFrames(), 1 + (int)(rn() % 3000));
+            n = (int)std::min<int64_t>(n, kMaxFrame - next);
+            if (n <= 0) { std::this_thread::yield(); continue; }
+            for (int i = 0; i < n; ++i) tmp[i] = (float)(next + i + 1) * kU;
+            int k = p->pushInterleaved(tmp.data(), n, 1);
+            next += k;
+        }
+    });
+    struct Run { int64_t start, len; };
+    std::vector<Run> runs;
+    float prev = -1.0f; int64_t runStart = -1, runLen = 0;
+    auto closeRun = [&] { if (runLen >= 64) runs.push_back({runStart, runLen}); runLen = 0; };
+    const int sizes[3] = {96, 192, 1024};
+    std::vector<float> out(1024);
+    int64_t t = 0, frames60 = 60LL * 48000;
+    auto t0 = std::chrono::steady_clock::now();
+    bool timeout = false;
+    while (t < frames60) {
+        int n = sizes[rnd() % 3];
+        uint32_t u0 = p->underruns();
+        p->render(out.data(), n, 1, t);
+        t += n;
+        for (int i = 0; i < n; ++i) {
+            float y = out[i];
+            if (y > 0.0f && prev > 0.0f && y == prev + kU) {
+                if (runLen == 0) { runStart = (int64_t)std::llround((double)prev * 16777216.0) - 1; runLen = 1; }
+                ++runLen;
+            } else if (runLen > 0 && y == 0.0f) {
+                // underrun zeros inside a run: the run may continue after the gap
+                continue;
+            } else {
+                closeRun();
+            }
+            if (y != 0.0f) prev = y;
+        }
+        if (p->underruns() != u0) std::this_thread::yield();
+        if (std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count() > 120) { timeout = true; break; }
+    }
+    closeRun();
+    stop = true;
+    prod.join();
+    // Merge runs separated only by underrun zeros (start == previous end + 1); the rest are breaks.
+    bool ok = !timeout;
+    int breaks = 0, bad = 0;
+    int64_t covered = 0;
+    for (size_t i = 0; i < runs.size(); ++i) {
+        covered += runs[i].len;
+        bool cont = i > 0 && runs[i].start == runs[i - 1].start + runs[i - 1].len;
+        if (cont) continue;
+        ++breaks;
+        bool explained = false;
+        std::lock_guard<std::mutex> g(lm);
+        for (int64_t T : targets) if (runs[i].start >= T && runs[i].start < T + 800) { explained = true; break; }
+        if (!explained) ++bad;
+    }
+    if (bad) ok = false;
+    if (runs.size() < 20 || covered < 100000) ok = false;
+    gate("8", "two-thread stress, ramp never reorders", ok,
+         "%lld seeks, %zu runs (%lld steady frames), %d segment starts, %d unexplained, underruns %u%s",
+         (long long)seeks.load(), runs.size(), (long long)covered, breaks, bad, p->underruns(), timeout ? ", TIMEOUT" : "");
+}
+
+// ---- gate 9 ------------------------------------------------------------------------------------
+static void gate9() {
+    const int fr = 44100, sr = 48000;
+    Rig r(fr, sr, [&](int64_t n) { return (float)(0.3 * std::sin(2 * PI * 1000.0 * (double)n / fr)); }, 1 << 30);
+    r.p->setPlaying(true);
+    std::vector<float> out(192);
+    for (int i = 0; i < 200; ++i) { r.fill(); r.p->render(out.data(), 192, 1, r.t); r.t += 192; }
+    const int blocks = 20000;
+    std::vector<double> us; us.reserve(blocks);
+    for (int i = 0; i < blocks; ++i) {
+        if ((i & 63) == 0) r.fill();
+        auto a = std::chrono::steady_clock::now();
+        r.p->render(out.data(), 192, 1, r.t);
+        auto b = std::chrono::steady_clock::now();
+        r.t += 192;
+        us.push_back(std::chrono::duration<double, std::micro>(b - a).count());
+    }
+    std::sort(us.begin(), us.end());
+    double sum = 0; for (double v : us) sum += v;
+    gate("9", "CPU per 192-frame block 44.1->48 (reported)", true, "mean %.1f us, p50 %.1f, p99 %.1f, max %.1f us; block budget 4000 us",
+         sum / us.size(), us[us.size() / 2], us[us.size() * 99 / 100], us.back());
+}
+
+int main() {
+    gate1(); gate2(); gate3(); gate4(); gate5(); gate6(); gate7(); gate8(); gate9();
+    printf(g_fail ? "FAILED: %d gate(s)\n" : "ALL PASS\n", g_fail);
+    return g_fail ? 1 : 0;
+}
