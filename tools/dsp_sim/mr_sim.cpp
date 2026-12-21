@@ -877,9 +877,44 @@ static void gate19() {
     gate("19", "recording D: frozen while recording, crossfaded outside, master ramp", ok);
 }
 
+// ---- gate 20 (M3 re-review): D retargeted while a crossfade is still running -------------------
+// 440 Hz sine, D 480 -> 1237, then 64 frames later (the 256-frame fade is only 1/4 done) 1237 -> 2000.
+// The recording must stay click-free: max step within 1.2x the sine's own max step, and it settles
+// exactly on D = 2000. (Restarting the fade from the old target jumps by up to a quarter of the
+// difference between the two read positions.)
+static void gate20() {
+    const int sr = 48000;
+    const double amp = 0.5, f0 = 440.0;
+    const float sineMax = (float)(amp * 2.0 * PI * f0 / sr);
+    Rig r(sr, sr, [&](int64_t n) { return (float)(amp * std::sin(2.0 * PI * f0 * (double)n / sr)); }, 1 << 30);
+    r.p->setPlaying(true);
+    r.p->setRecordDelayFrames(480);
+    std::vector<float> live, rec;
+    auto step = [&]() {
+        std::vector<float> v(64, 0.0f);
+        const int64_t t0 = r.t;
+        r.block(live, 64);
+        r.p->mixRecord(v.data(), 64, 1, t0);
+        rec.insert(rec.end(), v.begin(), v.end());
+    };
+    for (int i = 0; i < 120; ++i) step();
+    const size_t b0 = rec.size();
+    r.p->setRecordDelayFrames(1237);
+    step();
+    r.p->setRecordDelayFrames(2000);
+    for (int i = 0; i < 30; ++i) step();
+    const float st = maxStep(rec, b0 - 1, rec.size());
+    bool settled = true;
+    for (size_t k = b0 + 2 * MrPlayer::kRecFade + 64; k < rec.size(); ++k)
+        if (std::fabs(rec[k] - live[k - 2000]) > 1e-6f) settled = false;
+    const bool ok = st <= sineMax * 1.2f && settled;
+    gate("20", "D retargeted mid-crossfade: click-free, settles on the last D", ok,
+         "max step %.5f vs sine %.5f (%.2fx), settled=%d", st, sineMax, st / sineMax, (int)settled);
+}
+
 int main() {
     gate1(); gate2(); gate3(); gate4(); gate5(); gate6(); gate7(); gate8(); gate9();
-    gate10_11(); gate12(); gate13(); gate14(); gate15(); gate16(); gate17(); gate18(); gate19();
+    gate10_11(); gate12(); gate13(); gate14(); gate15(); gate16(); gate17(); gate18(); gate19(); gate20();
     printf(g_fail ? "FAILED: %d gate(s)\n" : "ALL PASS\n", g_fail);
     return g_fail ? 1 : 0;
 }

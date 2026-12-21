@@ -438,7 +438,12 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
         return if (hasWired) "wired" else if (hasBt) "bluetooth" else "speaker"
     }
 
-    private fun applyDesiredMode() = nativeSetSpeakerAec(speakerAecPolicyAuto && outputKind() == "speaker")
+    private fun applyDesiredMode() {
+        val kind = outputKind()
+        // Same order as AudioEngine::Route; the route keys the remembered MR recording delay.
+        nativeSetOutputRoute(when (kind) { "speaker" -> 0; "wired" -> 1; "bluetooth" -> 2; else -> 3 })
+        nativeSetSpeakerAec(speakerAecPolicyAuto && kind == "speaker")
+    }
 
     private fun routeInfo(): Map<String, Any> {
         val info = mutableMapOf<String, Any>("output" to outputKind())
@@ -501,6 +506,7 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
     private external fun nativeSetBoost(enabled: Boolean)
     private external fun nativeSetFrequencyShift(enabled: Boolean)
     private external fun nativeSetSpeakerAec(on: Boolean)
+    private external fun nativeSetOutputRoute(route: Int)
     private external fun nativeSetAutotuneHold(on: Boolean)
     private external fun nativeSetPitchMonitor(on: Boolean)
     private external fun nativeGetPitchHz(): Float

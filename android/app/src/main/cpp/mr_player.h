@@ -209,14 +209,15 @@ public:
 
     // voice += gain * history at (t - D), then the recording limiter. gain ramps linearly g0 -> g1 over
     // the block (the engine's master volume, the same ramp the live MR gets). A D that changed since the
-    // last call is reached by a kRecFade-frame crossfade of the old and the new read position (a change
-    // that arrives mid-fade restarts the fade from the previous target). Single reader.
+    // last call is reached by a kRecFade-frame crossfade of the old and the new read position. A change
+    // that arrives mid-fade waits (the newest D wins) until the running fade has finished: restarting
+    // from the old target would jump from the partial blend. Single reader.
     void mixRecord(float* voice, int frames, int ch, int64_t t, float g0 = 1.0f, float g1 = 1.0f) {
         if (frames <= 0) return;
         const int want = recDelay_.load(std::memory_order_relaxed);
         if (recTo_ < 0) {
             recFrom_ = recTo_ = want;
-        } else if (want != recTo_) {
+        } else if (want != recTo_ && recFadePos_ >= kRecFade) {
             recFrom_ = recTo_;
             recTo_ = want;
             recFadePos_ = 0;

@@ -38,6 +38,8 @@
  */
 class AudioEngine : public oboe::AudioStreamErrorCallback {
 public:
+    // Output device types the recording delay is remembered for (AudioEnginePlugin.outputKind()).
+    enum Route { kRouteSpeaker = 0, kRouteWired = 1, kRouteBluetooth = 2, kRouteOther = 3, kMrRoutes = 4 };
     AudioEngine();
     ~AudioEngine() override;
 
@@ -87,6 +89,11 @@ public:
     // Speaker mode: VoiceCommunication input preset (platform AEC) plus
     // gain caps. Live-switches the streams if the engine is running.
     void setSpeakerAecDesired(bool on);
+    // Output device type the next openStreams() runs on (kRouteSpeaker/Wired/Bluetooth/Other; anything
+    // else counts as other): keys the remembered recording delay. Set by the plugin from the device list.
+    void setOutputRoute(int route) {
+        outputRoute_.store(route >= 0 && route < kMrRoutes ? route : kRouteOther);
+    }
     bool isSpeakerAecActive() const   { return speakerAecActive_.load(); }
     float getRmsLevel() const         { return rmsLevel_.load(); }
     float getPitchHz() const          { return tuner_.lastDetectedHz(); }
@@ -126,9 +133,11 @@ private:
     };
 
     bool openStreams();
-    // lifecycleLock_ held. True once a complete latency measurement was obtained (applied or not).
-    bool updateMrRecordDelayLocked();
-    // lifecycleLock_ held: polls updateMrRecordDelayLocked every 100 ms until it succeeds.
+    // lifecycleLock_ held. True once a complete latency measurement was obtained (applied or not), or
+    // (lastTry) once the output latency plus a typical input latency was used instead.
+    bool updateMrRecordDelayLocked(bool lastTry = false);
+    // lifecycleLock_ held: polls updateMrRecordDelayLocked every 100 ms until it succeeds; the last
+    // poll accepts the output-only fallback.
     void startMrDelayRetry();
     void closeStreams();
     void runDsp(float *buf, int numFrames);
@@ -162,11 +171,13 @@ private:
     int64_t renderFrames_ = 0;
     std::atomic<int> mrFileRate_{0};
     // Recording delay D (lifecycleLock_): the applied value, whether it came from a measurement (else
-    // an estimate), the last measurement per path (0 earphone, 1 speaker/AEC; < 0 = none), and the
-    // epoch that ends a stale measurement-retry thread.
+    // an estimate), the last measurement per path ([output route][0 raw, 1 speaker AEC]; < 0 = none),
+    // the route the open streams were started on, and the epoch that ends a stale retry thread.
     double mrDelayMs_ = 0.0;
     bool mrDelayMeasured_ = false;
-    double mrPathDelayMs_[2] = {-1.0, -1.0};
+    double mrPathDelayMs_[kMrRoutes][2] = {{-1.0, -1.0}, {-1.0, -1.0}, {-1.0, -1.0}, {-1.0, -1.0}};
+    int mrRoute_ = 0;
+    std::atomic<int> outputRoute_{0};
     uint32_t mrDelayEpoch_ = 0;
     // Master gain the previous block's MR was scaled with (audio thread); < 0 = snap on the next block.
     float mrGainPrev_ = -1.0f;
@@ -212,6 +223,8 @@ private:
     // slower VoiceCommunication speaker path).
     static constexpr double kMrDefaultDelayMs = 40.0;
     static constexpr double kMrDefaultDelayAecMs = 80.0;
+    // Input latency assumed when only the output latency can be read (input never gets a timestamp).
+    static constexpr double kMrInputLatencyFallbackMs = 20.0;
     // Speaker mode: the AEC cannot cancel clipped output, so keep headroom.
     static constexpr float kSpeakerMaxGain = 2.0f;
     static constexpr float kSpeakerMasterCap = 0.7f;

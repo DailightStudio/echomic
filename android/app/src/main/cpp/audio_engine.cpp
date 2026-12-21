@@ -177,10 +177,15 @@ bool AudioEngine::openStreams() {
     // start): what this path measured last time, else a typical round trip for the path. Set before the
     // streams run so the very first recorded block is not at D = 0.
     mrDelayMeasured_ = false;
+    mrRoute_ = outputRoute_.load();
     {
-        const double prev = mrPathDelayMs_[aec ? 1 : 0];
-        mrDelayMs_ = prev >= 0.0 ? prev : (aec ? kMrDefaultDelayAecMs : kMrDefaultDelayMs);
-        mr_.setRecordDelayFrames(static_cast<int>(mrDelayMs_ * sampleRate_ / 1000.0 + 0.5));
+        const double prev = mrPathDelayMs_[mrRoute_][aec ? 1 : 0];
+        const double est = prev >= 0.0 ? prev : (aec ? kMrDefaultDelayAecMs : kMrDefaultDelayMs);
+        // A recording still running (it should not be) keeps D; mrDelayMs_ then stays the applied value.
+        if (mr_.setRecordDelayFrames(static_cast<int>(est * sampleRate_ / 1000.0 + 0.5),
+                                     recorder_.isRecording())) {
+            mrDelayMs_ = est;
+        }
     }
 
     // Scratch buffer the DSP chain processes in place, sized to the same
@@ -220,7 +225,9 @@ bool AudioEngine::openStreams() {
 
 bool AudioEngine::startRecording(const char *path, int maxSeconds) {
     std::lock_guard<std::mutex> lock(lifecycleLock_);
-    if (!running_.load()) return false;
+    // running_ stays true through a reconnect (onErrorAfterClose) while the streams are gone: a
+    // recording started then would begin before the reopen sets D, and the reopen would move D under it.
+    if (!running_.load() || !inputStream_ || !outputStream_) return false;
     return recorder_.start(path, sampleRate_, channelCount_, maxSeconds);
 }
 
@@ -249,16 +256,30 @@ void AudioEngine::updateMrRecordDelay() {
     updateMrRecordDelayLocked();
 }
 
-bool AudioEngine::updateMrRecordDelayLocked() {
+bool AudioEngine::updateMrRecordDelayLocked(bool lastTry) {
     // Same latencies as getLatencyMs(), but without its running_ check: openStreams() calls this
     // before start() has set running_. Only a complete measurement (input and output) counts: half a
-    // round trip would freeze a too small D into a recording.
+    // round trip would freeze a too small D into a recording. Exception (lastTry, the retry gave up):
+    // the output latency alone plus a typical input latency, when this path has no earlier
+    // measurement; that is an estimate (mrDelayMeasured_ stays false, nothing is remembered), so a
+    // later complete measurement replaces it whatever the difference.
     if (!inputStream_ || !outputStream_) return false;
     auto in = inputStream_->calculateLatencyMillis();
     auto out = outputStream_->calculateLatencyMillis();
-    if (!in || !out) return false;  // not measurable yet: keep the current delay
+    const int aecIdx = speakerAecActive_.load() ? 1 : 0;
+    if (!out) return false;  // not measurable yet: keep the current delay
+    if (!in) {
+        if (!lastTry) return false;
+        if (mrPathDelayMs_[mrRoute_][aecIdx] >= 0.0) return true;  // the remembered value is better
+        const double est = std::min(std::max(out.value() + kMrInputLatencyFallbackMs + kMrSyncTrimMs, 0.0), 500.0);
+        if (!mrDelayMeasured_ && mr_.setRecordDelayFrames(static_cast<int>(est * sampleRate_ / 1000.0 + 0.5),
+                                                          recorder_.isRecording())) {
+            mrDelayMs_ = est;
+        }
+        return true;
+    }
     const double ms = std::min(std::max(in.value() + out.value() + kMrSyncTrimMs, 0.0), 500.0);
-    mrPathDelayMs_[speakerAecActive_.load() ? 1 : 0] = ms;
+    mrPathDelayMs_[mrRoute_][aecIdx] = ms;
     // The first measurement replaces the estimate whatever the difference; later ones only move D
     // when it changed by >= 10 ms, and never while a recording runs (D would skip/repeat audio in the
     // file): setRecordDelayFrames refuses, mrDelayMs_ keeps the applied value, a later tick retries.
@@ -278,7 +299,7 @@ void AudioEngine::startMrDelayRetry() {
             std::this_thread::sleep_for(kMrDelayRetryInterval);
             std::lock_guard<std::mutex> lock(lifecycleLock_);
             if (epoch != mrDelayEpoch_ || !running_.load()) return;
-            if (updateMrRecordDelayLocked()) return;
+            if (updateMrRecordDelayLocked(i == kMrDelayRetries - 1)) return;
         }
     }).detach();
 }

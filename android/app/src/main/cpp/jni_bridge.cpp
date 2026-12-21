@@ -138,6 +138,12 @@ Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeSetSpeakerAec(
 }
 
 JNIEXPORT void JNICALL
+Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeSetOutputRoute(
+    JNIEnv * /*env*/, jobject /*thiz*/, jint route) {
+    if (gEngine) gEngine->setOutputRoute(static_cast<int>(route));
+}
+
+JNIEXPORT void JNICALL
 Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeSetAutotuneHold(
     JNIEnv * /*env*/, jobject /*thiz*/, jboolean on) {
     if (gEngine) gEngine->setAutotuneHold(on == JNI_TRUE);
