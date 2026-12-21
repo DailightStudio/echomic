@@ -147,6 +147,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // Elapsed recording seconds; ticked from the 50 ms level event so only the
   // record button label rebuilds.
   final ValueNotifier<int> _recSeconds = ValueNotifier(0);
+  // The whole page (`homePage`) scrolls with its own controller. The settings
+  // (`homeScroll`) are the route's primary scroll view: the iOS status-bar tap
+  // scrolls the primary one to the top, and the page is reversed (0 = bottom).
+  final ScrollController _pageScroll = ScrollController();
   // The take that was just saved, offered for sharing until dismissed.
   _SavedTake? _saved;
   // Short state for the stage header; _hint carries the sentence that says
@@ -454,6 +458,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _pitch.dispose();
     _pitchTick.dispose();
     _recSeconds.dispose();
+    _pageScroll.dispose();
     for (final t in _pendingSend.values) {
       t.cancel();
     }
@@ -1194,6 +1199,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       body: SafeArea(
         child: Column(
           children: [
+            // App Review 2.5.14: a clear, always-on indicator while the mic is live.
+            // A fixed row outside every scroll view: whatever the window, text size
+            // or state does to the page below, it stays on screen for the whole
+            // session. Its height comes off the page's viewport.
+            if (_running)
+              MediaQuery.withClampedTextScaling(
+                maxScaleFactor: kPinnedTextScaleMax,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 4, 20, 2),
+                  child: _MicLivePill(recording: _recording),
+                ),
+              ),
             // Everything above the ad slot. Laid out after the slot, so its height is
             // what is really left (AppBar, system bars and the banner already taken).
             // Whether the chrome is pinned around the settings, and at what text
@@ -1201,11 +1218,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             Expanded(
               child: LayoutBuilder(
                 builder: (context, box) {
-                  final plans = PinnedPlan.ladder(
-                      MediaQuery.textScalerOf(context).scale(14) / 14);
+                  final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+                  final plans = PinnedPlan.ladder(scale);
+                  final settingsScroll = PrimaryScrollController.maybeOf(context);
                   // Built once: every plan the layout tries gets this same widget.
                   final settings = SingleChildScrollView(
                     key: const Key('homeScroll'),
+                    primary: true,
                     padding: const EdgeInsets.only(bottom: 16),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1547,22 +1566,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   );
                   return SingleChildScrollView(
                     key: const Key('homePage'),
+                    controller: _pageScroll,
                     // From the bottom: when the chrome has to scroll, the Start
                     // button is what shows first and it stays put as content grows.
                     reverse: true,
                     child: _FirstFit(
                       count: plans.length,
+                      // A plan is remembered for this window and text size only.
+                      memo: (box.maxWidth, box.maxHeight, scale),
                       builder: (context, i) {
                         final plan = plans[i];
                         return _PinnedBody(
                           viewport: box.maxHeight,
-                          // App Review 2.5.14: a clear, always-on indicator while the mic is
-                          // live. The compact stage holds the "마이크 사용 중" pill and sits
-                          // outside the settings' scroll view, so it stays visible for the
-                          // whole session (unless the window is too small to pin anything).
+                          settingsScroll: settingsScroll,
+                          pageScroll: _pageScroll,
                           top: plan.scaled(_running
                               ? _LiveStage(
-                                  recording: _recording,
                                   status: _status,
                                   output: _output,
                                   latencyMs: _latency.ms(_output, _latencyMs,
@@ -1676,8 +1695,8 @@ class PinnedPlan {
   /// asks, capped at [kPinnedTextScaleMax], the sliders side by side, then at
   /// 1.0. Plans that would draw the same thing as an earlier one are left out.
   /// Which one is used is decided by laying each out for real ([_FirstFit]):
-  /// the first whose chrome leaves [kMinScrollArea], else the first one, with
-  /// the chrome scrolling.
+  /// the first whose chrome leaves [kMinScrollArea]. When none does the chrome
+  /// scrolls, drawn as it was while pinned, else by the last (most compact) plan.
   static List<PinnedPlan> ladder(double scale) {
     final capped = min(scale, kPinnedTextScaleMax);
     final seen = <(double, bool)>{};
@@ -1703,23 +1722,35 @@ class PinnedPlan {
 
 /// Builds its child during layout: `builder(0)`, `builder(1)`, ... until the
 /// [_PinnedBody] it returns comes out pinned, so the choice is made from the
-/// sizes the widgets really take. When none does, `builder(0)` stays, unpinned.
+/// sizes the widgets really take. When none does the chrome scrolls. It is then
+/// drawn by the option that was pinned last under the same [memo], so the
+/// buttons do not move under a thumb when a card appears and unpins them, else
+/// by the last option (the most compact one). Never by option 0 as such: that
+/// one follows the system text size without a cap.
 class _FirstFit extends RenderObjectWidget {
-  const _FirstFit({required this.count, required this.builder});
+  const _FirstFit(
+      {required this.count, required this.memo, required this.builder});
 
   final int count;
+
+  /// What the options are for (window, text size). The pinned option is
+  /// forgotten when it changes.
+  final Object memo;
   final Widget Function(BuildContext context, int option) builder;
 
   @override
   RenderObjectElement createElement() => _FirstFitElement(this);
 
   @override
-  RenderObject createRenderObject(BuildContext context) =>
-      _RenderFirstFit()..count = count;
+  RenderObject createRenderObject(BuildContext context) => _RenderFirstFit()
+    ..count = count
+    ..memo = memo;
 
   @override
   void updateRenderObject(BuildContext context, _RenderFirstFit renderObject) =>
-      renderObject.count = count;
+      renderObject
+        ..count = count
+        ..memo = memo;
 }
 
 // The single-child, build-in-layout element of LayoutBuilder, with the option
@@ -1802,12 +1833,30 @@ class _RenderFirstFit extends RenderProxyBox
   int count = 1;
   void Function(int option)? build;
   int _option = 0;
+  bool _mayUnpin = false;
+
+  Object? _memo;
+  int? _lastPinned; // the option that came out pinned last, under [_memo]
+  set memo(Object value) {
+    if (value == _memo) return;
+    _memo = value;
+    _lastPinned = null;
+  }
 
   @override
-  void layoutCallback() => build!(_option);
+  void layoutCallback() {
+    build!(_option);
+    // Set here, where a layout may change its subtree: the child lays out
+    // again when the same option goes from measured to laid out unpinned.
+    (child! as _RenderPinnedBody).mayUnpin = _mayUnpin;
+  }
 
-  bool _layoutOption(int option) {
+  /// Lays the child out by [option]. An option that does not fit is only
+  /// measured (the settings and their scroll offset are left alone) unless
+  /// [mayUnpin]. Returns whether it is pinned.
+  bool _layoutOption(int option, {required bool mayUnpin}) {
     _option = option;
+    _mayUnpin = mayUnpin;
     runLayoutCallback();
     child!.layout(constraints, parentUsesSize: true);
     return (child! as _RenderPinnedBody).pinned;
@@ -1815,12 +1864,15 @@ class _RenderFirstFit extends RenderProxyBox
 
   @override
   void performLayout() {
+    final last = count - 1;
+    final fallback = min(_lastPinned ?? last, last);
     var pinned = false;
     for (var i = 0; i < count && !pinned; i++) {
-      pinned = _layoutOption(i);
+      // The fallback, when it is the last one tried, is laid out either way.
+      pinned = _layoutOption(i, mayUnpin: i == last && i == fallback);
+      if (pinned) _lastPinned = i;
     }
-    // Option 0 is on screen already when it was the only one.
-    if (!pinned && count > 1) _layoutOption(0);
+    if (!pinned && fallback != last) _layoutOption(fallback, mayUnpin: true);
     size = constraints.constrain(child!.size);
   }
 }
@@ -1830,24 +1882,39 @@ class _RenderFirstFit extends RenderProxyBox
 /// (a scroll view itself) [kMinScrollArea], it gets the rest and they stay
 /// pinned around it. Otherwise [body] is as tall as its content and all three
 /// scroll together in the outer scroll view. Either way nothing can overflow.
+///
+/// [settingsScroll] and [pageScroll] are the controllers of [body] and of the
+/// outer scroll view (reversed: 0 is the bottom). Unpinned, [body] cannot
+/// scroll and its offset would be lost: it is kept, and given back when the
+/// chrome is pinned again, less what the page was scrolled up meanwhile. The
+/// page itself opens at the bottom, where the buttons are.
 class _PinnedBody extends MultiChildRenderObjectWidget {
   _PinnedBody({
     required this.viewport,
+    required this.settingsScroll,
+    required this.pageScroll,
     required Widget top,
     required Widget body,
     required Widget bottom,
   }) : super(children: [top, body, bottom]);
 
   final double viewport;
+  final ScrollController? settingsScroll;
+  final ScrollController pageScroll;
 
   @override
   RenderObject createRenderObject(BuildContext context) =>
-      _RenderPinnedBody(viewport);
+      _RenderPinnedBody(viewport)
+        ..settingsScroll = settingsScroll
+        ..pageScroll = pageScroll;
 
   @override
   void updateRenderObject(
           BuildContext context, _RenderPinnedBody renderObject) =>
-      renderObject.viewport = viewport;
+      renderObject
+        ..viewport = viewport
+        ..settingsScroll = settingsScroll
+        ..pageScroll = pageScroll;
 }
 
 class _PinnedBodyParentData extends ContainerBoxParentData<RenderBox> {}
@@ -1865,8 +1932,31 @@ class _RenderPinnedBody extends RenderBox
     markNeedsLayout();
   }
 
+  ScrollController? settingsScroll;
+  ScrollController? pageScroll;
+
   /// Whether the last layout pinned the chrome.
   bool pinned = true;
+
+  /// False while [_RenderFirstFit] is trying options: chrome that does not fit
+  /// is then only measured, and the body keeps its layout and scroll offset.
+  bool _mayUnpin = true;
+  set mayUnpin(bool value) {
+    if (value == _mayUnpin) return;
+    _mayUnpin = value;
+    markNeedsLayout();
+  }
+
+  bool? _bodyPinned; // how the body was last laid out
+  double? _keptSettings; // the settings' offset when the chrome was unpinned
+
+  static ScrollPosition? _position(ScrollController? controller) {
+    if (controller == null || controller.positions.length != 1) return null;
+    final position = controller.positions.single;
+    return position.hasPixels && position.hasContentDimensions
+        ? position
+        : null;
+  }
 
   @override
   void setupParentData(RenderBox child) {
@@ -1885,8 +1975,27 @@ class _RenderPinnedBody extends RenderBox
     bottom.layout(wide, parentUsesSize: true);
     final chrome = top.size.height + bottom.size.height;
     pinned = chrome + kMinScrollArea <= _viewport;
+    if (!pinned && !_mayUnpin) {
+      size = constraints.constrain(Size(constraints.maxWidth, _viewport));
+      return;
+    }
+    // Laid out unbounded the settings cannot scroll: their offset drops to 0.
+    if (_bodyPinned == true && !pinned) {
+      _keptSettings = _position(settingsScroll)?.pixels;
+    }
+    // The page is read before this layout changes it. It was left at the
+    // bottom (0); scrolling it up counts against the offset that was kept.
+    final page = _bodyPinned == false && pinned ? _position(pageScroll) : null;
     body.layout(pinned ? wide.tighten(height: _viewport - chrome) : wide,
         parentUsesSize: true);
+    final settings = page == null ? null : _position(settingsScroll);
+    if (page != null && settings != null) {
+      settings.correctPixels(clampDouble(
+          (_keptSettings ?? page.maxScrollExtent) - page.pixels,
+          settings.minScrollExtent,
+          settings.maxScrollExtent));
+    }
+    _bodyPinned = pinned;
     final height = max(_viewport, chrome + body.size.height);
     (body.parentData! as BoxParentData).offset = Offset(0, top.size.height);
     (bottom.parentData! as BoxParentData).offset =
@@ -2652,11 +2761,11 @@ String? _stageFailedTitle(String status) => switch (status) {
       _ => null,
     };
 
-/// The live card while the mic is live: eyebrow, route + latency, level meter.
-/// Pinned above the scroll view so the effects and the deck stay on screen.
+/// The live card while the mic is live: route + latency, level meter. Pinned
+/// above the scroll view so the effects and the deck stay on screen. (The
+/// "마이크 사용 중" row is not in it: the card can scroll, see [_MicLivePill].)
 class _LiveStage extends StatelessWidget {
   const _LiveStage({
-    required this.recording,
     required this.status,
     required this.output,
     required this.latencyMs,
@@ -2664,7 +2773,6 @@ class _LiveStage extends StatelessWidget {
     required this.level,
   });
 
-  final bool recording;
   final String status;
   final AudioOutput output;
   final int? latencyMs;
@@ -2737,8 +2845,6 @@ class _LiveStage extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _MicLivePill(recording: recording),
-          const SizedBox(height: 6),
           Row(
             children: [
               Icon(_deviceIcon, size: 22, color: cs.onSurface),
@@ -2780,7 +2886,9 @@ class _LiveStage extends StatelessWidget {
 
 /// "마이크 사용 중" row, on for the whole time the microphone is capturing
 /// (App Store guideline 2.5.14: recording must be clearly indicated). It also
-/// says whether anything is being saved.
+/// says whether anything is being saved. A fixed row above the page, outside
+/// every scroll view: in the live card it scrolled off screen with the card
+/// whenever the chrome could not be pinned.
 class _MicLivePill extends StatefulWidget {
   const _MicLivePill({required this.recording});
 
@@ -2825,39 +2933,42 @@ class _MicLivePillState extends State<_MicLivePill>
           ? '마이크 사용 중. 녹음 중이며 이 기기에만 저장됩니다.'
           : '마이크 사용 중. 녹음 버튼을 누를 때만 저장합니다.',
       excludeSemantics: true,
-      child: Row(
-        key: const Key('micLivePill'),
-        children: [
-          if (rec)
-            FadeTransition(
-              opacity: Tween<double>(begin: 0.35, end: 1).animate(_pulse),
-              child:
-                  const Icon(Icons.fiber_manual_record, color: kLive, size: 6),
-            )
-          else
-            const Icon(Icons.mic_none_rounded, color: kTune, size: 14),
-          const SizedBox(width: 6),
-          // The note sits beside the label while both fit on the line and
-          // drops under it when they do not (large text, narrow window).
-          Expanded(
-            child: Wrap(
-              spacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Text(rec ? '녹음 중' : '마이크 사용 중',
-                    style: TextStyle(
-                        color: rec ? kRec : kTune,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700)),
-                Text(
-                  rec ? '이 기기에만 저장됩니다' : '녹음 버튼을 누를 때만 저장됩니다',
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant),
-                ),
-              ],
-            ),
+      // One line that stays whole: it takes height from the page under it for
+      // the whole session, so where the line is too long for the window (large
+      // text, narrow window) it shrinks instead of wrapping. The height is a
+      // whole number of dp either way: the page is laid out against it.
+      child: Container(
+        height: MediaQuery.textScalerOf(context).scale(18).ceilToDouble(),
+        alignment: AlignmentDirectional.centerStart,
+        child: FittedBox(
+          key: const Key('micLivePill'),
+          fit: BoxFit.scaleDown,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (rec)
+                FadeTransition(
+                  opacity: Tween<double>(begin: 0.35, end: 1).animate(_pulse),
+                  child: const Icon(Icons.fiber_manual_record,
+                      color: kLive, size: 6),
+                )
+              else
+                const Icon(Icons.mic_none_rounded, color: kTune, size: 14),
+              const SizedBox(width: 6),
+              Text(rec ? '녹음 중' : '마이크 사용 중',
+                  style: TextStyle(
+                      color: rec ? kRec : kTune,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700)),
+              const SizedBox(width: 8),
+              Text(
+                rec ? '이 기기에만 저장됩니다' : '녹음 버튼을 누를 때만 저장됩니다',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }

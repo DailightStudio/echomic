@@ -126,7 +126,7 @@ const double kLargeBannerMinScreenHeight = 700;
 /// soon as the size is known, before the ad arrives: if the slot appeared on
 /// load, the Start button would jump up under a thumb already on its way and the
 /// tap would land on the ad. It keeps the slot for the screen's life; only a
-/// resized window gets a new size.
+/// resized window gets a new size, and a new banner only if the size changed.
 class AdBanner extends StatefulWidget {
   const AdBanner({super.key});
 
@@ -214,6 +214,9 @@ class _AdBannerState extends State<AdBanner> {
             // ignore: deprecated_member_use
             : await AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(width);
     if (stale() || (first && size == null)) return;
+    // The same size again (the fixed banner in a wider window, say): the banner
+    // on screen still fits. Dropping it would cost a request and blank the slot.
+    if (size == _size && _ad != null) return;
     // A new pick replaces the banner of the old size.
     _discard();
     _failures = 0;

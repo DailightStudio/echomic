@@ -279,14 +279,24 @@ class _MrCardState extends State<_MrCard> {
       ExcludeSemantics(
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 9),
+          // Half the row each, and smaller rather than past the edge (large text in a narrow window).
           child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(formatMmSs(pos.round()),
-                  style: tt.bodySmall?.copyWith(
-                      color: _kLavender, fontWeight: FontWeight.w700)),
-              const Spacer(),
-              Text(formatMmSs(dur),
-                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+              for (final (time, style) in [
+                (
+                  pos.round(),
+                  tt.bodySmall?.copyWith(
+                      color: _kLavender, fontWeight: FontWeight.w700)
+                ),
+                (dur, tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+              ])
+                Flexible(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(formatMmSs(time), style: style),
+                  ),
+                ),
             ],
           ),
         ),

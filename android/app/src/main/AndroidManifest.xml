@@ -25,6 +25,10 @@
         android:label="에코마이크"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
+        <!-- screenOrientation="portrait" holds on phones only: from Android 16
+             (targetSdk 36) the system ignores it on displays of sw600dp and up, so
+             tablets and unfolded foldables do show the app in landscape. The home
+             layout is tested there too (test/ui_fixes_109_round5_test.dart). -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
