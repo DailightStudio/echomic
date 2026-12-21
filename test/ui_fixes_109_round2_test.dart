@@ -226,9 +226,11 @@ void main() {
       double scaleOf() => MediaQuery.textScalerOf(
               tester.element(find.byKey(const Key('pinnedMix'))))
           .scale(14);
-      await phone(tester, 2.0);
+      // The buttons under the sliders are capped whatever the height (round
+      // 6), which leaves 640 dp enough room for the sliders at 2.0x.
+      await phone(tester, 2.0, const Size(360, 600));
       await goLive(tester);
-      expect(scaleOf(), closeTo(14 * 1.3, 0.01), reason: '640 dp is short');
+      expect(scaleOf(), closeTo(14 * 1.3, 0.01), reason: '600 dp is short');
       await tester.pumpWidget(const SizedBox());
 
       // Tall enough for the live card and the stacked sliders at 2.0x with the

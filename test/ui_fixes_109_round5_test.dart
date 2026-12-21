@@ -427,6 +427,7 @@ void main() {
   group('the Stop button stays where it is when the chrome is unpinned', () {
     // 2: unpinned, the chrome was drawn by plan 0 (the system scale without a
     // cap), so at large text the deck grew and Stop jumped when a card came.
+    // (Round 6: the plan draws what is above the buttons, not the buttons.)
     for (final name in ['S23 360x780', 'iPhone SE 375x667']) {
       for (final scale in scales) {
         testWidgets('$name at ${scale}x: a saved take, then dismissed',
@@ -436,12 +437,14 @@ void main() {
           await pumpHome(tester, _Show.live);
           expect(pinned(tester), isTrue);
           final before = tester.getRect(stop());
-          final drawn = textScale(tester, find.byKey(_deck));
+          final drawn = textScale(tester, find.byKey(const Key('pinnedMix')));
           await saveTake(tester);
           expect(pinned(tester), isFalse);
           expect(tester.getRect(stop()), before);
-          expect(textScale(tester, find.byKey(_deck)), drawn);
-          expect(textScale(tester, find.byKey(const Key('savedCard'))), drawn);
+          for (final chrome in ['liveStage', 'savedCard', 'pinnedMix']) {
+            expect(textScale(tester, find.byKey(Key(chrome))), drawn,
+                reason: chrome);
+          }
           await tester.tap(find.byTooltip('닫기'));
           await tester.pump();
           expect(pinned(tester), isTrue);
@@ -457,9 +460,11 @@ void main() {
       window(tester, const Size(360, 420), 3.1);
       await pumpHome(tester, _Show.live);
       expect(pinned(tester), isFalse);
-      for (final chrome in ['liveStage', 'pinnedMix', 'controlDeck']) {
+      for (final chrome in ['liveStage', 'pinnedMix']) {
         expect(textScale(tester, find.byKey(Key(chrome))), 1.0, reason: chrome);
       }
+      // The buttons are drawn one way, pinned or not (round 6).
+      expect(textScale(tester, inDeck(find.text('끝내기'))), kPinnedTextScaleMax);
       // The settings keep the size the user asked for.
       expect(
           textScale(
@@ -475,10 +480,10 @@ void main() {
       window(tester, const Size(430, 932), 3.1, top: 59, bottom: 34);
       await pumpHome(tester, _Show.live);
       expect(pinned(tester), isTrue);
-      expect(textScale(tester, find.byKey(_deck)), kPinnedTextScaleMax);
+      expect(textScale(tester, find.byKey(const Key('pinnedMix'))), 3.1);
       await resize(tester, const Size(360, 420));
       expect(pinned(tester), isFalse);
-      expect(textScale(tester, find.byKey(_deck)), 1.0);
+      expect(textScale(tester, find.byKey(const Key('pinnedMix'))), 1.0);
       expect(caught(tester), isEmpty);
     });
   });
@@ -540,11 +545,12 @@ void main() {
     // Every plan that did not fit used to lay the settings out unbounded on the
     // way to the one that did, which reset their offset on each rebuild.
     testWidgets('when a rebuild tries plans that do not fit', (tester) async {
-      window(tester, const Size(360, 640), 2.0);
+      window(tester, const Size(360, 780), 2.0);
       await pumpHome(tester, _Show.live);
       expect(pinned(tester), isTrue);
-      expect(textScale(tester, find.byKey(_deck)), 1.0,
-          reason: 'the plans before the last one were tried and did not fit');
+      expect(textScale(tester, find.byKey(const Key('pinnedMix'))),
+          kPinnedTextScaleMax,
+          reason: 'the plan before this one was tried and did not fit');
       position(tester, _settings).jumpTo(120);
       await tester.pump();
       await emit(tester, {'type': 'record', 'recording': true});
@@ -577,22 +583,31 @@ void main() {
       expect(position(tester, _settings).pixels, 0);
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
-    testWidgets(
-        'a status-bar tap does not send the unpinned page to the bottom',
-        (tester) async {
-      window(tester, const Size(375, 667), 1.0, top: 20, bottom: 0);
-      await pumpHome(tester, _Show.liveSaved);
-      expect(pinned(tester), isFalse);
-      final page = position(tester, _page);
-      page.jumpTo(page.maxScrollExtent);
-      await tester.pump();
-      final top = tester.getRect(find.byKey(const Key('liveStage')));
-      tester.simulateStatusBarTap();
-      await tester.pump();
-      await tester.pump(const Duration(seconds: 2));
-      expect(page.pixels, page.maxScrollExtent);
-      expect(tester.getRect(find.byKey(const Key('liveStage'))), top);
-    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+    // Round 6: unpinned, the tap scrolls the page, to its top (reversed: its
+    // max extent), from wherever it is.
+    for (final from in ['top', 'bottom']) {
+      testWidgets(
+          'a status-bar tap sends the unpinned page to its top, from the $from',
+          (tester) async {
+        window(tester, const Size(375, 667), 1.0, top: 20, bottom: 0);
+        await pumpHome(tester, _Show.liveSaved);
+        expect(pinned(tester), isFalse);
+        final page = position(tester, _page);
+        expect(page.pixels, 0);
+        page.jumpTo(page.maxScrollExtent);
+        await tester.pump();
+        final top = tester.getRect(find.byKey(const Key('liveStage')));
+        if (from == 'bottom') {
+          page.jumpTo(0);
+          await tester.pump();
+        }
+        tester.simulateStatusBarTap();
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 2));
+        expect(page.pixels, page.maxScrollExtent);
+        expect(tester.getRect(find.byKey(const Key('liveStage'))), top);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+    }
   });
 
   group('banner re-pick', () {

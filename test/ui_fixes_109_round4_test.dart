@@ -263,7 +263,12 @@ void main() {
             await pumpHome(tester, live: live);
             expect(pinned(tester), isTrue);
             // The system scale was enough: nothing is capped.
-            expect(textScale(tester, find.byKey(_deck)), scale);
+            for (final text in find
+                .descendant(of: find.byKey(_deck), matching: find.byType(Text))
+                .evaluate()) {
+              expect(MediaQuery.textScalerOf(text).scale(100) / 100, scale,
+                  reason: '${(text.widget as Text).data}');
+            }
             await expectFits(tester, live: live);
           });
         }
@@ -294,10 +299,17 @@ void main() {
 
     testWidgets('the cap goes down to 1.0 before the chrome is unpinned',
         (tester) async {
-      window(tester, const Size(360, 640), 2.0);
+      // The cards and the sliders: the buttons are drawn one way (round 6).
+      window(tester, const Size(375, 812), 2.0, top: 50, bottom: 34);
       await pumpHome(tester, live: true);
       expect(pinned(tester), isTrue);
-      expect(textScale(tester, find.byKey(const Key('pinnedMix'))), 1.0);
+      expect(textScale(tester, find.byKey(const Key('pinnedMix'))), 2.0);
+      await tester.pumpWidget(const SizedBox());
+      await pumpHome(tester, live: true, saved: true);
+      expect(pinned(tester), isTrue);
+      for (final chrome in ['liveStage', 'savedCard', 'pinnedMix']) {
+        expect(textScale(tester, find.byKey(Key(chrome))), 1.0, reason: chrome);
+      }
       await expectFits(tester, live: true);
     });
   });

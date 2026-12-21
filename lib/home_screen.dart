@@ -447,6 +447,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       ));
   }
 
+  // iOS status-bar tap. The Scaffold sends the primary scroll view (the
+  // settings) to its top. Unpinned they cannot scroll and the page does:
+  // reversed, its top is its max extent. Pinned that is 0, where it is.
+  @override
+  void handleStatusBarTap() {
+    super.handleStatusBarTap();
+    if (!_pageScroll.hasClients || ModalRoute.of(context)?.isCurrent == false) {
+      return;
+    }
+    _pageScroll.animateTo(_pageScroll.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 1000),
+        curve: Curves.easeOutCirc);
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
@@ -1572,8 +1586,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     reverse: true,
                     child: _FirstFit(
                       count: plans.length,
-                      // A plan is remembered for this window and text size only.
-                      memo: (box.maxWidth, box.maxHeight, scale),
+                      // A plan is remembered for this window, text size and
+                      // session only. Not for the height left here, which
+                      // the mic row and the banner change as they come and
+                      // go; and idle, where any plan fits, says nothing
+                      // about how to draw the live chrome.
+                      memo: (MediaQuery.sizeOf(context), scale, _running),
                       builder: (context, i) {
                         final plan = plans[i];
                         return _PinnedBody(
@@ -1591,11 +1609,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                   level: _rmsLevel)
                               : const SizedBox.shrink()),
                           body: settings,
-                          bottom: plan.scaled(Column(
+                          // The plan draws what is above the buttons. The
+                          // buttons themselves are drawn one way whatever the
+                          // state ([_ControlDeck]), or they would move.
+                          bottom: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               if (_saved != null)
-                                _SavedCard(
+                                plan.scaled(_SavedCard(
                                   take: _saved!,
                                   running: _running,
                                   onShare: () => _shareRecording(_saved!.path!),
@@ -1604,14 +1625,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                       setState(() => _saved = null),
                                   onPremium: () =>
                                       requirePremium(context, 'mr_rec'),
-                                ),
+                                )),
                               // Keyed: the saved card appears above it when a take ends, and an
                               // unkeyed deck is rebuilt then (the record button's State with it).
                               KeyedSubtree(
                                 key: const Key('controlDeck'),
                                 child: _ControlDeck(
                                   header: _running
-                                      ? _PinnedMix(
+                                      ? plan.scaled(_PinnedMix(
                                           volume: _masterVolume,
                                           echo: _echoFeedback,
                                           capNote: _capActive
@@ -1621,7 +1642,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                           onVolume: _onVolume,
                                           onEcho: _onEchoFeedback,
                                           onChangeEnd: () => _savePrefs(),
-                                        )
+                                        ))
                                       : null,
                                   running: _running,
                                   busy: _busy,
@@ -1644,7 +1665,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 ),
                               ),
                             ],
-                          )),
+                          ),
                         );
                       },
                     ),
@@ -1669,7 +1690,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 /// The chrome outside the settings scroll view (live card, saved take, control
 /// deck) has no room to grow. Where it does not fit at the system text size it
 /// is capped at this scale (see [PinnedPlan]); the scrolling content keeps the
-/// full scale.
+/// full scale. The deck's buttons and captions are always capped at it, fit or
+/// not: a scale chosen by what fits changes with the state (idle fits more
+/// than live), and the buttons would move with it.
 const double kPinnedTextScaleMax = 1.3;
 
 /// From this text scale the pinned volume/echo sliders stack, one per row:
@@ -1680,8 +1703,9 @@ const double kPinnedStackScale = 1.1;
 /// that cannot leave it is not pinned: it scrolls with the settings.
 const double kMinScrollArea = 120;
 
-/// One way to draw the chrome: how far it follows the system text size and
-/// whether the volume/echo sliders stack.
+/// One way to draw the chrome above the deck's buttons (live card, saved take,
+/// volume/echo): how far it follows the system text size and whether the
+/// volume/echo sliders stack.
 class PinnedPlan {
   const PinnedPlan({this.maxScale, required this.stacked});
 
@@ -1724,7 +1748,7 @@ class PinnedPlan {
 /// [_PinnedBody] it returns comes out pinned, so the choice is made from the
 /// sizes the widgets really take. When none does the chrome scrolls. It is then
 /// drawn by the option that was pinned last under the same [memo], so the
-/// buttons do not move under a thumb when a card appears and unpins them, else
+/// sliders do not move under a thumb when a card appears and unpins them, else
 /// by the last option (the most compact one). Never by option 0 as such: that
 /// one follows the system text size without a cap.
 class _FirstFit extends RenderObjectWidget {
@@ -1733,8 +1757,8 @@ class _FirstFit extends RenderObjectWidget {
 
   final int count;
 
-  /// What the options are for (window, text size). The pinned option is
-  /// forgotten when it changes.
+  /// What the options are for (window, text size, session). The pinned option
+  /// is forgotten when it changes.
   final Object memo;
   final Widget Function(BuildContext context, int option) builder;
 
@@ -2123,14 +2147,9 @@ class _ControlDeck extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final muted = cs.onSurfaceVariant.withValues(alpha: 0.7);
-    // Every control sits in an 84dp slot so the captions line up.
-    Widget column(Widget control, Widget caption, String? sub,
-            {Color? subColor}) =>
-        Column(
+    Widget captions(Widget caption, String? sub, {Color? subColor}) => Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            SizedBox(height: 84, child: Center(child: control)),
-            const SizedBox(height: 6),
             caption,
             if (sub != null)
               ExcludeSemantics(
@@ -2142,6 +2161,20 @@ class _ControlDeck extends StatelessWidget {
                             color: subColor, fontWeight: FontWeight.w600)
                         : tt.bodySmall?.copyWith(color: muted)),
               ),
+          ],
+        );
+    // Every control sits in an 84dp slot so the captions line up. The deck is
+    // anchored at the bottom with the buttons above their captions, so a
+    // caption that grows a line moves every button. Each column therefore
+    // lays out the captions of all its [states] and shows one: its height is
+    // that of the tallest, whatever the state.
+    Widget column(Widget control, int shown, List<Widget> states) => Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(height: 84, child: Center(child: control)),
+            const SizedBox(height: 6),
+            IndexedStack(
+                index: shown, alignment: Alignment.topCenter, children: states),
           ],
         );
     final recordButton = _RecordButton(
@@ -2164,6 +2197,40 @@ class _ControlDeck extends StatelessWidget {
           ),
         );
 
+    // A take's captions: the time, and what is left of the free MR limit.
+    Widget take(int sec, {required bool capped}) {
+      const timeStyle = TextStyle(
+        fontSize: 15,
+        fontFeatures: [FontFeature.tabularFigures()],
+      );
+      final left = (kMrFreeRecordSeconds - sec).clamp(0, kMrFreeRecordSeconds);
+      return captions(
+        ExcludeSemantics(
+          // One line that must stay whole: shrinks to its third of the deck
+          // when the text is too large for it.
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(_m(sec),
+                    style: timeStyle.copyWith(
+                        color: kRec, fontWeight: FontWeight.w800)),
+                if (capped) ...[
+                  const SizedBox(width: 4),
+                  Text('/ ${_m(kMrFreeRecordSeconds)}',
+                      style: timeStyle.copyWith(
+                          color: cs.onSurface, fontWeight: FontWeight.w600)),
+                ],
+              ],
+            ),
+          ),
+        ),
+        capped ? '$left초 남음' : null,
+        subColor: kRec,
+      );
+    }
+
     return Container(
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
       decoration: BoxDecoration(
@@ -2181,83 +2248,67 @@ class _ControlDeck extends StatelessWidget {
             const Divider(height: 1, color: kPanelBorder),
             const SizedBox(height: 12),
           ],
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // One builder for both states: a different widget type here
-              // would rebuild the record button's State when recording toggles.
-              Expanded(
-                child: ValueListenableBuilder<int>(
-                  valueListenable: recSeconds,
-                  builder: (context, sec, _) {
-                    if (!recording) {
-                      return column(
-                        recordButton,
-                        ExcludeSemantics(child: label('녹음', enabled: running)),
-                        running ? null : '시작 후 가능',
-                      );
-                    }
+          // One text scale for the buttons' row in every state and under
+          // every [PinnedPlan]: with [column] that puts the buttons at the
+          // same height above the deck's bottom edge from Start to Stop.
+          MediaQuery.withClampedTextScaling(
+            maxScaleFactor: kPinnedTextScaleMax,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // One builder for both states: a different widget type here
+                // would rebuild the record button's State when recording toggles.
+                Expanded(
+                  child: ValueListenableBuilder<int>(
+                    valueListenable: recSeconds,
                     // The countdown is read per tick; the MR can start mid-take.
-                    final capped = freeCapped();
-                    final left = (kMrFreeRecordSeconds - sec)
-                        .clamp(0, kMrFreeRecordSeconds);
-                    const timeStyle = TextStyle(
-                      fontSize: 15,
-                      fontFeatures: [FontFeature.tabularFigures()],
-                    );
-                    return column(
+                    builder: (context, sec, _) => column(
                       recordButton,
-                      ExcludeSemantics(
-                        // One line that must stay whole: shrinks to its third
-                        // of the deck when the text is too large for it.
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(_m(sec),
-                                  style: timeStyle.copyWith(
-                                      color: kRec,
-                                      fontWeight: FontWeight.w800)),
-                              if (capped) ...[
-                                const SizedBox(width: 4),
-                                Text('/ ${_m(kMrFreeRecordSeconds)}',
-                                    style: timeStyle.copyWith(
-                                        color: cs.onSurface,
-                                        fontWeight: FontWeight.w600)),
-                              ],
-                            ],
-                          ),
-                        ),
-                      ),
-                      capped ? '$left초 남음' : null,
-                      subColor: kRec,
-                    );
-                  },
-                ),
-              ),
-              Expanded(
-                child: column(
-                  _StartButton(
-                      running: running, busy: busy, onPressed: onToggle),
-                  ExcludeSemantics(child: label(running ? '끝내기' : '시작')),
-                  null,
-                ),
-              ),
-              Expanded(
-                child: column(
-                  _TunePad(
-                    enabled: running,
-                    active: tuneOn,
-                    latched: tuneLatched,
-                    onPressed: onTunePressed,
-                    onLatchChanged: onTuneLatchChanged,
+                      recording ? 3 : (running ? 1 : 0),
+                      [
+                        captions(
+                            ExcludeSemantics(
+                                child: label('녹음', enabled: false)),
+                            '시작 후 가능'),
+                        captions(ExcludeSemantics(child: label('녹음')), null),
+                        take(0, capped: true),
+                        if (recording) take(sec, capped: freeCapped()),
+                      ],
+                    ),
                   ),
-                  ExcludeSemantics(child: label('오토튠', enabled: running)),
-                  tuneLatched ? '고정됨' : '누르는 동안',
                 ),
-              ),
-            ],
+                Expanded(
+                  child: column(
+                    _StartButton(
+                        running: running, busy: busy, onPressed: onToggle),
+                    running ? 1 : 0,
+                    [
+                      for (final text in ['시작', '끝내기'])
+                        ExcludeSemantics(child: label(text)),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: column(
+                    _TunePad(
+                      enabled: running,
+                      active: tuneOn,
+                      latched: tuneLatched,
+                      onPressed: onTunePressed,
+                      onLatchChanged: onTuneLatchChanged,
+                    ),
+                    tuneLatched ? 1 : 0,
+                    [
+                      for (final sub in ['누르는 동안', '고정됨'])
+                        captions(
+                            ExcludeSemantics(
+                                child: label('오토튠', enabled: running)),
+                            sub),
+                    ],
+                  ),
+                ),
+              ],
+            ),
           ),
         ],
       ),
