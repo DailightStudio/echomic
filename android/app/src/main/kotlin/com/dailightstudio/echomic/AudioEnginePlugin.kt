@@ -20,7 +20,6 @@ import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import io.flutter.plugin.common.MethodChannel.Result
 import java.io.File
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -72,7 +71,6 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
     // recording delay from the live stream latencies.
     private var lastMrState = 0
     private var pollTick = 0
-    private var debugToneThread: Thread? = null
 
     // MR transport methods (decoder thread, audio focus, Dart-facing calls): MrController.kt.
     private val mrNative = object : MrNative {
@@ -82,14 +80,16 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
         override fun setVolume(v: Float) = nativeMrSetVolume(v)
         override fun beginSeek(ms: Long) = nativeMrBeginSeek(ms)
         override fun freeFrames() = nativeMrFreeFrames()
+        override fun isRunning() = nativeIsRunning()
         override fun push(buf: ByteBuffer, frames: Int, ch: Int) = nativeMrPush(buf, frames, ch)
         override fun markEnd() = nativeMrMarkEnd()
         override fun positionMs() = nativeMrPositionMs()
         override fun state() = nativeMrState()
     }
-    private val mr by lazy {
+    private val mrLazy = lazy {
         MrController(appContext, mrNative, ::nativeIsRunning, ::nativeIsRecording) { eventSink?.success(it) }
     }
+    private val mr by mrLazy
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         appContext = binding.applicationContext
@@ -119,7 +119,7 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
         unregisterDeviceCallback()
         eventSink = null
         endSession()
-        mr.shutdown()
+        if (mrLazy.isInitialized()) mr.shutdown()  // never create a transport just to close it
     }
 
     override fun onMethodCall(call: MethodCall, result: Result) {
@@ -241,15 +241,15 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
                 nativeStopRecording()
                 result.success(null)
             }
-            // Debug builds only: 10 s of 440 Hz at 44.1 kHz through the MR path, to check the mix and
-            // the latency-aligned recording before the decoder (M4) exists.
+            // Debug builds only: 10 s of 440 Hz at 44.1 kHz through the MR transport (as a PcmSource),
+            // to check the mix and the latency-aligned recording without an imported file.
             "mrDebugTone" -> {
                 if ((appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
                     result.notImplemented()
                 } else if (!nativeIsRunning()) {
                     result.error("not_running", "engine is not running", null)
                 } else {
-                    result.success(startDebugTone())
+                    mr.debugTone { result.success(it) }
                 }
             }
             else -> if (!mr.onMethodCall(call, result)) result.notImplemented()
@@ -319,41 +319,6 @@ class AudioEnginePlugin : FlutterPlugin, MethodCallHandler {
             }
         }
         pollingHandler?.post(runnable)
-    }
-
-    private fun startDebugTone(): Boolean {
-        if (debugToneThread?.isAlive == true) return false
-        val rate = 44100
-        val total = rate * 10
-        if (nativeMrLoad(rate, 10000L) != 0) return false
-        nativeMrSetVolume(1f)
-        // The ring holds under 3 s, so a producer thread feeds it as space frees up (the M4
-        // decoder thread does the same). The only producer: refused above while one is alive.
-        val t = Thread({
-            val bb = ByteBuffer.allocateDirect(4096 * 4).order(ByteOrder.nativeOrder())
-            val fb = bb.asFloatBuffer()
-            var n = 0
-            var started = false
-            while (n < total && !Thread.currentThread().isInterrupted && nativeIsRunning()) {
-                if (nativeMrFreeFrames() < 4096) {
-                    try { Thread.sleep(20) } catch (e: InterruptedException) { break }
-                    continue
-                }
-                val k = minOf(4096, total - n)
-                for (i in 0 until k) {
-                    fb.put(i, (0.3 * Math.sin(2.0 * Math.PI * 440.0 * (n + i) / rate)).toFloat())
-                }
-                n += nativeMrPush(bb, k, 1)
-                if (!started) {
-                    nativeMrSetPlaying(true)
-                    started = true
-                }
-            }
-            if (n >= total) nativeMrMarkEnd()
-        }, "mr-debug-tone")
-        debugToneThread = t
-        t.start()
-        return true
     }
 
     private fun recordingsDir(): File =

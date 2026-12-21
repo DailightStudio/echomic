@@ -28,7 +28,9 @@ interface PcmSource : AutoCloseable {
  *
  * Not thread safe: one thread owns the instance. The constructor blocks until the first output
  * buffer (so the real [sampleRate] / [channels] are known) and throws [IOException] when the file
- * cannot be decoded. A mid-stream rate or channel change is an error ([IOException] from [read]).
+ * cannot be decoded. A rate or channel change after the first frame was returned is an error
+ * ([IOException] from [read]); before that it is accepted (implicit-SBR HE-AAC / HE-AACv2 PS on some
+ * vendor codecs announce the real format only after an empty first buffer).
  */
 class PcmDecoder(path: String) : PcmSource {
     override var sampleRate = 0
@@ -46,6 +48,7 @@ class PcmDecoder(path: String) : PcmSource {
     private var bytesPerFrame = 0
     private var inputDone = false
     private var outputDone = false
+    private var pcmReturned = false  // read() has handed out at least one frame
 
     // Output buffer currently being consumed by read().
     private var curIdx = -1
@@ -111,6 +114,7 @@ class PcmDecoder(path: String) : PcmSource {
                 for (i in 0 until take * ch) dst[o++] = buf.getShort() * (1f / 32768f)
             }
             n += take
+            pcmReturned = true
         }
         return n
     }
@@ -215,7 +219,7 @@ class PcmDecoder(path: String) : PcmSource {
         val enc = if (f.containsKey(PCM_ENCODING_KEY)) f.getInteger(PCM_ENCODING_KEY) else ENCODING_PCM_16BIT
         if (rate <= 0 || ch <= 0) throw IOException("bad output format")
         if (enc != ENCODING_PCM_16BIT && enc != ENCODING_PCM_FLOAT) throw IOException("unsupported PCM encoding $enc")
-        if (sampleRate != 0 && (rate != sampleRate || ch != channels)) {
+        if (!formatChangeAllowed(sampleRate, channels, rate, ch, pcmReturned)) {
             throw IOException("output format changed mid-stream")
         }
         sampleRate = rate
@@ -233,3 +237,7 @@ class PcmDecoder(path: String) : PcmSource {
         const val ENCODING_PCM_FLOAT = 4
     }
 }
+
+/** The output format may change until the first PCM frame has been handed out ([curRate] 0 = none yet). */
+internal fun formatChangeAllowed(curRate: Int, curCh: Int, rate: Int, ch: Int, pcmReturned: Boolean): Boolean =
+    curRate == 0 || !pcmReturned || (rate == curRate && ch == curCh)

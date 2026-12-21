@@ -15,20 +15,29 @@ import org.junit.Test
 class MrTransportTest {
     private val log: MutableList<String> = Collections.synchronizedList(mutableListOf())
 
-    private inner class FakeNative(var capacity: Int = 1 shl 17, var loadRc: Int = 0) : MrNative {
+    private inner class FakeNative(
+        var capacity: Int = 1 shl 17,
+        var loadRc: Int = 0,
+        @Volatile var running: Boolean = false,  // true arms the seek guard
+    ) : MrNative {
         @Volatile var pushed = 0
+        @Volatile var consumed = 0  // frames the "audio thread" freed (a tail store)
+        @Volatile var st = 0
+        @Volatile var freeCalls = 0
         @Volatile var loaded = 0
         override fun load(fileRate: Int, durationMs: Long): Int {
             log += "load($fileRate,$durationMs)"
             pushed = 0
+            consumed = 0
             loaded++
             return loadRc
         }
         override fun unload() { log += "unload" }
         override fun setPlaying(on: Boolean) { log += "play($on)" }
         override fun setVolume(v: Float) {}
-        override fun beginSeek(ms: Long) { log += "beginSeek($ms)"; pushed = 0 }
-        override fun freeFrames() = capacity - pushed
+        override fun beginSeek(ms: Long) { log += "beginSeek($ms)"; pushed = 0; consumed = 0 }
+        override fun freeFrames(): Int { freeCalls++; return capacity - pushed + consumed }
+        override fun isRunning() = running
         override fun push(buf: ByteBuffer, frames: Int, ch: Int): Int {
             check(buf.isDirect && ch == 2)
             val n = minOf(frames, freeFrames())
@@ -37,7 +46,7 @@ class MrTransportTest {
         }
         override fun markEnd() { log += "end" }
         override fun positionMs() = 0L
-        override fun state() = 0
+        override fun state() = st
     }
 
     private inner class FakeSource(
@@ -45,12 +54,14 @@ class MrTransportTest {
         val totalFrames: Int,
         override val sampleRate: Int = 44100,
         val failAt: Int = -1,
+        val gate: CountDownLatch? = null,  // read() blocks until released (a stalled decoder)
     ) : PcmSource {
         override val channels = 2
         override val durationUs = totalFrames * 1_000_000L / sampleRate
         @Volatile var pos = 0
         @Volatile var closed = false
         override fun read(dst: FloatArray): Int {
+            gate?.await(10, TimeUnit.SECONDS)
             if (failAt in 0..pos) throw java.io.IOException("boom")
             val n = minOf(dst.size / 2, totalFrames - pos)
             pos += n
@@ -61,14 +72,14 @@ class MrTransportTest {
     }
 
     private val errors = Collections.synchronizedList(mutableListOf<String>())
-    private var transport: MrTransport? = null
+    private val transports = mutableListOf<MrTransport>()
 
     private fun make(nat: FakeNative, sources: Map<String, () -> PcmSource>): MrTransport =
         MrTransport(nat, { path -> sources[path]?.invoke() ?: throw java.io.IOException("no such file") }) {
             errors += it
-        }.also { transport = it }
+        }.also { transports += it }
 
-    @After fun tearDown() { transport?.shutdown() }
+    @After fun tearDown() { transports.forEach { it.shutdown() } }
 
     private fun load(t: MrTransport, path: String): MrTransport.LoadResult {
         val latch = CountDownLatch(1)
@@ -166,15 +177,103 @@ class MrTransportTest {
         assertFalse("end" in log)
     }
 
-    @Test fun decoderErrorPausesAndReports() {
+    @Test fun decoderErrorClosesSourceUnloadsAndIgnoresLaterSeeks() {
         val nat = FakeNative()
         val a = FakeSource("a", 100000, failAt = 8000)
         val t = make(nat, mapOf("a" to { a }))
         load(t, "a")
         waitFor("error") { errors.isNotEmpty() }
         assertEquals(listOf("unreadable"), errors.toList())
+        assertTrue(a.closed)
         assertTrue("play(false)" in log)
+        assertTrue(log.toString(), log.lastIndexOf("unload") > log.indexOf("close(a)"))
         assertFalse("end" in log)
+        assertEquals(0L, t.durationMs)
+        // The errored codec is gone: a seek neither flushes it nor re-emits the error.
+        val before = log.size
+        t.seek(500)
+        Thread.sleep(80)
+        assertEquals(before, log.size)
+        assertEquals(1, errors.size)
+    }
+
+    @Test fun pausedFullRingSleepsLongAndWakeResumes() {
+        val nat = FakeNative(capacity = 8192)
+        nat.st = 1  // paused
+        val src = FakeSource("a", 100000)
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a")
+        waitFor("prefill") { nat.pushed >= 8192 - MrTransport.CHUNK_FRAMES }
+        Thread.sleep(50)
+        val calls = nat.freeCalls
+        Thread.sleep(300)
+        assertTrue("polled ${nat.freeCalls - calls} times while idle", nat.freeCalls - calls <= 2)
+        // The consumer freed space and play was pressed: wake runs the loop at once, not after IDLE_MS.
+        val p = nat.pushed
+        nat.consumed = 8192
+        t.wake()
+        val end = System.nanoTime() + (MrTransport.IDLE_MS / 2) * 1_000_000L
+        while (nat.pushed == p && System.nanoTime() < end) Thread.sleep(5)
+        assertTrue("no push after wake", nat.pushed > p)
+        // A seek is served while idle too.
+        t.seek(1000)
+        waitFor("seek") { "beginSeek(1000)" in log }
+    }
+
+    @Test fun afterLoadAndSeekTheRingKeepsAReserveUntilABlockFinished() {
+        val nat = FakeNative(running = true)
+        val src = FakeSource("a", 2_000_000)
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a")
+        val cap = nat.capacity - MrTransport.SEEK_RESERVE_FRAMES
+        waitFor("guarded prefill") { nat.pushed > cap - MrTransport.CHUNK_FRAMES }
+        Thread.sleep(60)
+        assertTrue("pushed ${nat.pushed} > $cap", nat.pushed <= cap)
+        nat.consumed = 1  // the audio thread stored a new tail: the guard is released
+        waitFor("full ring") { nat.freeFrames() < MrTransport.CHUNK_FRAMES }
+        // Seek while the ring is full: the old content is all "in flight", nothing may be written.
+        t.seek(2000)
+        waitFor("beginSeek") { "beginSeek(2000)" in log }
+        Thread.sleep(80)
+        assertEquals(0, nat.pushed)
+        nat.consumed = 1
+        waitFor("push after block") { nat.pushed > 0 }
+    }
+
+    @Test fun staleThreadNeverTouchesTheNextOwner() {
+        val natA = FakeNative()
+        val gate = CountDownLatch(1)
+        val a = FakeSource("a", 100000, gate = gate)
+        val tA = make(natA, mapOf("a" to { a }))
+        load(tA, "a")  // A's thread is now stuck inside read()
+        tA.shutdown(joinMs = 50)  // gives up waiting: A is revoked
+        val b = FakeSource("b", 5000)
+        val tB = make(natA, mapOf("b" to { b }))
+        assertNull(load(tB, "b").error)
+        waitFor("b end") { "end" in log }
+        val logSize = log.size
+        gate.countDown()
+        waitFor("a thread done") { a.closed }
+        Thread.sleep(50)
+        assertEquals(5000, natA.pushed)
+        assertEquals(1, log.count { it == "end" })
+        assertFalse(log.toString(), "unload" in log)
+        assertTrue(log.toString(), log.drop(logSize).none { it == "unload" || it == "end" || it.startsWith("load") })
+        assertTrue(errors.isEmpty())
+    }
+
+    @Test fun loadIsRefusedWhenTheGuardSaysNoAndLeavesTheSongAlone() {
+        val nat = FakeNative()
+        val a = FakeSource("a", 100000)
+        val t = make(nat, mapOf("a" to { a }, "b" to { FakeSource("b", 1000) }))
+        load(t, "a")
+        val latch = CountDownLatch(1)
+        var res: MrTransport.LoadResult? = null
+        t.load("b", 0, { false }) { res = it; latch.countDown() }
+        assertTrue(latch.await(5, TimeUnit.SECONDS))
+        assertEquals("recording", res!!.error)
+        assertFalse(a.closed)
+        assertFalse("unload" in log)
     }
 
     @Test fun shutdownUnloadsAndRejectsLaterCommands() {

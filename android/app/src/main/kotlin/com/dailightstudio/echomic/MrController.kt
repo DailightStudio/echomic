@@ -22,7 +22,8 @@ class MrController(
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val focus = MrFocus(context) { onFocusLoss() }
-    private val transport = MrTransport(nat, { PcmDecoder(it) }) { code ->
+    private val state = MrPlayState()
+    private val transport = MrTransport(nat, { if (it == DEBUG_TONE) ToneSource() else PcmDecoder(it) }) { code ->
         main.post {
             focus.abandon()
             emit(mapOf("type" to "mr", "error" to code))
@@ -40,6 +41,7 @@ class MrController(
                     result.success(false)
                 } else {
                     focus.abandon()
+                    state.onLoadOrUnload()
                     transport.unload { main.post { result.success(true) } }
                 }
             }
@@ -53,6 +55,7 @@ class MrController(
                 if (ms == null) {
                     result.error("bad_args", "ms missing", null)
                 } else {
+                    state.onSeek()
                     transport.seek(ms)
                     result.success(null)
                 }
@@ -80,8 +83,24 @@ class MrController(
     }
 
     /** Poll loop saw the native state change: after the end of the track or an error nothing plays. */
-    fun onStateChange(state: Int) {
-        if (state == STATE_ENDED || state == STATE_ERROR) focus.abandon()
+    fun onStateChange(nativeState: Int) {
+        if (state.onStateChange(nativeState)) focus.abandon()
+    }
+
+    /** Debug builds: 10 s of 440 Hz mono at 44.1 kHz through the transport (the single producer). */
+    fun debugTone(done: (Boolean) -> Unit) {
+        focus.abandon()
+        state.onLoadOrUnload()
+        transport.load(DEBUG_TONE, 10_000L, { !isRecording() }) { r ->
+            main.post {
+                if (r.error == null) {
+                    nat.setVolume(1f)
+                    nat.setPlaying(true)
+                    transport.wake()
+                }
+                done(r.error == null)
+            }
+        }
     }
 
     fun shutdown() {
@@ -100,19 +119,22 @@ class MrController(
             return
         }
         // Only files imported into filesDir/mr (MrImportPlugin) are playable through the channel.
-        val ok = try {
+        val canonical = try {
             val f = File(path).canonicalFile
-            f.isFile && f.path.startsWith(File(context.filesDir, "mr").canonicalPath + File.separator)
+            if (f.isFile && f.path.startsWith(File(context.filesDir, "mr").canonicalPath + File.separator)) f else null
         } catch (e: java.io.IOException) {
-            false
+            null
         }
-        if (!ok) {
+        if (canonical == null) {
             result.success(mapOf("error" to "unreadable"))
             return
         }
         focus.abandon()
+        state.onLoadOrUnload()
         val hint = call.argument<Number>("durationMs")?.toLong() ?: 0L
-        transport.load(path, hint) { r ->
+        // The decoder opens the checked canonical file (no symlink swap after the check); recording
+        // is re-checked on the decode thread.
+        transport.load(canonical.path, hint, { !isRecording() }) { r ->
             main.post {
                 result.success(
                     if (r.error != null) mapOf("error" to r.error)
@@ -125,12 +147,13 @@ class MrController(
     private fun play(): Boolean {
         if (!isRunning()) return false
         val s = nat.state()
-        if (s == STATE_NONE || s == STATE_ERROR) return false
+        if (s == MrPlayState.STATE_NONE || s == MrPlayState.STATE_ERROR) return false
         // A denied request (e.g. during a call) still plays: the mic session is the product and a
         // device that refuses focus must not lose the feature. Loss later pauses us.
         focus.request()
-        if (s == STATE_ENDED) transport.seek(0)  // queued before the next play; replay from the start
+        if (state.onPlay(s)) transport.seek(0)  // ended and not seeked since: replay from the start
         nat.setPlaying(true)
+        transport.wake()
         return true
     }
 
@@ -146,8 +169,29 @@ class MrController(
     }
 
     private companion object {
-        const val STATE_NONE = 0
-        const val STATE_ENDED = 3
-        const val STATE_ERROR = 4
+        const val DEBUG_TONE = "debug:tone"
+    }
+}
+
+/** Debug-only 440 Hz sine (see [MrController.debugTone]). */
+private class ToneSource : PcmSource {
+    override val sampleRate = RATE
+    override val channels = 1
+    override val durationUs = TOTAL * 1_000_000L / RATE
+    private var pos = 0
+
+    override fun read(dst: FloatArray): Int {
+        val n = minOf(dst.size, TOTAL - pos)
+        for (i in 0 until n) dst[i] = (0.3 * Math.sin(2.0 * Math.PI * 440.0 * (pos + i) / RATE)).toFloat()
+        pos += n
+        return n
+    }
+
+    override fun seekTo(us: Long) { pos = (us * RATE / 1_000_000L).toInt().coerceIn(0, TOTAL) }
+    override fun close() {}
+
+    private companion object {
+        const val RATE = 44100
+        const val TOTAL = RATE * 10
     }
 }
