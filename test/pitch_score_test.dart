@@ -1,8 +1,9 @@
 import 'dart:math' as math;
 
-import 'package:echomic/pitch.dart';
 import 'package:echomic/pitch_score.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import 'pitch_score_harness.dart';
 
 /// 12 notes of 2 s (40 frames) each, repeated until [seconds] of singing.
 PitchScore? _sing({
@@ -126,30 +127,47 @@ void main() {
   });
 
   group('glides and chromatic runs are not held notes', () {
-    // Ramps of 12 semitones with a 100 ms breath between, 35 s. Totals
-    // before the step-aware start of 74029dc (a7aba47) for the same input:
-    // 79 and 58; at 0.2 it found no held note at all (null), so the cap there
-    // is simply "low".
-    final cap = {0.05: 79, 0.1: 58, 0.2: 30, 0.3: 30};
-    for (final e in cap.entries) {
-      test('glide at ${e.key} st/frame scores no higher than before', () {
-        final s = PitchScorer();
-        var p = 60.0;
-        for (var f = 0; f < 700; f++) {
-          if (p > 72) {
-            s.add(null);
-            s.add(null);
-            p = 60;
-          } else {
-            s.add(p);
-            p += e.key;
-          }
+    // Ramps of 12 semitones with a 100 ms breath between, 35 s. 74029dc
+    // scored them 95, 90 and 65 (0.05, 0.1, 0.2 st/frame) as if every
+    // semitone passed through were a held note; the trend of a run now counts
+    // against it. Measured: 19, 18, 17, 15, and null at 0.3 through the
+    // smoother.
+    for (final v in [0.05, 0.1, 0.2, 0.3]) {
+      test('glide at $v st/frame scores low, raw and through the smoother', () {
+        for (final r in [scoreRaw(glide(v)), scoreSung(glide(v))]) {
+          expect(r == null || r.total <= 30, isTrue,
+              reason: 'total ${r?.total}');
         }
-        final r = s.result();
-        expect(r == null || r.total <= e.value, isTrue,
-            reason: 'total ${r?.total}, cap ${e.value}');
+      });
+
+      // A voice does not slide in a straight line. Measured over 4 seeds with
+      // +-5 and +-10 cents of wobble: 19-29, 23-32, 17-25, and 32-44 at 0.3,
+      // where the smoother holds the last pitch through the breath and the
+      // end of each ramp reads as a note with a scoop into it.
+      test('glide at $v st/frame with a wobble on it scores low', () {
+        for (final j in [5.0, 10.0]) {
+          final t = overSeeds((s) => glide(v, jitterCents: j, seed: s));
+          expect(highest(t), lessThanOrEqualTo(v < 0.3 ? 40 : 50),
+              reason: '+-$j cents: $t');
+        }
       });
     }
+
+    test('a siren (triangle sweep of an octave) scores low', () {
+      for (final v in [0.05, 0.1, 0.2]) {
+        final r = scoreSung(siren(v)); // measured 19, 18, 17
+        expect(r == null || r.total <= 30, isTrue,
+            reason: '$v st/frame: total ${r?.total}');
+      }
+    });
+
+    test('chromatic runs at 100-250 ms per semitone are null or low', () {
+      for (final n in [2, 3, 4, 5]) {
+        final r = scoreSung(chromatic(n)); // measured null, 20, null, null
+        expect(r == null || r.total <= 40, isTrue,
+            reason: '${n * 50} ms: total ${r?.total}');
+      }
+    });
 
     test('a chromatic run at 150 ms per semitone is null or low', () {
       final s = PitchScorer();
@@ -176,31 +194,113 @@ void main() {
     });
   });
 
-  test('wide vibrato at random phase, through the smoother, stays scored', () {
-    // The smoother (median of 3) turns +-250 cents at 4-6 Hz (4-5 frames per
-    // cycle) into a +-1.7 semitone square wave that never passes its onset
-    // check, so those never reach the scorer; the rest must all be scored.
-    final rnd = math.Random(109);
-    for (final c in [
-      (100.0, [3.0, 3.5, 4.0, 5.0, 6.0, 6.5]),
-      (250.0, [3.0, 3.5, 6.5]),
-    ]) {
-      for (final hz in c.$2) {
-        for (var trial = 0; trial < 20; trial++) {
-          final phase = rnd.nextDouble() * 2 * math.pi;
-          final smoother = PitchSmoother();
-          final s = PitchScorer();
-          const melody = [60, 62, 64, 65, 67, 69, 71, 72];
-          for (var f = 0; f < 800; f++) {
-            final midi = melody[(f ~/ 40) % melody.length] +
-                c.$1 / 100 * math.sin(2 * math.pi * hz * f * 0.05 + phase);
-            s.add(smoother.add(440 * math.pow(2, (midi - 69) / 12).toDouble()));
+  // Everything below goes Hz -> PitchSmoother -> scorer, as in the app, from
+  // pitch_score_harness.dart. The floors are what 74029dc scored (before the
+  // drift penalty of 1fb07b3), so a note sung the way people sing costs no
+  // more than it did then.
+  group('the way into a note and a short vibrato are not a glide', () {
+    // Random scale notes with +-30 cents of vibrato, 4 seeds.
+    test('a plain song keeps its score', () {
+      // 74029dc 96-96, 1fb07b3 96-96, now 97-98.
+      expect(lowest(overSeeds(plainSong)), greaterThanOrEqualTo(96));
+    });
+
+    test('a 100 cent scoop over the first 150 ms costs no more than before',
+        () {
+      // 74029dc 94-96, 1fb07b3 90-93, now 96-97.
+      expect(lowest(overSeeds(scoop100)), greaterThanOrEqualTo(94));
+    });
+
+    test('a 150 cent scoop over 200 ms on 300-600 ms notes costs no more', () {
+      // 74029dc 90-92, 1fb07b3 83-86, now 91-93.
+      expect(lowest(overSeeds(scoop150Short)), greaterThanOrEqualTo(90));
+    });
+
+    test('+-100 cents at 5.5 Hz on 300-450 ms notes costs no more', () {
+      // Less than two cycles a note. 74029dc 75-76, 1fb07b3 54-64, now 75-80.
+      expect(lowest(overSeeds(wideVibratoShort)), greaterThanOrEqualTo(75));
+    });
+  });
+
+  group('vibrato at a fixed rate, 2 s notes, 20 phases', () {
+    // (lowest, median) of 74029dc. At 20 frames a second and through a median
+    // of 3 a fixed rate aliases: 5.0 Hz is 4 frames a cycle and comes out as
+    // two alternating levels, 6.5 Hz as a slow triangle 40 frames long.
+    final before = {
+      50.0: {
+        3.0: (96, 96), 3.5: (88, 96), 4.0: (75, 95), 4.5: (90, 98),
+        5.0: (51, 98), 5.5: (100, 100), 6.0: (75, 100), 6.5: (100, 100), //
+      },
+      100.0: {
+        // 4.5 Hz: the median was 100 and is 97; its lowest went 75 -> 90.
+        3.0: (62, 92), 3.5: (71, 96), 4.0: (50, 91), 4.5: (75, 97),
+        5.0: (31, 90), 5.5: (100, 100), 6.0: (50, 100), 6.5: (75, 100), //
+      },
+    };
+    for (final c in before.entries) {
+      test('+-${c.key.round()} cents at 3-6.5 Hz scores no lower than before',
+          () {
+        for (final e in c.value.entries) {
+          final t = overPhases(c.key, e.key);
+          expect(nulls(t), 0, reason: '${e.key} Hz: $t');
+          expect(lowest(t), greaterThanOrEqualTo(e.value.$1),
+              reason: '${e.key} Hz: $t');
+          expect(middle(t), greaterThanOrEqualTo(e.value.$2),
+              reason: '${e.key} Hz: $t');
+        }
+      });
+    }
+
+    test('exactly 5.0 Hz (4 frames a cycle) is not charged for its alias', () {
+      // lowest/median: +-50 c 74029dc 51/98, 1fb07b3 51/95, now 92/98;
+      // +-100 c 74029dc 31/90, 1fb07b3 31/64, now 83/95.
+      final narrow = overPhases(50, 5);
+      expect(lowest(narrow), greaterThanOrEqualTo(90), reason: '$narrow');
+      expect(middle(narrow), greaterThanOrEqualTo(97), reason: '$narrow');
+      final wide = overPhases(100, 5);
+      expect(lowest(wide), greaterThanOrEqualTo(80), reason: '$wide');
+      expect(middle(wide), greaterThanOrEqualTo(93), reason: '$wide');
+    });
+
+    test('+-100 cents at 6.5 Hz is not charged for its 2 s alias', () {
+      // lowest/median: 74029dc 75/100, 1fb07b3 24/100, now 100/100.
+      final t = overPhases(100, 6.5);
+      expect(lowest(t), greaterThanOrEqualTo(95), reason: '$t');
+    });
+
+    test('+-200 and +-250 cents are scored wherever the smoother lets a note '
+        'through', () {
+      // Nearly every frame reaches the scorer at every rate (99-100 %), with
+      // two exceptions that are the smoother's, not the scorer's:
+      // - 5.0 Hz: at some phases consecutive frames are more than a semitone
+      //   apart for good, the onset check never passes and nothing at all
+      //   reaches the scorer (+-200 c: 6 of 20 phases, +-250 c: 8 of 20).
+      // - +-250 c at 6.0 Hz: the same at 8 of 20 phases, and at 1 more the
+      //   median of 3 turns the swing into two levels 1.5 semitones apart,
+      //   250 ms each: a trill of notes under 300 ms, so none is held.
+      // Everywhere else there is a score (74029dc: null at 11-13 of 20 phases
+      // at 3.0 and 3.5 Hz, 8 at +-250 c 4.0 Hz, 2 at +-200 c 6.0 Hz).
+      for (final cents in [200.0, 250.0]) {
+        for (final hz in [3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5]) {
+          final t = overPhases(cents, hz);
+          final reach = reachingOverPhases(cents, hz);
+          final trill = cents == 250 && hz == 6;
+          for (var k = 0; k < t.length; k++) {
+            if (reach[k] == 0) {
+              expect(hz == 5 || trill, isTrue,
+                  reason: '+-$cents cents, $hz Hz, phase $k: nothing voiced');
+            } else if (t[k] == null) {
+              expect(trill, isTrue,
+                  reason: '+-$cents cents, $hz Hz, phase $k: not scored');
+            } else {
+              expect(reach[k], greaterThanOrEqualTo(95));
+            }
           }
-          expect(s.result(), isNotNull,
-              reason: '+-${c.$1} cents, $hz Hz, phase $phase');
+          expect(nulls(t), lessThanOrEqualTo(hz == 5 ? 8 : (trill ? 9 : 0)),
+              reason: '+-$cents cents, $hz Hz: $t');
         }
       }
-    }
+    });
   });
 
   test('a 160 s drone is split into bounded runs and still scores as held', () {

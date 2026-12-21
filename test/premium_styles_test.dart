@@ -18,6 +18,9 @@ const _wakelock =
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final calls = <String, List<Object?>>{};
+  MockStreamHandlerEventSink? sink;
+  // Runs inside the engine's start call, and decides what it answers.
+  bool Function()? onEngineStart;
 
   void arrange([Map<String, Object> prefs = const {}]) {
     SharedPreferences.setMockInitialValues({'guideShown': true, ...prefs});
@@ -25,13 +28,15 @@ void main() {
 
   setUp(() {
     calls.clear();
+    sink = null;
+    onEngineStart = null;
     arrange();
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(_audio, (call) async {
       (calls[call.method] ??= []).add(call.arguments);
       if (call.method == 'routeInfo') return <String, Object?>{};
-      if (call.method == 'start') return true;
+      if (call.method == 'start') return onEngineStart?.call() ?? true;
       return null;
     });
     messenger.setMockMethodCallHandler(_permissions, (call) async {
@@ -43,7 +48,10 @@ void main() {
     messenger.setMockMessageHandler(_wakelock,
         (_) async => const StandardMessageCodec().encodeMessage(<Object?>[]));
     messenger.setMockStreamHandler(
-        _events, MockStreamHandler.inline(onListen: (args, events) {}));
+        _events,
+        MockStreamHandler.inline(onListen: (args, events) {
+          sink = events;
+        }));
   });
 
   tearDown(() {
@@ -301,6 +309,78 @@ void main() {
         await tester.runAsync(() => Future<void>.delayed(Duration.zero));
         await tester.pump(const Duration(milliseconds: 50));
       }
+      final p = await SharedPreferences.getInstance();
+      expect(p.getDouble('echoTone'), 0.0);
+      Premium.reset();
+    });
+
+    bool vintageSelected(WidgetTester tester) => tester
+        .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '빈티지'))
+        .selected;
+
+    Future<void> settle(WidgetTester tester) async {
+      for (var i = 0; i < 3; i++) {
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+    }
+
+    for (final reason in ['user', 'interruption', 'unplug']) {
+      testWidgets(
+          'trial ends while singing, engine stopped from outside ($reason): '
+          'the style falls back', (tester) async {
+        await entitledHome(tester);
+        await start(tester);
+        clock = t0.add(const Duration(minutes: 16));
+        Premium.refresh();
+        await tester.pump();
+        expect(vintageSelected(tester), isTrue); // plays on while running
+        // 정지 in the notification, a call, the headset pulled out: the engine
+        // says so, the stop button was never pressed.
+        sink!.success({'type': 'state', 'running': false, 'reason': reason});
+        await settle(tester);
+        expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget);
+        expect(vintageSelected(tester), isFalse);
+        final p = await SharedPreferences.getInstance();
+        expect(p.getDouble('echoDelayMs'), 120.0);
+        expect(p.getDouble('echoTone'), 0.0);
+        Premium.reset();
+      });
+    }
+
+    testWidgets(
+        'trial ends while Start is under way: the engine falls back with the '
+        'screen', (tester) async {
+      await entitledHome(tester);
+      // After the check at Start and the premium values it let through,
+      // before the screen knows the engine runs.
+      onEngineStart = () {
+        clock = t0.add(const Duration(minutes: 16));
+        Premium.refresh();
+        return true;
+      };
+      await start(tester);
+      expect((calls['setEchoTone']!.first as Map)['tone'], 0.7);
+      expect(find.byIcon(Icons.stop_rounded), findsOneWidget);
+      expect(vintageSelected(tester), isFalse);
+      expect((calls['setEchoDelay']!.last as Map)['delayMs'], 120.0);
+      expect(lastTone(), 0.0);
+      final p = await SharedPreferences.getInstance();
+      expect(p.getDouble('echoTone'), 0.0);
+      Premium.reset();
+    });
+
+    testWidgets('trial ends during a Start that fails: the style falls back',
+        (tester) async {
+      await entitledHome(tester);
+      onEngineStart = () {
+        clock = t0.add(const Duration(minutes: 16));
+        Premium.refresh();
+        return false;
+      };
+      await start(tester);
+      expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget);
+      expect(vintageSelected(tester), isFalse);
       final p = await SharedPreferences.getInstance();
       expect(p.getDouble('echoTone'), 0.0);
       Premium.reset();

@@ -253,6 +253,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 session?.speakerAec ?? _speakerAec,
                 freqShift: _freqShiftEnabled,
               );
+              var lapsed = false;
               setState(() {
                 _running = false;
                 _speakerAec = false;
@@ -264,7 +265,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     : reason == 'background'
                         ? _kBackgroundHint
                         : _stoppedMessage(reason);
+                // Same as a stop from the button: a trial that ended while
+                // singing takes its sound with it.
+                lapsed = _fallBackIfLapsed();
               });
+              if (lapsed) _savePrefs();
             }
           }
         },
@@ -308,8 +313,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void _onPremiumChanged() {
     if (!mounted) return;
     // Stopped: the premium sound goes with the entitlement. Running: it plays
-    // on until stop (see [_toggle]).
-    final fellBack = !_running && _fallBackIfLapsed();
+    // on until stop. In between ([_busy]) the engine may already have been
+    // given the sound the screen would drop here, so [_toggle] settles it.
+    final fellBack = !_running && !_busy && _fallBackIfLapsed();
     setState(() {});
     if (fellBack) _savePrefs();
   }
@@ -831,11 +837,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         } else {
           Analytics.startFailed('engine');
         }
+        // The trial can end after the check above, while the engine was being
+        // set up: it has the premium sound by now, so take that back.
+        var lapsed = false;
         setState(() {
           _running = ok;
           _status = ok ? _runningStatus() : '시작 못 함';
           _hint = ok ? null : _kStartFailed;
+          lapsed = _fallBackIfLapsed();
         });
+        if (lapsed) {
+          _savePrefs();
+          await _engine.setEchoDelay(_echoDelayMs);
+          await _sendFeedback();
+          await _engine.setReverbMix(_reverbMix);
+          await _engine.setEchoTone(_echoTone);
+        }
       }
     } catch (e) {
       debugPrint('toggle failed: $e');
@@ -855,7 +872,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _hint = _running ? _kRestartHint : _kStartFailed;
       });
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        // A start that did not happen: what [_onPremiumChanged] left alone
+        // while busy is settled here.
+        var lapsed = false;
+        setState(() {
+          _busy = false;
+          lapsed = !_running && _fallBackIfLapsed();
+        });
+        if (lapsed) _savePrefs();
+      }
     }
   }
 
