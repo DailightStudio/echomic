@@ -458,3 +458,8 @@ deny by default when entitlement is unknown).
   here).
 - Whether install gap vs. the competitor is driven by features or by listing/ASO; nothing here
   measures that. Watch Play Console store-listing conversion before and after the D1/O5 update.
+
+## Owner decisions (2026-12-21)
+- Premium price: keep the existing remove_ads price (3,300 KRW) for now; revisit after a month of purchase data.
+- Existing remove_ads owners get Premium free (owner notes there are likely no buyers yet; GA shows 0 purchase events in 90 days).
+- The 15-minute rewarded unlock keeps the banner ad.
