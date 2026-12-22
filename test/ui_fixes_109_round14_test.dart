@@ -309,19 +309,6 @@ void main() {
 
   bool rowShown() => find.byKey(notice).evaluate().isNotEmpty;
 
-  /// The captions of a window with no take, from round 13 (4e50180).
-  String reference(double scale, int h) {
-    final steps = scale == 1.0
-        ? const [(300, 'none'), (336, 'names at 1.0x'), (348, 'both at 1.0x')]
-        : const [
-            (300, 'none'),
-            (342, 'names at 1.0x'),
-            (354, 'both at 1.0x'),
-            (384, 'both at 1.3x'),
-          ];
-    return steps.lastWhere((s) => s.$1 <= h).$2;
-  }
-
   /// Every [step] dp of the page, from its bottom to its top: [each] is
   /// called with the row as it settles at that offset.
   Future<void> everyPixel(WidgetTester tester, int step,
@@ -425,11 +412,12 @@ void main() {
         expect(recordAt(tester), record);
         expect(stopAt(tester), stopB);
 
-        // The session ends: the captions are those of a window with no take.
+        // The session ends: nothing moves (round 15: the reserve is kept
+        // until the card is closed, not released with the session).
         await stop(tester);
         await shown(tester);
-        expect(captions(tester), reference(scale, height.round()),
-            reason: 'the reserve is released with the session');
+        expect(recordAt(tester), record);
+        expect(stopAt(tester), stopB);
         expect(caught(tester), isEmpty);
       });
     }

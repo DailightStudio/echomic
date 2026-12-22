@@ -907,6 +907,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // "파일에 에코 넣기" offers the same styles; when the sliders match none of
   // them the current settings come first, preselected.
   void _openRecordings({bool addEcho = false}) {
+    setState(_cutRow.release);
     final presets = [
       for (final p in _kPresets)
         FileEchoPreset(p.name, p.delayMs, p.feedback, p.reverb,
@@ -1758,25 +1759,30 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                     take: _saved!,
                                     running: _running,
                                     reasonKey: _savedReason,
-                                    onShare: () =>
-                                        _shareRecording(_saved!.path!),
+                                    onShare: () {
+                                      setState(_cutRow.release);
+                                      _shareRecording(_saved!.path!);
+                                    },
                                     onOpenList: _openRecordings,
-                                    onDismiss: () =>
-                                        setState(() => _saved = null),
+                                    onDismiss: () => setState(() {
+                                      _saved = null;
+                                      _cutRow.release();
+                                    }),
                                     onPremium: () =>
                                         requirePremium(context, 'mr_rec'),
                                   )),
                             // The plan draws what is above the buttons. The
                             // buttons themselves are drawn one way whatever the
                             // state ([_ControlDeck]), or they would move. The
-                            // one move left is where the row of a cut take
-                            // first takes the captions (the first row of the
-                            // session: 39 dp at 360x350 and 1.0x): the cut
-                            // card arrives then, and the buttons move with
-                            // what is above them. Nothing moves as the row
-                            // goes, a take begins or the next one is cut: the
-                            // captions stay clear of it until the session
-                            // ends ([_CutRow.held]).
+                            // buttons move in two places only: where the
+                            // row of a cut take first takes the captions
+                            // (the cut card arrives: 39 dp at 360x350 and
+                            // 1.0x), and where the card is closed, shared or
+                            // the list opened and the captions come back
+                            // ([_CutRow.release]). Nothing moves as the row
+                            // goes, a take begins or ends, or the session
+                            // starts or stops: the captions stay clear of the
+                            // row until then ([_CutRow.held]).
                             deck: KeyedSubtree(
                               key: const Key('controlDeck'),
                               child: _ControlDeck(
@@ -2244,11 +2250,13 @@ class _CutNoticeSlot extends MultiChildRenderObjectWidget {
 /// [_ControlDeck] listens), and what the deck gave up to keep Stop whole under
 /// it.
 ///
-/// What the row took from the captions is kept for the rest of the session
-/// once the row has been shown in it ([held]), whether the row is there or
-/// not: the row goes when a new take is started (its card goes), and the
-/// buttons it took the room for must not move under the finger that just
-/// pressed Record. It is given back when the session ends.
+/// What the row took from the captions is kept once the row has been shown
+/// ([held]), whether the row is there or not: the row goes when a new take is
+/// started (its card goes), and the buttons it took the room for must not move
+/// under the finger that just pressed Record, Stop or Start. It is given back
+/// only when the card goes by something other than those buttons ([release]:
+/// the card is closed, shared or the list opened; a restart of the app starts
+/// with nothing held).
 class _CutRow extends ValueNotifier<bool> {
   _CutRow() : super(false);
 
@@ -2256,24 +2264,19 @@ class _CutRow extends ValueNotifier<bool> {
   /// way to it ([_RenderCaptionFit]).
   double given = 0;
 
-  bool _session = false;
   bool _held = false;
 
   /// Whether the captions keep clear of the row, row or no row: it was shown
-  /// in this session.
+  /// and nothing but the take buttons has taken its card since.
   bool get held => _held;
 
-  /// Whether a session (the engine is running) is on. Its end gives the
-  /// captions back; the row, if it is still there, keeps its own.
-  set session(bool value) {
-    if (value == _session) return;
-    _session = value;
-    _held = value && this.value;
-  }
+  /// The card went by something else than the take buttons: the captions come
+  /// back (the caller rebuilds the deck).
+  void release() => _held = false;
 
   @override
   set value(bool newValue) {
-    if (newValue && _session) _held = true;
+    if (newValue) _held = true;
     super.value = newValue;
   }
 }
@@ -2374,13 +2377,14 @@ class _RenderCutNoticeSlot extends RenderBox
         // line is where it is and the row goes only where it is whole there:
         // it would come back at once otherwise. A line that is whole there
         // but was cut where it would be without the captions keeps the row
-        // (the hysteresis), but only until it is whole under the row by the
-        // row's own height.
-        final row = firstChild!.size.height;
+        // (the hysteresis, [cut] as judged above). It is bounded by the
+        // sizes, so no bound is tested here: the captions give up at most 39
+        // dp at 1.0x and 31 dp from 1.3x ([_CutRow.given]) and the row is 24
+        // or 30 dp, so the line is under the row by less than twice the
+        // row's height.
         final now = real < -precisionErrorTolerance ||
             bottom > size.height + precisionErrorTolerance;
-        final whole = min(real - row, size.height - bottom);
-        cut = now || (cut && whole < row);
+        cut = now || cut;
       }
     }
     if (cut != shown) {
@@ -2589,7 +2593,6 @@ class _ControlDeck extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final muted = cs.onSurfaceVariant.withValues(alpha: 0.7);
-    row.session = running;
 
     // The captions under the three buttons, one third of the deck each, drawn
     // up to [maxScale] on [lines] lines at most, the second caption of each
@@ -2789,9 +2792,10 @@ class _ControlDeck extends StatelessWidget {
                 // notice of a cut take ([_CutNotice]) has its row, taken from
                 // the top of the page, which keeps its bottom, the captions
                 // leave that row too, or Stop would be cut by it. Once it has
-                // been there in a session they keep clear of it until the
-                // session ends ([_CutRow.held]), or the buttons would move as
-                // the row goes. Otherwise nothing is reserved.
+                // been there they keep clear of it until its card is closed,
+                // shared or the list opened ([_CutRow.held]), or the buttons
+                // would move as the row goes, a take starts or it stops.
+                // Otherwise nothing is reserved.
                 ValueListenableBuilder<bool>(
                   valueListenable: row,
                   builder: (context, rowShown, _) => _CaptionFit(
