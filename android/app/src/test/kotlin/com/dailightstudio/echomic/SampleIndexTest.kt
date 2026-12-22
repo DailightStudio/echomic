@@ -1116,5 +1116,128 @@ class SampleIndexTest {
         }
     }
 
+    // Fixes 4, step 6. Repros of the review of fixes 3 (R4, armingThenRewind, residue). The numbers below are what the
+    // provisional mechanism of step 7 must reach; where HEAD is not there yet, the assert holds HEAD to what it does
+    // now (so a gate that is looser than HEAD's fails), and step 7 tightens it to the target.
+
+    /** The sample the index put the extractor on, from the frame [resume] answered. */
+    private fun placeOf(got: Long) = if (got >= 0) ((got - SampleIndex.warmFrames(rate)) / au).toInt() else -1
+
+    /** The redo from 0 that [MrTransport] does after a seek that found nothing. */
+    private fun redoFromZero(c: Cursor, index: SampleIndex, to: Int) {
+        c.seekTo(0)
+        index.atStart()
+        c.feed(index, to)
+    }
+
+    /**
+     * Fixes 3, item 1, as the review measured it (R4). The decoder is at the end of the index, the user goes back
+     * about 10 s and plays a second, then skips past what was read; the decoder plays on 4000 samples, and seeks
+     * back 200, 1000, 2500 and 3800 samples. A skip past what was read is not a copy that ends where the index does,
+     * so the samples played on after it are places: 7A (the target): 0 of 288 seeks back are NOT_KNOWN. HEAD's
+     * provisional mark stays on after such a skip: [SKIP_PAST_NOT_KNOWN_NOW].
+     */
+    @Test fun skipPastAfterRewind() {
+        val n = 30_000
+        var total = 0
+        var notKnown = 0
+        var wrong = 0
+        for (pct in listOf(100, 54, 180)) for (front in listOf(2_000, 5_000, 11_111)) for (ahead in listOf(50, 100, 300, 1000)) for (fromKnown in listOf(true, false)) {
+            val c = Cursor(n, { us -> us * n / (secondsOf(n) * pct / 100) })
+            val index = SampleIndex()
+            c.feed(index, front)
+            val rewound = index.resume(c.probe, c, (front - 400).toLong() * au, rate, front.toLong() * au)
+            assertTrue("rewind $pct $front: $rewound", rewound >= 0)
+            playOn(c, index, 40)
+            val skipped = index.resume(c.probe, c, (front + ahead).toLong() * au, rate, if (fromKnown) c.at.toLong() * au else -1L)
+            if (skipped < 0) continue
+            playOn(c, index, 4_000)
+            val end = c.at
+            for (back in listOf(200, 1000, 2500, 3800)) {
+                val t = end - back
+                val got = index.resume(c.probe, c, t.toLong() * au, rate, end.toLong() * au)
+                total++
+                if (got < 0) notKnown++ else if (placeOf(got) != c.at) wrong++
+                if (got >= 0) playOn(c, index, 50) else redoFromZero(c, index, t)
+            }
+        }
+        println("skipPastAfterRewind: $notKnown of $total seeks back NOT_KNOWN, $wrong wrong place")
+        assertEquals("seeks back", 288, total)
+        assertEquals("a place that is not where the extractor is", 0, wrong)
+        assertTrue("$notKnown of $total NOT_KNOWN (HEAD: $SKIP_PAST_NOT_KNOWN_NOW, step 7 with 7A: 0)", notKnown <= SKIP_PAST_NOT_KNOWN_NOW)
+    }
+
+    /**
+     * Fixes 3, item 1. Decoder at the end of the index (2000), then either a step back inside the ring, or a rewind
+     * to 1500 and a skip to 2400, then play on to 25000. Seeks back to 24800, 24000, 22000, 15000 and 5000 are each
+     * found within 1 s (7A, both cases; a39d6d9 and HEAD find case 0). HEAD, case 1: [ARMING_NOT_KNOWN_NOW] of them are not.
+     */
+    @Test fun armingThenRewind() {
+        val n = 30_000
+        val notKnown = IntArray(2)
+        for (case in 0..1) {
+            val c = Cursor(n, linear(secondsOf(n), n))
+            val index = SampleIndex()
+            c.feed(index, 2_000)
+            val first = if (case == 0) index.resume(c.probe, c, 1_985L * au, rate, 2_000L * au)
+            else {
+                index.resume(c.probe, c, 1_500L * au, rate, 2_000L * au)
+                playOn(c, index, 30)
+                index.resume(c.probe, c, 2_400L * au, rate, c.at.toLong() * au)
+            }
+            assertTrue("case $case: $first", first >= 0)
+            playOn(c, index, 25_000 - c.at)
+            for (t in listOf(24_800, 24_000, 22_000, 15_000, 5_000)) {
+                val got = index.resume(c.probe, c, t.toLong() * au, rate, c.at.toLong() * au)
+                if (got < 0) {
+                    notKnown[case]++
+                    continue
+                }
+                assertEquals("case $case target $t", c.at, placeOf(got))
+                assertTrue("case $case target $t: ${t - placeOf(got)} samples back", (t - placeOf(got)).toLong() * au <= rate)
+                playOn(c, index, 100)
+            }
+        }
+        println("armingThenRewind: NOT_KNOWN case 0 ${notKnown[0]}, case 1 ${notKnown[1]}")
+        assertEquals("case 0", 0, notKnown[0])
+        assertTrue("case 1: ${notKnown[1]} NOT_KNOWN (HEAD: $ARMING_NOT_KNOWN_NOW, step 7 with 7A: 0)", notKnown[1] <= ARMING_NOT_KNOWN_NOW)
+    }
+
+    /**
+     * Fixes 3, residue. The provisional test's file (a copy of 1000..1100 at 3000..3100), the index end moved from 1100
+     * to 1099, 1095 and 1090. The first seek lands on the copy, the decoder plays on, a second seek goes by what was
+     * played. Whatever it says must be where the extractor is: no WRONG PLACE (HEAD: [RESIDUE_WRONG_NOW] of 4; 7A:
+     * NOT_KNOWN for those, the root is no anchor while it is unconfirmed).
+     */
+    @Test fun residue() {
+        val provCopy = { i: Int -> music(if (i in 3000 until 3100) i - 2000 else i) }
+        var wrong = 0
+        for ((end, land) in listOf(1_100 to 3_085, 1_099 to 3_050, 1_095 to 3_040, 1_090 to 3_020)) {
+            val c = Cursor(4_000, scriptedLandings(land, land + 135, rest = 6_000), provCopy)
+            val index = SampleIndex()
+            c.feed(index, end)
+            index.resume(c.probe, c, (land - 2000 + 20).toLong() * au, rate)
+            playOn(c, index, 250)
+            val got = index.resume(c.probe, c, (land - 2000 + 135 + 30).toLong() * au, rate)
+            val isWrong = got >= 0 && placeOf(got) != c.at
+            println("residue end $end: second -> p ${placeOf(got)} on ${c.at}${if (isWrong) " WRONG PLACE" else ""}")
+            if (isWrong) wrong++
+        }
+        assertTrue("$wrong WRONG PLACE of 4 (HEAD: $RESIDUE_WRONG_NOW, step 7 with 7A: 0)", wrong <= RESIDUE_WRONG_NOW)
+    }
+
+    /** A map that lands the first seeks (each time asked for once) on [landings], and every later one on [rest]. */
+    private fun scriptedLandings(vararg landings: Int, rest: Int): (Long) -> Long {
+        val seen = HashMap<Long, Int>()
+        return { us -> seen.getOrPut(us) { if (seen.size < landings.size) landings[seen.size] else rest }.toLong() }
+    }
+
     private fun sampleBytes(i: Int): ByteBuffer = ByteBuffer.allocate(4).putInt(0, i * -1640531527)
+
+    private companion object {
+        /** What HEAD does; step 7 (7A) sets each to 0. */
+        const val SKIP_PAST_NOT_KNOWN_NOW = 72
+        const val ARMING_NOT_KNOWN_NOW = 5
+        const val RESIDUE_WRONG_NOW = 4
+    }
 }
