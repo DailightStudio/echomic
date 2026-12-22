@@ -80,6 +80,12 @@ internal interface SampleCursor {
  * they are dropped, and the place is not remembered as a copy. The anchors are looked at again when the index grows,
  * but only for the runs that end in the new samples ([refresh]).
  *
+ * A [witness] settles it where there is one: the extractor that read in order from 0 to the end of the index, left
+ * standing there ([readToEnd]) while the caller put a second one on the place. Each sample the placed extractor appends
+ * is compared with the witness's, which reads the file in order: equal, and it is the file's (appended, not
+ * provisional); another, and the extractor was put on a copy ([astray], nothing appended, the copy remembered). With a
+ * witness nothing is provisional, so the rules above (provisional samples, [cross]) apply only where there is none.
+ *
  * Belongs to one open decoder (so to the loaded source). [cap] bounds the memory: 12 bytes a sample. [lead]:
  * samples of the file the decoder had fed before the index was there; they are not in it.
  */
@@ -128,6 +134,19 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     private var sInMin = -1
     private var sInMax = -1
     private var wMax = INF  // by [settle], when a landing said nothing: the last place it may be on that is in the index
+
+    /**
+     * A cursor that read the file in order as far as the end of the index and stands on the sample after its last: what
+     * it reads is the file's. Set by the caller that left it there (see [readToEnd]); null: there is none. While there
+     * is one, a sample appended by an extractor that a resume placed is compared with it: the same is the file's
+     * (appended, not provisional), another means the extractor was put on a copy ([astray], nothing appended). A checked
+     * read to the end has been over everything provisional, so nothing is provisional while there is a witness, and the
+     * provisional cuts cannot run; only the checked cut can (the file is not what it was), and it drops the witness.
+     */
+    var witness: SampleCursor? = null
+
+    /** The decoder's extractor read in order from the start as far as the end of the index, and is on the sample after it. */
+    val readToEnd: Boolean get() = checked && wait == 0 && next == size
 
     /**
      * After [resume]: a sample that followed was not the one that follows that place in the read from the start.
@@ -192,6 +211,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             // checkpoint that was another place (see the class doc): it goes, and the anchors, which may
             // point into it.
             size = next
+            witness = null
             aN = 0
             xN = 0
             provFrom = INF
@@ -210,6 +230,25 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                 next = -1
                 return t
             }
+            var w = witness
+            if (w != null && !checked) {
+                // The witness is on the file's sample after the last of the index: an extractor that reads another one
+                // there was put on a copy.
+                val same = try {
+                    w.timeUs() >= 0 && w.hash() == hash
+                } catch (e: Exception) {
+                    witness = null
+                    w = null
+                    true
+                }
+                if (!same) {
+                    astray = true
+                    if (usedP >= 0) copied(minOf(usedP, maxOf(0, next - COPY_REACH)), next - RUN)
+                    next = -1
+                    dropUsed()
+                    return t
+                }
+            }
             if (size == hashes.size) {
                 val n = minOf(cap, maxOf(1024, size * 2))
                 hashes = hashes.copyOf(n)
@@ -217,12 +256,19 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             }
             hashes[size] = hash
             times[size] = t
-            if (!checked && provFrom == INF) {
+            if (!checked && w == null && provFrom == INF) {
                 provFrom = size
                 rootT = usedT
                 rootP = usedP
             }
             size++
+            if (w != null) {
+                try {
+                    w.advance()
+                } catch (e: Exception) {
+                    witness = null
+                }
+            }
         }
         next++
         return t
