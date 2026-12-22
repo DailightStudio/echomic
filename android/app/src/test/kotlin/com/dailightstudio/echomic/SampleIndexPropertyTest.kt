@@ -1,5 +1,6 @@
 package com.dailightstudio.echomic
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Random
@@ -656,6 +657,15 @@ class SampleIndexPropertyTest {
         val r = runSession(listOf(20000, 29168))
         println("sessionWrongPlaceSeeds: ${r.silentWrong} resumes in ${r.silentShapes.size} shapes ${r.silentShapes.sorted()}")
         assertTrue("more than the 26 resumes known: ${r.silentWrong}", r.silentWrong <= 26)
+    }
+
+    /**
+     * Fixes 6, step 1. A copy that ends in a silence: its last run was in the index many times already, so the index
+     * growing is not "the copy has been read". Forgetting it let the same landing go astray again (2 at HEAD).
+     */
+    @Test fun aCopyThatEndsInASilenceIsNotMetAgainAfterTheIndexGrew() {
+        val r = runSession(listOf(12164))
+        assertEquals("astray in seed 12164", 1, r.astrays)
     }
 
     /**

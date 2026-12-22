@@ -110,8 +110,10 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     private var usedP = -1    // the index sample of it
     // Runs known to be in the file twice, the second copy not read: the first and last sample a run may start at (see
     // [copied]). Kept until the index is cut back; a run that is in the index twice is no checkpoint anyway.
+    // xOnce: the last run was in the index once when the copy was remembered, so seeing it again later is the copy read.
     private val xLo = IntArray(COPIES)
     private val xHi = IntArray(COPIES)
+    private val xOnce = BooleanArray(COPIES)
     private var xN = 0
     private var xNext = 0
     // The samples from here on were added after a checkpoint, not in order from the start: they may be what followed
@@ -423,12 +425,14 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         }
         aN = k
         // A remembered copy whose last run the new samples hold again has been read: the index holds the copy, and its
-        // runs are in it twice. What was taken for a part of it before ([COPY_REACH]) is a place again.
+        // runs are in it twice. What was taken for a part of it before ([COPY_REACH]) is a place again. A last run that
+        // was already in the index more than once (a silence) says nothing by being there again.
         k = 0
         for (i in 0 until xN) {
-            if (again(xHi[i], from)) continue
+            if (xOnce[i] && again(xHi[i], from)) continue
             xLo[k] = xLo[i]
             xHi[k] = xHi[i]
+            xOnce[k] = xOnce[i]
             k++
         }
         if (k < xN) xNext = 0
@@ -460,6 +464,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         val i = if (xN < COPIES) xN++ else xNext.also { xNext = (xNext + 1) % COPIES }
         xLo[i] = from
         xHi[i] = hi
+        xOnce[i] = hi + RUN <= size && !again(hi, 0)
         var k = 0
         for (j in 0 until aN) {
             if (aStrong[j] && aLo[j] in from..hi) continue
