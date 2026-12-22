@@ -259,9 +259,8 @@ class SampleIndexPropertyTest {
      * the other silences of the file make most probes say nothing, so [SampleIndex.PROBES_MAX] runs out (it ends on
      * a run a few samples before it, which is a safe checkpoint, or on none).
      *
-     * (A probe that lands on what an anchor or an earlier probe read is the same landing, and the search no longer
-     * spends its probes on it: P5 unexplained went from 14 to 3 of 30000 shapes. What is left of these classes is the borderline: a checkpoint a sample or two outside
-     * [SampleIndex.WINDOW_US], and a map of steps that has one landing for the checkpoint.)
+     * (What is left of these classes is the borderline: a checkpoint a sample or two outside [SampleIndex.WINDOW_US],
+     * and a map of steps that has one landing for the checkpoint.)
      *
      * Steps over a silence: a map of segments (VBRI) lands on one sample per segment, and a silence lies between
      * the nearest checkpoint and [g]. The landing before the silence reads a run that has a few silent samples
@@ -320,6 +319,8 @@ class SampleIndexPropertyTest {
     private val timesField = field("times")
     private val provFromField = field("provFrom")
     private fun provFromOf(index: SampleIndex) = provFromField.getInt(index)
+    private val usedPField = field("usedP")
+    private fun usedPOf(index: SampleIndex) = usedPField.getInt(index)
 
     private val failures = ArrayList<String>()
     private val p5Failures = TreeMap<String, ArrayList<String>>()
@@ -547,13 +548,32 @@ class SampleIndexPropertyTest {
      * first sample that is not what follows the checkpoint.
      */
     @Test fun aSessionDoesNotGoAstrayAtTheSameCopyAgain() {
+        val r = runSession(SESSION_SEEDS)
+        val astrays = r.astrays
+        val shapes = r.shapes
+        val silentShapes = r.silentShapes
+        println("session: astray $astrays in ${r.shapesAstray} shapes, most ${r.most} in one, on the right place ${r.wrongAstray}")
+        println("session: wrong place, not astray: ${r.silentWrong} resumes in ${silentShapes.size} of $shapes shapes")
+        assertTrue("a shape went astray more than once again: ${r.worst}", r.worst.isEmpty())
+        assertTrue("astray $astrays times in $shapes shapes", astrays <= SESSION_ASTRAY_RATE * shapes)
+        assertTrue("wrong place, not astray, in ${silentShapes.size} of $shapes shapes: ${silentShapes.sorted().take(20)}", silentShapes.size <= SESSION_SILENT_RATE * shapes)
+    }
+
+    private class SessionResult(
+        val astrays: Int, val shapesAstray: Int, val wrongAstray: Int, val shapes: Int, val silentWrong: Int,
+        val silentShapes: Set<Int>, val most: Int, val worst: List<String>,
+    )
+
+    private fun runSession(seeds: Iterable<Int>): SessionResult {
         var astrays = 0
         var shapesAstray = 0
         var wrongAstray = 0
         var shapes = 0
+        var silentWrong = 0
+        val silentShapes = HashSet<Int>()
         var most = 0
         val worst = ArrayList<String>()
-        for (seed in SESSION_SEEDS) {
+        for (seed in seeds) {
             val rnd = Random(seed.toLong())
             val s = shapeOf(seed, rnd)
             if (s.mapKind == "back") continue
@@ -571,7 +591,7 @@ class SampleIndexPropertyTest {
                 val target = (frame / au).toInt()
                 val got = index.resume(probe, main, frame, rate, -1)
                 var astray = false
-                val rightPlace = got >= 0 && main.at == ((got - warm) / au).toInt() + s.lead
+                val rightPlace = got >= 0 && main.at == usedPOf(index) + s.lead
                 if (got >= 0) {
                     var k = 0
                     while (k < 300 && main.timeUs() >= 0) {
@@ -583,6 +603,10 @@ class SampleIndexPropertyTest {
                             break
                         }
                     }
+                }
+                if (got >= 0 && !rightPlace && !astray) {  // the extractor is not where the index says it is, and nothing shows it
+                    silentWrong++
+                    silentShapes += seed
                 }
                 if (astray) {
                     mine++
@@ -604,9 +628,13 @@ class SampleIndexPropertyTest {
             most = maxOf(most, mine)
             if (mine > 2) worst += "seed $seed: $mine"
         }
-        println("session: astray $astrays in $shapesAstray shapes, most $most in one, on the right place $wrongAstray")
-        assertTrue("a shape went astray more than once again: $worst", worst.isEmpty())
-        assertTrue("astray $astrays times in $shapes shapes", astrays <= SESSION_ASTRAY_RATE * shapes)
+        return SessionResult(astrays, shapesAstray, wrongAstray, shapes, silentWrong, silentShapes, most, worst)
+    }
+
+    /** The session sim on two shapes that are wrong in place and silent (step 7 sets what is asserted of them). */
+    @Test fun sessionWrongPlaceSeeds() {
+        val r = runSession(listOf(20000, 29168))
+        println("sessionWrongPlaceSeeds: ${r.silentWrong} resumes in ${r.silentShapes.size} shapes ${r.silentShapes.sorted()}")
     }
 
     /** The shapes of [PINNED]: no failure of any kind, not one of the exempt classes either. */
@@ -670,6 +698,9 @@ class SampleIndexPropertyTest {
 
         /** Astrays of the session sim per shape (of 20 rounds, not the "back" shapes): 37 of 2400 at the time it was written (81 of 3000 shapes of 30 before). */
         const val SESSION_ASTRAY_RATE = 0.03
+
+        /** Shapes of the session sim with a resume on the wrong place that nothing shows (not astray), as a share of the shapes: 6 of 1807 shapes (56 resumes) at the default 2400 sims when it was written, 83 of 30000 shapes at HEAD. */
+        const val SESSION_SILENT_RATE = 0.005
 
         /** Of the two classes of [exemptWhy]: 2 of their 17 closeness checks (of 665 asked) at the time it was written, 1 of each. */
         const val EXEMPT_CEILING = 3
