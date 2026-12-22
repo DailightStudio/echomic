@@ -449,8 +449,10 @@ void main() {
       // The most compact plan, and not even that one pins it with the card.
       expect(at, 1.0, reason: when);
       if (had != null) expect(chrome, greaterThan(page.height), reason: when);
-      final cut = max(0.0, page.top - rect.top);
-      expect(cut, moreOrLessEquals(max(0.0, rect.height + deck - page.height)),
+      // What the page has, the row of a notice (round 12) included.
+      final box = tester.getRect(find.byKey(const Key('homeBox')));
+      final cut = max(0.0, box.top - rect.top);
+      expect(cut, moreOrLessEquals(max(0.0, rect.height + deck - box.height)),
           reason: when);
       // Round 11: the card of a cut take is the plain one and 22 dp, where
       // it was up to 72 dp more (150 dp cut, in windows up to 600 dp tall).
@@ -500,11 +502,13 @@ void main() {
     final from = textScale(tester, find.byKey(mix));
 
     await saveTake(tester, reason: kind);
-    // Nothing lies over the buttons: the card is what says why it was cut,
-    // and a notice only where its line is off the page (round 11: it is
-    // above the buttons, see ui_fixes_109_round11_test.dart).
+    // Nothing lies over anything: the card is what says why it was cut, and a
+    // notice in the row above the page only where its line is off the page
+    // (round 12: see ui_fixes_109_round12_test.dart).
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.byType(SnackBar).evaluate().isNotEmpty,
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byType(SnackBar), findsNothing, reason: when);
+    expect(find.byKey(const Key('savedCutNotice')).evaluate().isNotEmpty,
         kind != 'user' && !lineOnPage(tester, kind),
         reason: when);
     expectCard(tester, 'live $when',

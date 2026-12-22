@@ -5,6 +5,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -159,10 +160,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   ModalRoute<Object?>? _route;
   // The take that was just saved, offered for sharing until dismissed.
   _SavedTake? _saved;
-  // The line of the saved take's card that says why it ended, and the row of
-  // buttons in the deck: where they are on screen ([_sayIfCut]).
+  // The line of the saved take's card that says why it ended: where it is on
+  // screen decides whether the notice above the page says it ([_CutNoticeSlot]).
   final GlobalKey _savedReason = GlobalKey();
-  final GlobalKey _deckButtons = GlobalKey();
   // Short state for the stage header; _hint carries the sentence that says
   // what to do, below it, where it can wrap at any font size.
   String _status = '대기 중';
@@ -274,7 +274,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               // A take cut short by a write error keeps what was written, unless that
               // is a blip (then the file is deleted and there is nothing to share).
               // Why a take ended is said by its card ([_SavedCard]), aloud too,
-              // and by a notice where the card comes cut ([_sayIfCut]).
+              // and by the notice above the page while that line of the card
+              // is not whole on screen ([_CutNoticeSlot]).
               if (!failed || (path != null && durationMs >= _kMinKeptTakeMs)) {
                 saved = _SavedTake(path, durationMs,
                     reason: reason, failure: failed ? reason : null);
@@ -298,7 +299,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               if (rec) _saved = null; // a new take replaces the old card
               if (saved != null) _saved = saved;
             });
-            if (saved != null) _sayIfCut(saved);
           } else if (type == 'route') {
             _routeEvents++;
             _applyRoute(RouteInfo.fromMap(event));
@@ -963,73 +963,38 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       ));
   }
 
-  /// [take]'s card has come and says why the take ended. Where the chrome is
-  /// not pinned the page shows its bottom, and in a short window that leaves
-  /// the top of the card, the line with it, above the page: a notice says it
-  /// then.
-  ///
-  /// The page is not scrolled to the line. That moves Stop under the thumb as
-  /// the card comes, and a page left there is not the one the same window and
-  /// state draw after a Start, which goes back to the buttons.
-  ///
-  /// The notice lies over the bottom of the screen, where Stop is in such a
-  /// window: it is lifted to just above the row of buttons, and its text is
-  /// capped like the chrome under it (see [_recordingLost]). In a window so
-  /// short that it would reach the pill from there (under 480 dp) there is no
-  /// place for it, and no notice: the line is a scroll away.
-  void _sayIfCut(_SavedTake take) {
-    final why = take.why;
-    if (why == null) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !identical(_saved, take)) return;
-      final line = _savedReason.currentContext?.findRenderObject();
-      final buttons = _deckButtons.currentContext?.findRenderObject();
-      if (line is! RenderBox || buttons is! RenderBox) return;
-      // The page's: the card is not in the settings' scroll view.
-      final RenderObject? page = RenderAbstractViewport.maybeOf(line);
-      if (page is! RenderBox || !line.hasSize || !page.hasSize) return;
-      final seen = page.localToGlobal(Offset.zero) & page.size;
-      final at = line.localToGlobal(Offset.zero) & line.size;
-      if (at.top >= seen.top && at.bottom <= seen.bottom) return;
-      final media = MediaQuery.of(context);
-      final theme = Theme.of(context);
-      // How tall the bar is: its text as the bar draws it, and the padding.
-      const side = 15.0;
-      const padding = EdgeInsets.symmetric(horizontal: 16, vertical: 14);
-      final text = TextPainter(
-        text: TextSpan(
-            text: why,
-            style: theme.snackBarTheme.contentTextStyle ??
-                theme.textTheme.bodyMedium),
-        textDirection: Directionality.of(context),
-        textScaler: media.textScaler.clamp(maxScaleFactor: kPinnedTextScaleMax),
-      )..layout(
-          maxWidth: max(
-              0,
-              media.size.width -
-                  media.padding.horizontal -
-                  2 * side -
-                  padding.horizontal));
-      final height = text.height + padding.vertical;
-      text.dispose();
-      final bottom = buttons.localToGlobal(Offset.zero).dy - 8;
-      if (bottom - height < seen.top) return;
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(
-          key: const Key('savedCutNotice'),
-          behavior: SnackBarBehavior.floating,
-          // A floating bar's bottom edge is its margin above the safe area.
-          margin: EdgeInsets.fromLTRB(side, 5, side,
-              media.size.height - media.viewPadding.bottom - bottom),
-          padding: padding,
-          content: MediaQuery.withClampedTextScaling(
-            maxScaleFactor: kPinnedTextScaleMax,
-            child: Text(why),
-          ),
-          duration: const Duration(seconds: 6),
-        ));
+  /// The notice that says why the saved take was cut was tapped
+  /// ([_CutNotice]): to Premium where the free limit cut it, like the line of
+  /// the card it stands for, else to the card. The page moves no further than
+  /// brings the card in, and shows the top of a card taller than itself.
+  void _onCutNotice() {
+    final take = _saved;
+    if (take == null) return;
+    if (take.premiumLink) {
+      requirePremium(context, 'mr_rec');
+      return;
+    }
+    BuildContext? within;
+    _savedReason.currentContext?.visitAncestorElements((element) {
+      within = element;
+      return element.widget is! _SavedCard;
     });
+    final card = within?.findRenderObject();
+    if (card == null || !_pageScroll.hasClients) return;
+    final position = _pageScroll.position;
+    final page = RenderAbstractViewport.of(card);
+    // The page is reversed: the top of the card is its trailing edge.
+    final top = page.getOffsetToReveal(card, 1).offset;
+    final bottom = page.getOffsetToReveal(card, 0).offset;
+    final to = clampDouble(clampDouble(position.pixels, top, max(top, bottom)),
+        position.minScrollExtent, position.maxScrollExtent);
+    _pageDriveTop = null;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      position.jumpTo(to);
+    } else {
+      position.animateTo(to,
+          duration: const Duration(milliseconds: 200), curve: Curves.easeOut);
+    }
   }
 
   Future<void> _toggleRecording() async {
@@ -1707,85 +1672,99 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       ],
                     ),
                   );
-                  return SingleChildScrollView(
-                    key: const Key('homePage'),
-                    controller: _pageScroll,
-                    // From the bottom: when the chrome has to scroll, the Start
-                    // button is what shows first and it stays put as content grows.
-                    reverse: true,
-                    child: _FirstFit(
-                      count: plans.length,
-                      builder: (context, i) {
-                        final plan = plans[i];
-                        return _PinnedBody(
-                          viewport: box.maxHeight,
-                          settingsScroll: settingsScroll,
-                          pageScroll: _pageScroll,
-                          top: plan.scaled(_running
-                              ? _LiveStage(
-                                  status: _status,
-                                  output: _output,
-                                  latencyMs: _latency.ms(_output, _latencyMs,
-                                      aec: _speakerAec),
-                                  latency: _latency.label(_output, _latencyMs,
-                                      aec: _speakerAec),
-                                  level: _rmsLevel)
-                              : const SizedBox.shrink()),
-                          body: settings,
-                          card: _saved == null
-                              ? const SizedBox.shrink()
-                              : plan.scaled(_SavedCard(
-                                  take: _saved!,
-                                  running: _running,
-                                  reasonKey: _savedReason,
-                                  onShare: () => _shareRecording(_saved!.path!),
-                                  onOpenList: _openRecordings,
-                                  onDismiss: () =>
-                                      setState(() => _saved = null),
-                                  onPremium: () =>
-                                      requirePremium(context, 'mr_rec'),
-                                )),
-                          // The plan draws what is above the buttons. The
-                          // buttons themselves are drawn one way whatever the
-                          // state ([_ControlDeck]), or they would move.
-                          deck: KeyedSubtree(
-                            key: const Key('controlDeck'),
-                            child: _ControlDeck(
-                              header: _running
-                                  ? plan.scaled(_PinnedMix(
-                                      volume: _masterVolume,
-                                      echo: _echoFeedback,
-                                      capNote: _capActive
-                                          ? '스피커에서는 에코 반복이 최대 ${(kSpeakerMaxFeedback * 100).round()}%예요'
-                                          : null,
-                                      stacked: plan.stacked,
-                                      onVolume: _onVolume,
-                                      onEcho: _onEchoFeedback,
-                                      onChangeEnd: () => _savePrefs(),
-                                    ))
-                                  : null,
-                              viewport: liveViewport,
-                              buttonsKey: _deckButtons,
-                              running: _running,
-                              busy: _busy,
-                              recording: _recording,
-                              recSeconds: _recSeconds,
-                              // The limit is shown as soon as an MR is loaded, before it is played: an MR started after 60 s
-                              // cuts the take at once.
-                              freeCapped: () =>
-                                  _mr.loaded != null &&
-                                  !_takeEntitled &&
-                                  !Premium.entitled,
-                              tuneOn: _tuneOn,
-                              tuneLatched: _tuneLatched,
-                              onToggle: _toggle,
-                              onRecord: _toggleRecording,
-                              onTunePressed: (down) => _setTune(pressed: down),
-                              onTuneLatchChanged: (on) => _setTune(latched: on),
+                  final why = _saved?.why;
+                  return _CutNoticeSlot(
+                    key: const Key('homeBox'),
+                    line: why == null ? null : _savedReason,
+                    pageScroll: _pageScroll,
+                    notice: why == null
+                        ? const SizedBox.shrink()
+                        : _CutNotice(
+                            why: why,
+                            premium: _saved!.premiumLink,
+                            onTap: _onCutNotice),
+                    page: SingleChildScrollView(
+                      key: const Key('homePage'),
+                      controller: _pageScroll,
+                      // From the bottom: when the chrome has to scroll, the Start
+                      // button is what shows first and it stays put as content grows.
+                      reverse: true,
+                      child: _FirstFit(
+                        count: plans.length,
+                        builder: (context, i) {
+                          final plan = plans[i];
+                          return _PinnedBody(
+                            viewport: box.maxHeight,
+                            settingsScroll: settingsScroll,
+                            pageScroll: _pageScroll,
+                            top: plan.scaled(_running
+                                ? _LiveStage(
+                                    status: _status,
+                                    output: _output,
+                                    latencyMs: _latency.ms(_output, _latencyMs,
+                                        aec: _speakerAec),
+                                    latency: _latency.label(_output, _latencyMs,
+                                        aec: _speakerAec),
+                                    level: _rmsLevel)
+                                : const SizedBox.shrink()),
+                            body: settings,
+                            card: _saved == null
+                                ? const SizedBox.shrink()
+                                : plan.scaled(_SavedCard(
+                                    take: _saved!,
+                                    running: _running,
+                                    reasonKey: _savedReason,
+                                    onShare: () =>
+                                        _shareRecording(_saved!.path!),
+                                    onOpenList: _openRecordings,
+                                    onDismiss: () =>
+                                        setState(() => _saved = null),
+                                    onPremium: () =>
+                                        requirePremium(context, 'mr_rec'),
+                                  )),
+                            // The plan draws what is above the buttons. The
+                            // buttons themselves are drawn one way whatever the
+                            // state ([_ControlDeck]), or they would move.
+                            deck: KeyedSubtree(
+                              key: const Key('controlDeck'),
+                              child: _ControlDeck(
+                                header: _running
+                                    ? plan.scaled(_PinnedMix(
+                                        volume: _masterVolume,
+                                        echo: _echoFeedback,
+                                        capNote: _capActive
+                                            ? '스피커에서는 에코 반복이 최대 ${(kSpeakerMaxFeedback * 100).round()}%예요'
+                                            : null,
+                                        stacked: plan.stacked,
+                                        onVolume: _onVolume,
+                                        onEcho: _onEchoFeedback,
+                                        onChangeEnd: () => _savePrefs(),
+                                      ))
+                                    : null,
+                                viewport: liveViewport,
+                                running: _running,
+                                busy: _busy,
+                                recording: _recording,
+                                recSeconds: _recSeconds,
+                                // The limit is shown as soon as an MR is loaded, before it is played: an MR started after 60 s
+                                // cuts the take at once.
+                                freeCapped: () =>
+                                    _mr.loaded != null &&
+                                    !_takeEntitled &&
+                                    !Premium.entitled,
+                                tuneOn: _tuneOn,
+                                tuneLatched: _tuneLatched,
+                                onToggle: _toggle,
+                                onRecord: _toggleRecording,
+                                onTunePressed: (down) =>
+                                    _setTune(pressed: down),
+                                onTuneLatchChanged: (on) =>
+                                    _setTune(latched: on),
+                              ),
                             ),
-                          ),
-                        );
-                      },
+                          );
+                        },
+                      ),
                     ),
                   );
                 },
@@ -2156,6 +2135,205 @@ class _RenderPinnedBody extends RenderBox
       defaultPaint(context, offset);
 }
 
+/// [page], and over it [notice] on a row of its own while the line of the
+/// saved take's card that says why the take was cut ([line]) is not whole on
+/// screen. [line] is null when no take was cut: there is no notice then.
+///
+/// The row is taken from the top of [page], which is anchored at its bottom
+/// (the page is a reversed scroll view): nothing under the row moves as it
+/// comes or goes, and what the chrome looks like is not decided by the height
+/// the page has here ([_PinnedBody.viewport] is this box's). So whether the
+/// line is whole in this box does not depend on the notice being there. It is
+/// read from where the line really is once a frame is done (layout may not
+/// read what is below it), and the row comes in the frame after: as a card
+/// comes, as the window or the text changes, as the page scrolls
+/// ([pageScroll]: a scroll lays nothing out by itself). Chrome that is pinned
+/// has the card whole on screen, so only a page that scrolls ever gives up
+/// the row.
+class _CutNoticeSlot extends MultiChildRenderObjectWidget {
+  _CutNoticeSlot({
+    super.key,
+    required this.line,
+    required this.pageScroll,
+    required Widget notice,
+    required Widget page,
+  }) : super(children: [notice, page]);
+
+  final GlobalKey? line;
+  final ScrollController pageScroll;
+
+  @override
+  MultiChildRenderObjectElement createElement() => _CutNoticeSlotElement(this);
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderCutNoticeSlot(line, pageScroll);
+
+  @override
+  void updateRenderObject(
+          BuildContext context, _RenderCutNoticeSlot renderObject) =>
+      renderObject
+        ..line = line
+        ..pageScroll = pageScroll;
+}
+
+// A notice that is not shown is off stage, like the captions [_CaptionFit]
+// does not show.
+class _CutNoticeSlotElement extends MultiChildRenderObjectElement {
+  _CutNoticeSlotElement(_CutNoticeSlot super.widget);
+
+  @override
+  void debugVisitOnstageChildren(ElementVisitor visitor) {
+    final slot = renderObject as _RenderCutNoticeSlot;
+    for (final child in children) {
+      if (slot.shown || child.renderObject != slot.firstChild) visitor(child);
+    }
+  }
+}
+
+class _CutNoticeSlotParentData extends ContainerBoxParentData<RenderBox> {}
+
+class _RenderCutNoticeSlot extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _CutNoticeSlotParentData>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _CutNoticeSlotParentData> {
+  _RenderCutNoticeSlot(this._line, this._pageScroll);
+
+  GlobalKey? _line;
+  set line(GlobalKey? value) {
+    if (value == _line) return;
+    _line = value;
+    markNeedsLayout();
+  }
+
+  ScrollController _pageScroll;
+  set pageScroll(ScrollController value) {
+    if (value == _pageScroll) return;
+    if (attached) _pageScroll.removeListener(_scrolled);
+    _pageScroll = value;
+    if (attached) _pageScroll.addListener(_scrolled);
+    markNeedsLayout();
+  }
+
+  /// Whether the last layout gave the notice its row.
+  bool shown = false;
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _pageScroll.addListener(_scrolled);
+  }
+
+  @override
+  void detach() {
+    _pageScroll.removeListener(_scrolled);
+    super.detach();
+  }
+
+  // The line moved on screen.
+  void _scrolled() => _checkAfterFrame();
+
+  bool _checking = false;
+
+  /// Where the line is is read when the frame is done: layout may not read
+  /// what is laid out below it (a descendant's size, a paint transform), and
+  /// the page puts itself inside a new extent while it lays out. One frame
+  /// later the row comes or goes, with nothing under it moved.
+  void _checkAfterFrame() {
+    if (_line == null || _checking) return;
+    _checking = true;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      _checking = false;
+      if (attached) _check();
+    });
+  }
+
+  void _check() {
+    final line = _lineIn(lastChild!);
+    var cut = false;
+    if (line != null) {
+      // In this box, where the page's bottom is this box's whether the row is
+      // there or not.
+      final top = line.localToGlobal(Offset.zero, ancestor: this).dy;
+      cut = top < -precisionErrorTolerance ||
+          top + line.size.height > size.height + precisionErrorTolerance;
+    }
+    if (line is _RenderSaidOnCard) line.noticed = cut;
+    if (cut != shown) {
+      shown = cut;
+      markNeedsLayout();
+    }
+  }
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _CutNoticeSlotParentData) {
+      child.parentData = _CutNoticeSlotParentData();
+    }
+  }
+
+  /// The line of the card, when a take was cut and its card is in [page].
+  RenderBox? _lineIn(RenderBox page) {
+    final line = _line?.currentContext?.findRenderObject();
+    if (line is! RenderBox || !line.attached || !line.hasSize) return null;
+    for (RenderObject? up = line; up != null; up = up.parent) {
+      if (up == page) return line;
+    }
+    return null;
+  }
+
+  @override
+  void performLayout() {
+    final notice = firstChild!;
+    final page = lastChild!;
+    size = constraints.biggest;
+    notice.layout(BoxConstraints.tightFor(width: size.width),
+        parentUsesSize: true);
+    // Loose in height: what is laid out again in the page is laid out again
+    // here, and the notice placed by it.
+    BoxConstraints under(bool row) => BoxConstraints(
+        minWidth: size.width,
+        maxWidth: size.width,
+        maxHeight: max(0, size.height - (row ? notice.size.height : 0)));
+    // Without a card to say it for there is no row.
+    if (_line == null) shown = false;
+    page.layout(under(shown), parentUsesSize: true);
+    (page.parentData! as BoxParentData).offset =
+        Offset(0, size.height - page.size.height);
+    _checkAfterFrame();
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
+    for (final child in [if (shown) firstChild!, lastChild!]) {
+      final at = (child.parentData! as BoxParentData).offset;
+      if (result.addWithPaintOffset(
+          offset: at,
+          position: position,
+          hitTest: (result, position) =>
+              child.hitTest(result, position: position))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    _checkAfterFrame();
+    for (final child in [lastChild!, if (shown) firstChild!]) {
+      context.paintChild(
+          child, offset + (child.parentData! as BoxParentData).offset);
+    }
+  }
+
+  @override
+  void visitChildrenForSemantics(RenderObjectVisitor visitor) {
+    if (shown) visitor(firstChild!);
+    visitor(lastChild!);
+  }
+}
+
 class _SliderTile extends StatelessWidget {
   const _SliderTile({
     required this.label,
@@ -2234,7 +2412,6 @@ class _ControlDeck extends StatelessWidget {
   const _ControlDeck({
     this.header,
     required this.viewport,
-    required this.buttonsKey,
     required this.running,
     required this.busy,
     required this.recording,
@@ -2255,8 +2432,6 @@ class _ControlDeck extends StatelessWidget {
   /// idle, or the captions picked by it would change on Start.
   final double viewport;
 
-  /// On the row of the three buttons.
-  final Key buttonsKey;
   final bool running;
   final bool busy;
   final bool recording;
@@ -2446,7 +2621,6 @@ class _ControlDeck extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Row(
-                  key: buttonsKey,
                   children: [
                     for (final control in [
                       _RecordButton(
@@ -2476,9 +2650,16 @@ class _ControlDeck extends StatelessWidget {
                 // are above the captions: in a window too short for both, it
                 // is the captions that give way (smaller, then fewer, then
                 // none), not the top of the Stop button. Under the captions
-                // is the deck's whole bottom inset, border included.
+                // is the deck's whole bottom inset, border included. The
+                // notice of a cut take ([_CutNotice]) takes its row from the
+                // top of the page, which keeps its bottom: the captions leave
+                // that row too, in every state, or Stop would be cut by it
+                // (and move as it comes).
                 _CaptionFit(
-                  maxHeight: viewport - _slot - inset.bottom,
+                  maxHeight: viewport -
+                      _slot -
+                      inset.bottom -
+                      _CutNotice.rowHeight(context),
                   children: [
                     captionRow(
                         maxScale: kPinnedTextScaleMax, lines: 2, subs: true),
@@ -3362,6 +3543,10 @@ class _SavedTake {
               _kLowSpaceReason => kLowSpaceMessage,
               _ => null,
             };
+
+  /// The free limit cut it and Premium would not have: what says so is the
+  /// way to Premium.
+  bool get premiumLink => reason == kMrFreeCapReason && !Premium.entitled;
 }
 
 String _clock(int ms) {
@@ -3372,8 +3557,8 @@ String _clock(int ms) {
 /// "녹음 저장됨" with the way on: 공유 first, 목록 once the mic is off, and why
 /// the take ended when the singer did not end it. Replaces the snackbars that
 /// said so: they followed the user across screens and lay over the buttons.
-/// (Where the card comes with that line off the page a notice says it too,
-/// above the buttons: [_HomeScreenState._sayIfCut].)
+/// (While that line is not whole on screen the notice above the page says it:
+/// [_CutNoticeSlot].)
 ///
 /// A take the free limit cut has the way to Premium on the line that says so:
 /// the line is the link, 48 dp tall. A row of its own under it made the card
@@ -3396,7 +3581,7 @@ class _SavedCard extends StatelessWidget {
   final _SavedTake take;
   final bool running;
 
-  /// On the line under the title: [_HomeScreenState._sayIfCut] looks for it.
+  /// On the line under the title: [_CutNoticeSlot] looks for it.
   final Key reasonKey;
   final VoidCallback onShare;
   final VoidCallback onOpenList;
@@ -3409,14 +3594,14 @@ class _SavedCard extends StatelessWidget {
     final tt = Theme.of(context).textTheme;
     final time = take.durationMs > 0 ? ' · ${_clock(take.durationMs)}' : '';
     final why = take.why;
-    final link = take.reason == kMrFreeCapReason && !Premium.entitled;
-    // Read out as the card comes: nothing else says it where the line is on
-    // screen (a snackbar here lies over Stop at large text sizes). Its own
+    final link = take.premiumLink;
+    // Read out as the card comes, where the line is on screen: where it is
+    // not the notice says it and is read out instead ([_SaidOnCard]). Its own
     // node inside the link, which is read as what it does.
-    final reason = Semantics(
+    final reason = _SaidOnCard(
       key: reasonKey,
       container: link,
-      liveRegion: why != null,
+      aloud: why != null,
       child: Text(why ?? '이 기기에만 저장됐어요',
           style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
     );
@@ -3497,6 +3682,161 @@ class _SavedCard extends StatelessWidget {
               ),
             ),
         ],
+      ),
+    );
+  }
+}
+
+/// The line of [_SavedCard] under its title, as a [Semantics] would have it:
+/// a node of its own if [container], a live region if [aloud]. Not a live
+/// region while the notice above the page says the same thing
+/// ([_RenderCutNoticeSlot] sets that as it lays out): why a take was cut is
+/// read out by one of the two, the one that is showing it.
+class _SaidOnCard extends SingleChildRenderObjectWidget {
+  const _SaidOnCard({
+    super.key,
+    required this.container,
+    required this.aloud,
+    required super.child,
+  });
+
+  final bool container;
+  final bool aloud;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderSaidOnCard(container: container, aloud: aloud);
+
+  @override
+  void updateRenderObject(
+          BuildContext context, _RenderSaidOnCard renderObject) =>
+      renderObject
+        ..container = container
+        ..aloud = aloud;
+}
+
+class _RenderSaidOnCard extends RenderProxyBox {
+  _RenderSaidOnCard({required bool container, required bool aloud})
+      : _container = container,
+        _aloud = aloud;
+
+  bool _container;
+  set container(bool value) {
+    if (value == _container) return;
+    _container = value;
+    markNeedsSemanticsUpdate();
+  }
+
+  bool _aloud;
+  set aloud(bool value) {
+    if (value == _aloud) return;
+    _aloud = value;
+    markNeedsSemanticsUpdate();
+  }
+
+  /// The notice above the page is showing what this line says.
+  bool _noticed = false;
+  set noticed(bool value) {
+    if (value == _noticed) return;
+    _noticed = value;
+    markNeedsSemanticsUpdate();
+  }
+
+  @override
+  void describeSemanticsConfiguration(SemanticsConfiguration config) {
+    super.describeSemanticsConfiguration(config);
+    config
+      ..isSemanticBoundary = _container
+      ..liveRegion = _aloud && !_noticed;
+  }
+}
+
+/// Why the saved take was cut, on a row of its own above the page, outside
+/// every scroll view like the row of [_MicLivePill] over it. It is there while
+/// the line of the take's card that says so is not whole on screen
+/// ([_CutNoticeSlot]): the card comes cut in a short window, or the page is
+/// scrolled away from it. Being a row of the layout it lies over nothing, goes
+/// nowhere with a route pushed over the screen and is placed again with every
+/// layout.
+///
+/// One line that stays whole, drawn like the pill up to [kPinnedTextScaleMax]:
+/// it takes its height from the page under it, so where the line is too long
+/// for the window it shrinks instead of wrapping. A tap goes where the line
+/// of the card would: [premium], to Premium, else to the card.
+class _CutNotice extends StatelessWidget {
+  const _CutNotice(
+      {required this.why, required this.premium, required this.onTap});
+
+  final String why;
+  final bool premium;
+  final VoidCallback onTap;
+
+  /// Around the line in its row.
+  static const rowPadding = EdgeInsets.fromLTRB(20, 3, 12, 3);
+
+  /// The height the row takes from the page while it is there, at the text
+  /// size of [context]: the deck keeps it clear above its buttons
+  /// ([_ControlDeck]).
+  static double rowHeight(BuildContext context) =>
+      rowPadding.vertical +
+      _MicLivePill.heightAt(MediaQuery.textScalerOf(context)
+          .clamp(maxScaleFactor: kPinnedTextScaleMax));
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: kPinnedTextScaleMax,
+      child: Builder(
+        builder: (context) => Semantics(
+          container: true,
+          button: true,
+          liveRegion: true,
+          child: Material(
+            type: MaterialType.transparency,
+            child: InkWell(
+              key: const Key('savedCutNotice'),
+              onTap: onTap,
+              child: Padding(
+                padding: rowPadding,
+                child: SizedBox(
+                  height:
+                      _MicLivePill.heightAt(MediaQuery.textScalerOf(context)),
+                  child: Row(
+                    children: [
+                      const ExcludeSemantics(
+                        child: Icon(Icons.info_outline_rounded,
+                            color: kPremium, size: 14),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(why,
+                              maxLines: 1,
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .bodySmall
+                                  ?.copyWith(color: cs.onSurface)),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      ExcludeSemantics(
+                        child: Icon(
+                            premium
+                                ? Icons.workspace_premium_outlined
+                                : Icons.chevron_right_rounded,
+                            color: kPremium,
+                            size: 18),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

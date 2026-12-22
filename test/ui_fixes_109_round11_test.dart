@@ -296,31 +296,31 @@ void main() {
     expect(find.byKey(const Key('speakerCapNote')), findsOneWidget);
   }
 
-  /// The frames a notice takes to come.
+  /// The frames a notice takes to come: the card is laid out, the frame is
+  /// done, and the row is given to the notice in the next one.
   Future<void> shown(WidgetTester tester) async {
     await tester.pump(const Duration(milliseconds: 300));
     await tester.pump(const Duration(milliseconds: 300));
   }
 
-  /// Lets a notice run out (6 s).
-  Future<void> noticeGone(WidgetTester tester) async {
-    await tester.pump(const Duration(seconds: 7));
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 1));
-    expect(find.byType(SnackBar), findsNothing);
-  }
+  /// What the home screen has below the pill: the row of the notice, when
+  /// there is one, and the page.
+  Rect box(WidgetTester tester) =>
+      tester.getRect(find.byKey(const Key('homeBox')));
 
-  /// Why the take was cut can be read: on its card where the line is whole on
-  /// the page, else in a notice that is above the row of buttons and under
-  /// the pill, its text no larger than the chrome's. Returns whether it took
-  /// the notice.
+  /// Why the take was cut can be read: on its card where the line is whole
+  /// in the box, else in a notice on a row of its own above the page (round
+  /// 12: in the layout, not a snackbar over it), its text no larger than the
+  /// chrome's. Returns whether it took the notice.
   bool expectSaid(WidgetTester tester, String says, String when) {
+    final area = box(tester);
     final page = tester.getRect(find.byKey(_page));
     final at = tester.getRect(line(says));
-    final seen = at.top >= page.top && at.bottom <= page.bottom;
+    final seen = at.top >= area.top - 0.01 && at.bottom <= area.bottom + 0.01;
+    expect(find.byType(SnackBar), findsNothing, reason: when);
     expect(find.byKey(notice).evaluate().isNotEmpty, !seen, reason: when);
     if (seen) {
-      expect(find.byType(SnackBar), findsNothing, reason: when);
+      expect(page, area, reason: when);
       return false;
     }
     final text =
@@ -328,21 +328,23 @@ void main() {
     expect(text, findsOneWidget, reason: when);
     expect(textScale(tester, text), lessThanOrEqualTo(kPinnedTextScaleMax),
         reason: when);
-    // The bar itself, not the margin around it.
-    final bar = tester.getRect(find
-        .descendant(of: find.byKey(notice), matching: find.byType(Material))
-        .first);
+    // The row is the top of the box and the page is under it.
+    final bar = tester.getRect(find.byKey(notice));
+    expect(bar.top, area.top, reason: when);
+    expect(bar.bottom, page.top, reason: when);
+    expect(page.bottom, area.bottom, reason: when);
+    expect(bar.left, area.left, reason: when);
+    expect(bar.right, area.right, reason: when);
+    final words = tester.getRect(text);
+    expect(words.left, greaterThanOrEqualTo(bar.left), reason: when);
+    expect(words.right, lessThanOrEqualTo(bar.right), reason: when);
     final disc =
         Rect.fromCircle(center: tester.getCenter(startStop()), radius: 42);
     final pill = tester.getRect(find.byKey(_pill));
-    final screen = Offset.zero & tester.view.physicalSize;
-    // The three buttons are one row, as tall as the disc.
     expect(bar.bottom, lessThanOrEqualTo(disc.top), reason: when);
-    expect(bar.top, greaterThanOrEqualTo(page.top), reason: when);
-    expect(page.top, greaterThanOrEqualTo(pill.bottom), reason: when);
-    expect(bar.left, greaterThanOrEqualTo(screen.left), reason: when);
-    expect(bar.right, lessThanOrEqualTo(screen.right), reason: when);
+    expect(bar.top, greaterThanOrEqualTo(pill.bottom), reason: when);
     expect(find.byKey(_pill).hitTestable(), findsOneWidget, reason: when);
+    expect(find.byKey(notice).hitTestable(), findsOneWidget, reason: when);
     expect(
         deckIcon(Icons.fiber_manual_record, Icons.check_rounded).hitTestable(),
         findsOneWidget,
@@ -416,8 +418,9 @@ void main() {
   // 2: round 10 took the snackbars away: the card says why. Where the chrome
   // is not pinned the page shows its bottom, and in a window 480 to 510 dp
   // tall the top of the card, the line with it, is above the page: nothing
-  // said why the take was cut. A notice says it there, above the buttons.
-  group('a card that comes cut says why in a notice above the buttons', () {
+  // said why the take was cut. A notice says it there (round 12: on a row of
+  // its own above the page, not a snackbar lifted over it).
+  group('a card that comes cut says why in a notice above the page', () {
     for (final (name, size, top, bottom, scale, speaker) in [
       ('320x480 at 3.1x', Size(320, 480), 24.0, 48.0, 3.1, false),
       ('430x480 at 1.0x', Size(430, 480), 59.0, 34.0, 1.0, false),
@@ -433,7 +436,7 @@ void main() {
         // The singer's own stop: nothing to say.
         await saveTake(tester);
         await shown(tester);
-        expect(find.byType(SnackBar), findsNothing);
+        expect(find.byKey(notice), findsNothing);
 
         await saveTake(tester, reason: kMrFreeCapReason);
         await shown(tester);
@@ -444,15 +447,15 @@ void main() {
 
         // The next cut take while the notice is up: its own notice.
         await saveTake(tester, reason: 'low_space');
-        for (var i = 0; i < 4; i++) {
-          await tester.pump(const Duration(milliseconds: 300));
-        }
-        expect(find.byType(SnackBar), findsOneWidget);
+        await shown(tester);
+        expect(find.byKey(notice), findsOneWidget);
         expect(expectSaid(tester, kLowSpaceMessage, name), isTrue);
         expect(buttons(tester), before);
         expectDiscVisible(tester, name);
 
-        await noticeGone(tester);
+        // It stays as long as the line is off the page: no timer.
+        await tester.pump(const Duration(seconds: 30));
+        expect(expectSaid(tester, kLowSpaceMessage, name), isTrue);
         expect(buttons(tester), before);
         expect(caught(tester), isEmpty);
       });
@@ -473,30 +476,23 @@ void main() {
     });
   });
 
-  // Under 480 dp there is no place for a notice between the pill and the
-  // buttons at large text: none then, the pill is not covered.
-  group('a notice only where it fits under the pill', () {
+  // Under 480 dp there was no place for a notice between the pill and the
+  // buttons at large text: none then. The row is taken from the page now, and
+  // the captions give way to it, so the take says why in every window.
+  group('a notice in windows under 480 dp', () {
     testWidgets('360x450 at 1.0x and at 1.3x', (tester) async {
-      window(tester, const Size(360, 450), 1.0);
-      await pumpHome(tester);
-      await start(tester);
-      final before = buttons(tester);
-      await saveTake(tester, reason: kMrFreeCapReason);
-      await shown(tester);
-      expect(expectSaid(tester, kMrFreeCapMessage, '1.0x'), isTrue);
-      expect(buttons(tester), before);
-
-      window(tester, const Size(360, 450), 1.3);
-      await relaunch(tester);
-      await start(tester);
-      await saveTake(tester, reason: kMrFreeCapReason);
-      await shown(tester);
-      final page = tester.getRect(find.byKey(_page));
-      expect(tester.getRect(line(kMrFreeCapMessage)).top, lessThan(page.top));
-      expect(find.byType(SnackBar), findsNothing);
-      expect(find.byKey(_pill).hitTestable(), findsOneWidget);
-      expectDiscVisible(tester, '1.3x');
-      expect(caught(tester), isEmpty);
+      for (final scale in [1.0, 1.3]) {
+        window(tester, const Size(360, 450), scale);
+        await relaunch(tester);
+        await start(tester);
+        final before = buttons(tester);
+        await saveTake(tester, reason: kMrFreeCapReason);
+        await shown(tester);
+        expect(expectSaid(tester, kMrFreeCapMessage, '${scale}x'), isTrue);
+        expect(buttons(tester), before);
+        expectDiscVisible(tester, '${scale}x');
+        expect(caught(tester), isEmpty);
+      }
     });
   });
 
@@ -504,8 +500,8 @@ void main() {
   // limit: the card of a cut take leaves the chrome pinned wherever it is
   // pinned without it, like the plain card (the one of a take an error cut
   // is the plain one), and why the take was cut can be read, on the card or
-  // in the notice. The buttons do not move, Stop is whole and the pill is
-  // there (rounds 6 to 10).
+  // in the notice above the page. The buttons do not move, Stop is whole and
+  // the pill is there (rounds 6 to 10).
   group('a cut take in every window', () {
     const scales = [1.0, 1.15, 1.3, 2.0, 3.1];
     const heights = [480.0, 510.0, 540.0, 600, 660, 720, 780, 840, 900, 960];
@@ -545,7 +541,6 @@ void main() {
                 expectDiscVisible(tester, at);
                 expect(find.byKey(_pill).hitTestable(), findsOneWidget,
                     reason: at);
-                await noticeGone(tester);
               }
 
               await stop(tester);
