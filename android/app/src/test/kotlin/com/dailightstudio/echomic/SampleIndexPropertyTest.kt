@@ -346,7 +346,12 @@ class SampleIndexPropertyTest {
         failures += "$s, resume $round: $what"
     }
 
-    private fun runShape(seed: Int, longCopy: Boolean = false) {
+    /**
+     * [witness]: the harness does what [Checkpoints] does (see [SampleIndex.witness]): a resume that is asked while the
+     * index is read to its end searches and places with the probe, and the extractor that stood at the end of the index
+     * stays there as the witness; the probe becomes the decoder's. Without it, the decoder's extractor is placed.
+     */
+    private fun runShape(seed: Int, longCopy: Boolean = false, witness: Boolean = false) {
         val rnd = Random(seed.toLong())
         val s = shapeOf(seed, rnd, longCopy)
 
@@ -364,8 +369,10 @@ class SampleIndexPropertyTest {
             times = (timesField.get(index) as LongArray).copyOf(size)
         }
         val play = Random(seed * 104723L + 29)  // apart from rnd and growth: what they draw is what it was
-        val main = Fake(s.file, s.map, s.garbage, s.read)
-        val probe = Fake(s.file, s.map, s.garbage, 0)
+        var main = Fake(s.file, s.map, s.garbage, s.read)
+        var probe = Fake(s.file, s.map, s.garbage, 0)
+        var spare: Fake? = null  // a witness the index dropped: the next probe
+        var wit: Fake? = null
         var reach = if (s.clean) reachable(s, idx) else BooleanArray(0)
         val growth = Random(seed * 7919L + 13)  // apart from rnd: the shapes and the targets are what they were
         var read = s.read
@@ -397,19 +404,37 @@ class SampleIndexPropertyTest {
             val suppressed = g < 0 || times[g] - SampleIndex.WINDOW_US <= 0 ||
                 (forward && times[g] - SampleIndex.WINDOW_US < fromUs)
 
+            if (wit != null && index.witness == null) {  // the index dropped it
+                spare = wit
+                wit = null
+            }
+            val w = wit
+            if (w != null && w.at != s.lead + index.size) fail(s, round, "the witness is on ${w.at}, the index ends at ${s.lead + index.size}")
             val m0 = main.calls
             val p0 = probe.calls
             val ps0 = probe.seeks
             val at0 = main.at
-            probe.log.clear()
+            val stays = witness && index.witness == null && index.readToEnd
+            if (stays && main.at != s.lead + index.size) fail(s, round, "readToEnd, and the extractor is on ${main.at}, the index ends at ${s.lead + index.size}")
+            val mainWas = main
+            val probeWas = probe
+            probeWas.log.clear()
             val got = try {
-                index.resume(probe, main, frame, rate, from)
+                index.resume(probe, if (stays) probe else main, frame, rate, from)
             } catch (e: Throwable) {
                 fail(s, round, "threw $e")
                 continue
             }
-            val calls = main.calls - m0 + probe.calls - p0
-            val probes = probe.seeks - ps0
+            val calls = mainWas.calls - m0 + probeWas.calls - p0
+            var probes = probeWas.seeks - ps0
+            if (stays && got >= 0) {
+                probes--  // the seek that put it on the place is not a probe
+                index.witness = main
+                wit = main
+                main = probe
+                probe = spare ?: Fake(s.file, s.map, s.garbage, 0)
+                spare = null
+            }
             stats.maxCalls = maxOf(stats.maxCalls, calls)
             stats.maxProbes = maxOf(stats.maxProbes, probes)
             val where = "frame $frame from $from -> $got"
@@ -468,7 +493,7 @@ class SampleIndexPropertyTest {
                             // A probe at an earlier time that landed past what was read, on a run the index does not hold, says
                             // the later seek lands past it too (the map does not go back): the search has a past anchor below
                             // it, and does not answer with a place in the index.
-                            if (s.mapKind != "back" && s.garbageKind == "none") for (l in probe.log) {
+                            if (s.mapKind != "back" && s.garbageKind == "none") for (l in probeWas.log) {
                                 if (l[0] < main.lastSeekUs && l[1] >= s.lead + size && !inIndex(s, idx, l[1].toInt()) && !inIndex(s, idx, l[1].toInt() + 1)) {
                                     fail(s, round, "$where: the extractor is on the unread ${main.at}, and a probe at ${l[0]} us, " +
                                         "before the seek at ${main.lastSeekUs} us, landed on the unread ${l[1]}")
@@ -565,8 +590,12 @@ class SampleIndexPropertyTest {
      * 682 8 times, before). Played on from the landing, a landing that is not what the frame says is astray at the
      * first sample that is not what follows the checkpoint.
      */
-    @Test fun aSessionDoesNotGoAstrayAtTheSameCopyAgain() {
-        val r = runSession(SESSION_SEEDS)
+    @Test fun aSessionDoesNotGoAstrayAtTheSameCopyAgain() = sessionSweep(witness = false)
+
+    @Test fun aSessionWithAWitnessDoesNotGoAstrayAtTheSameCopyAgain() = sessionSweep(witness = true)
+
+    private fun sessionSweep(witness: Boolean) {
+        val r = runSession(SESSION_SEEDS, witness)
         val astrays = r.astrays
         val shapes = r.shapes
         val silentShapes = r.silentShapes
@@ -582,7 +611,7 @@ class SampleIndexPropertyTest {
         val silentShapes: Set<Int>, val most: Int, val worst: List<String>,
     )
 
-    private fun runSession(seeds: Iterable<Int>): SessionResult {
+    private fun runSession(seeds: Iterable<Int>, witness: Boolean = false): SessionResult {
         var astrays = 0
         var shapesAstray = 0
         var wrongAstray = 0
@@ -599,15 +628,29 @@ class SampleIndexPropertyTest {
             val sim = Random(seed * 31L + 7)
             val index = SampleIndex(lead = s.lead)
             for (i in s.lead until s.read) index.fed(s.file[i], timeOf(i))
-            val main = Fake(s.file, s.map, s.garbage, s.read)
-            val probe = Fake(s.file, s.map, s.garbage, 0)
+            var main = Fake(s.file, s.map, s.garbage, s.read)
+            var probe = Fake(s.file, s.map, s.garbage, 0)
+            var spare: Fake? = null
+            var wit: Fake? = null
             val span = s.n.toLong() * au
             var frame = 0L
             var mine = 0
             for (round in 1..SESSION_ROUNDS) {
                 frame = if (round == 1 || sim.nextInt(3) > 0) (sim.nextDouble() * span).toLong() else minOf(span - 1, frame + sim.nextInt(20 * au))
                 val target = (frame / au).toInt()
-                val got = index.resume(probe, main, frame, rate, -1)
+                if (wit != null && index.witness == null) {
+                    spare = wit
+                    wit = null
+                }
+                val stays = witness && index.witness == null && index.readToEnd
+                val got = index.resume(probe, if (stays) probe else main, frame, rate, -1)
+                if (stays && got >= 0) {
+                    index.witness = main
+                    wit = main
+                    main = probe
+                    probe = spare ?: Fake(s.file, s.map, s.garbage, 0)
+                    spare = null
+                }
                 var astray = false
                 val rightPlace = got >= 0 && main.at == usedPOf(index) + s.lead
                 if (got >= 0) {
@@ -653,6 +696,12 @@ class SampleIndexPropertyTest {
      * The session sim on two shapes that are wrong in place and silent, and still are after the crossing confirmation
      * (26 resumes): landings on unread copies that no probe tells apart. Not in [SESSION_PINNED] until they are 0.
      */
+    @Test fun sessionWrongPlaceSeedsWithAWitness() {
+        val r = runSession(listOf(20000, 29168), witness = true)
+        println("sessionWrongPlaceSeedsWithAWitness: ${r.silentWrong} resumes in ${r.silentShapes.size} shapes ${r.silentShapes.sorted()}")
+        assertTrue("more than the 15 resumes known: ${r.silentWrong}", r.silentWrong <= 15)
+    }
+
     @Test fun sessionWrongPlaceSeeds() {
         val r = runSession(listOf(20000, 29168))
         println("sessionWrongPlaceSeeds: ${r.silentWrong} resumes in ${r.silentShapes.size} shapes ${r.silentShapes.sorted()}")
@@ -710,9 +759,20 @@ class SampleIndexPropertyTest {
         }
     }
 
-    @Test fun searchAgainstABruteForceOracle() {
+    /** What no witness settles is settled by one: [KNOWN_UNSOUND] and [PINNED] with the witness fail nowhere. */
+    @Test fun theKnownUnsoundShapesAreSoundWithAWitness() {
+        for (seed in KNOWN_UNSOUND + PINNED) runShape(seed, witness = true)
+        assertTrue("soundness, ${failures.size} failures:" + failures.take(20).joinToString(", "), failures.isEmpty())
+    }
+
+    @Test fun searchAgainstABruteForceOracle() = oracleSweep(witness = false)
+
+    /** The sweep of [searchAgainstABruteForceOracle] with the extractor left at the index end as the witness: nothing is unsound, with the same ceilings. */
+    @Test fun searchWithAWitnessAgainstABruteForceOracle() = oracleSweep(witness = true)
+
+    private fun oracleSweep(witness: Boolean) {
         val t0 = System.nanoTime()
-        for (seed in SEED_FROM..SEEDS) runShape(seed)
+        for (seed in SEED_FROM..SEEDS) runShape(seed, witness = witness)
         val ms = (System.nanoTime() - t0) / 1_000_000
         println("SampleIndexPropertyTest: $SEEDS shapes in $ms ms, ${stats.searched} resumes searched")
         println("shapes by class: ${stats.shapes}")
@@ -747,18 +807,29 @@ class SampleIndexPropertyTest {
      * it is 12519 and 12622 (see the handoff).
      */
     @Test fun searchWithCopiesLongerThanTheCopyReach() {
+        val seeds = longCopySweep(witness = false)
+        val other = seeds.filter { it !in KNOWN_UNSOUND_LONG }
+        assertTrue("soundness failures with a long copy, not known: $other", other.isEmpty())
+    }
+
+    /** The long copies with a witness: what the appended samples are is settled by it, so no shape is unsound (no [KNOWN_UNSOUND_LONG]). */
+    @Test fun searchWithAWitnessAndCopiesLongerThanTheCopyReach() {
+        val seeds = longCopySweep(witness = true)
+        assertTrue("soundness failures with a long copy and a witness: $seeds", seeds.isEmpty())
+    }
+
+    private fun longCopySweep(witness: Boolean): Set<Int> {
         var shapes = 0
         val seeds = TreeSet<Int>()
         for (seed in LONG_FROM..LONG_SEEDS) {
             failures.clear()
-            runShape(seed, longCopy = true)
+            runShape(seed, longCopy = true, witness = witness)
             shapes++
             if (failures.isNotEmpty()) seeds += seed
             if (failures.isNotEmpty() && System.getProperty("listAll") != null) for (f in failures) println("LONGFAIL $f")
         }
-        println("long copies: $shapes shapes, ${seeds.size} unsound: $seeds")
-        val other = seeds.filter { it !in KNOWN_UNSOUND_LONG }
-        assertTrue("soundness failures with a long copy, not known: $other", other.isEmpty())
+        println("long copies${if (witness) " with a witness" else ""}: $shapes shapes, ${seeds.size} unsound: $seeds")
+        return seeds
     }
 
     private companion object {
