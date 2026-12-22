@@ -291,9 +291,20 @@ void main() {
     (430.0, 59.0, 34.0),
   ];
 
-  // The stop reasons of the two cards: the plain one, and the taller one of a
-  // take the free limit cut (a line that wraps, and the way to Premium).
+  // The stop reasons of the two cards: the plain one, and the one of a take
+  // the free limit cut (its line is the way to Premium, 48 dp of it: 22 dp
+  // taller. Round 11: the link is not on a row of its own any more).
   const kinds = ['user', kMrFreeCapReason];
+
+  /// The line under the card's title is whole on the page.
+  bool lineOnPage(WidgetTester tester, String kind) {
+    final page = tester.getRect(find.byKey(_page));
+    final line = tester.getRect(find.descendant(
+        of: find.byKey(const Key('savedCard')),
+        matching:
+            find.text(kind == 'user' ? '이 기기에만 저장됐어요' : kMrFreeCapMessage)));
+    return line.top >= page.top && line.bottom <= page.bottom;
+  }
 
   Rect onScreen(Element element) {
     final box = element.renderObject! as RenderBox;
@@ -441,7 +452,10 @@ void main() {
       final cut = max(0.0, page.top - rect.top);
       expect(cut, moreOrLessEquals(max(0.0, rect.height + deck - page.height)),
           reason: when);
-      final (most, tallest) = kind == 'user' ? (80.0, 540.0) : (150.0, 600.0);
+      // Round 11: the card of a cut take is the plain one and 22 dp, where
+      // it was up to 72 dp more (150 dp cut, in windows up to 600 dp tall).
+      final most = kind == 'user' ? 80.0 : 102.0;
+      const tallest = 540.0;
       expect(cut, lessThanOrEqualTo(most), reason: when);
       if (!whole) {
         expect(tester.view.physicalSize.height, lessThanOrEqualTo(tallest),
@@ -486,9 +500,13 @@ void main() {
     final from = textScale(tester, find.byKey(mix));
 
     await saveTake(tester, reason: kind);
-    // Nothing lies over the buttons: the card is what says why it was cut.
+    // Nothing lies over the buttons: the card is what says why it was cut,
+    // and a notice only where its line is off the page (round 11: it is
+    // above the buttons, see ui_fixes_109_round11_test.dart).
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.byType(SnackBar), findsNothing, reason: when);
+    expect(find.byType(SnackBar).evaluate().isNotEmpty,
+        kind != 'user' && !lineOnPage(tester, kind),
+        reason: when);
     expectCard(tester, 'live $when',
         kind: kind, width: width, live: true, from: from, had: liveRoom);
     final stayed = liveRoom != null && pinned(tester);
@@ -624,23 +642,21 @@ void main() {
               if (seen.stayed) stayed++;
               if (seen.stayed && seen.kept) kept++;
               if (seen.stayed && !seen.kept) smaller++;
+              // No taller than the room the most compact plan leaves the
+              // settings: neither card ever unpins the chrome (round 11: the
+              // one of a cut take did in 81 of 464 windows), and idle the
+              // plain one is whole in all of these.
+              expect(seen.stayed, seen.pinned, reason: '$height at ${scale}x');
               if (kind == 'user') {
-                // No taller than the room the most compact plan leaves the
-                // settings: this card never unpins the chrome, and idle it
-                // is whole in all of these.
-                expect(seen.stayed, seen.pinned,
-                    reason: '$height at ${scale}x');
                 expect(seen.idleWhole, isTrue, reason: '$height at ${scale}x');
               }
             }
           }
-          // The sweep went over the outcomes: the plan there was, a smaller
-          // one for the card, and (the tall card) none.
+          // The sweep went over the outcomes: the plan there was, and a
+          // smaller one for the card.
           expect(kept, greaterThan(0));
           expect(smaller, greaterThan(0));
-          if (kind != 'user') expect(stayed, lessThan(pinned));
-          // Most windows keep their chrome pinned with the tall card too.
-          expect(stayed, greaterThan(pinned * 0.7));
+          expect(stayed, pinned);
         });
       }
     }
@@ -651,7 +667,8 @@ void main() {
   // rule all the way.
   group('the screen does not depend on how it got there', () {
     for (final (seed, phone, low, high, scale, kind) in [
-      // Low: the tall card unpins the chrome. High: it stays pinned.
+      // Low: the card takes the last of the settings' room (with its link
+      // on a row of its own it unpinned the chrome). High: room to spare.
       (1, phones[3], 660.0, 844.0, 1.15, kMrFreeCapReason),
       (2, phones[2], 600.0, 667.0, 1.0, kMrFreeCapReason),
       // A smaller plan for the card in both, another one in each.
@@ -736,7 +753,8 @@ void main() {
   // 2: a take the free limit, the space or an error cut said so twice, on its
   // card and in a snackbar. The bar lay over Stop for 5 to 8 s at 2.0x and
   // over the screen at 3.1x ("Floating SnackBar presented off screen"). The
-  // card says it alone, and aloud as it comes.
+  // card says it alone, and aloud as it comes. (Round 11: where the card
+  // comes cut, in windows shorter than this one, a notice above the buttons.)
   group('a take that was cut says so on its card, not in a snackbar', () {
     const takes = [
       (kMrFreeCapReason, kMrFreeCapMessage),

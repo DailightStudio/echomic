@@ -159,6 +159,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   ModalRoute<Object?>? _route;
   // The take that was just saved, offered for sharing until dismissed.
   _SavedTake? _saved;
+  // The line of the saved take's card that says why it ended, and the row of
+  // buttons in the deck: where they are on screen ([_sayIfCut]).
+  final GlobalKey _savedReason = GlobalKey();
+  final GlobalKey _deckButtons = GlobalKey();
   // Short state for the stage header; _hint carries the sentence that says
   // what to do, below it, where it can wrap at any font size.
   String _status = '대기 중';
@@ -269,7 +273,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               }
               // A take cut short by a write error keeps what was written, unless that
               // is a blip (then the file is deleted and there is nothing to share).
-              // Why a take ended is said by its card ([_SavedCard]), aloud too.
+              // Why a take ended is said by its card ([_SavedCard]), aloud too,
+              // and by a notice where the card comes cut ([_sayIfCut]).
               if (!failed || (path != null && durationMs >= _kMinKeptTakeMs)) {
                 saved = _SavedTake(path, durationMs,
                     reason: reason, failure: failed ? reason : null);
@@ -293,6 +298,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               if (rec) _saved = null; // a new take replaces the old card
               if (saved != null) _saved = saved;
             });
+            if (saved != null) _sayIfCut(saved);
           } else if (type == 'route') {
             _routeEvents++;
             _applyRoute(RouteInfo.fromMap(event));
@@ -955,6 +961,75 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         ),
         duration: const Duration(seconds: 5),
       ));
+  }
+
+  /// [take]'s card has come and says why the take ended. Where the chrome is
+  /// not pinned the page shows its bottom, and in a short window that leaves
+  /// the top of the card, the line with it, above the page: a notice says it
+  /// then.
+  ///
+  /// The page is not scrolled to the line. That moves Stop under the thumb as
+  /// the card comes, and a page left there is not the one the same window and
+  /// state draw after a Start, which goes back to the buttons.
+  ///
+  /// The notice lies over the bottom of the screen, where Stop is in such a
+  /// window: it is lifted to just above the row of buttons, and its text is
+  /// capped like the chrome under it (see [_recordingLost]). In a window so
+  /// short that it would reach the pill from there (under 480 dp) there is no
+  /// place for it, and no notice: the line is a scroll away.
+  void _sayIfCut(_SavedTake take) {
+    final why = take.why;
+    if (why == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !identical(_saved, take)) return;
+      final line = _savedReason.currentContext?.findRenderObject();
+      final buttons = _deckButtons.currentContext?.findRenderObject();
+      if (line is! RenderBox || buttons is! RenderBox) return;
+      // The page's: the card is not in the settings' scroll view.
+      final RenderObject? page = RenderAbstractViewport.maybeOf(line);
+      if (page is! RenderBox || !line.hasSize || !page.hasSize) return;
+      final seen = page.localToGlobal(Offset.zero) & page.size;
+      final at = line.localToGlobal(Offset.zero) & line.size;
+      if (at.top >= seen.top && at.bottom <= seen.bottom) return;
+      final media = MediaQuery.of(context);
+      final theme = Theme.of(context);
+      // How tall the bar is: its text as the bar draws it, and the padding.
+      const side = 15.0;
+      const padding = EdgeInsets.symmetric(horizontal: 16, vertical: 14);
+      final text = TextPainter(
+        text: TextSpan(
+            text: why,
+            style: theme.snackBarTheme.contentTextStyle ??
+                theme.textTheme.bodyMedium),
+        textDirection: Directionality.of(context),
+        textScaler: media.textScaler.clamp(maxScaleFactor: kPinnedTextScaleMax),
+      )..layout(
+          maxWidth: max(
+              0,
+              media.size.width -
+                  media.padding.horizontal -
+                  2 * side -
+                  padding.horizontal));
+      final height = text.height + padding.vertical;
+      text.dispose();
+      final bottom = buttons.localToGlobal(Offset.zero).dy - 8;
+      if (bottom - height < seen.top) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(
+          key: const Key('savedCutNotice'),
+          behavior: SnackBarBehavior.floating,
+          // A floating bar's bottom edge is its margin above the safe area.
+          margin: EdgeInsets.fromLTRB(side, 5, side,
+              media.size.height - media.viewPadding.bottom - bottom),
+          padding: padding,
+          content: MediaQuery.withClampedTextScaling(
+            maxScaleFactor: kPinnedTextScaleMax,
+            child: Text(why),
+          ),
+          duration: const Duration(seconds: 6),
+        ));
+    });
   }
 
   Future<void> _toggleRecording() async {
@@ -1662,6 +1737,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               : plan.scaled(_SavedCard(
                                   take: _saved!,
                                   running: _running,
+                                  reasonKey: _savedReason,
                                   onShare: () => _shareRecording(_saved!.path!),
                                   onOpenList: _openRecordings,
                                   onDismiss: () =>
@@ -1689,6 +1765,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                     ))
                                   : null,
                               viewport: liveViewport,
+                              buttonsKey: _deckButtons,
                               running: _running,
                               busy: _busy,
                               recording: _recording,
@@ -2157,6 +2234,7 @@ class _ControlDeck extends StatelessWidget {
   const _ControlDeck({
     this.header,
     required this.viewport,
+    required this.buttonsKey,
     required this.running,
     required this.busy,
     required this.recording,
@@ -2176,6 +2254,9 @@ class _ControlDeck extends StatelessWidget {
   /// The height (dp) the page has during a session: the same number while
   /// idle, or the captions picked by it would change on Start.
   final double viewport;
+
+  /// On the row of the three buttons.
+  final Key buttonsKey;
   final bool running;
   final bool busy;
   final bool recording;
@@ -2365,6 +2446,7 @@ class _ControlDeck extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Row(
+                  key: buttonsKey,
                   children: [
                     for (final control in [
                       _RecordButton(
@@ -3268,6 +3350,18 @@ class _SavedTake {
   /// The stop reason (`user`, `cap`, `mr_free_cap`, ...): says why a take is shorter than the singer sang.
   final String reason;
   final String? failure;
+
+  /// Why the take ended, when it was not the singer who ended it.
+  String? get why => failure == 'no_space'
+      ? '저장 공간이 부족해 중단됐어요'
+      : failure != null
+          ? '오류로 중단됐어요'
+          : switch (reason) {
+              'cap' => '최대 시간에 도달해 저장했어요',
+              kMrFreeCapReason => kMrFreeCapMessage,
+              _kLowSpaceReason => kLowSpaceMessage,
+              _ => null,
+            };
 }
 
 String _clock(int ms) {
@@ -3278,10 +3372,21 @@ String _clock(int ms) {
 /// "녹음 저장됨" with the way on: 공유 first, 목록 once the mic is off, and why
 /// the take ended when the singer did not end it. Replaces the snackbars that
 /// said so: they followed the user across screens and lay over the buttons.
+/// (Where the card comes with that line off the page a notice says it too,
+/// above the buttons: [_HomeScreenState._sayIfCut].)
+///
+/// A take the free limit cut has the way to Premium on the line that says so:
+/// the line is the link, 48 dp tall. A row of its own under it made the card
+/// taller than the settings' floor ([kMinScrollArea]), and the card then
+/// unpinned chrome that the plain card leaves pinned. With the link the card
+/// is [kMinScrollArea] tall at 1.0x (the line on two lines at most, from
+/// 320 dp of width): like the plain one it fits wherever the chrome is pinned
+/// without it.
 class _SavedCard extends StatelessWidget {
   const _SavedCard({
     required this.take,
     required this.running,
+    required this.reasonKey,
     required this.onShare,
     required this.onOpenList,
     required this.onDismiss,
@@ -3290,6 +3395,9 @@ class _SavedCard extends StatelessWidget {
 
   final _SavedTake take;
   final bool running;
+
+  /// On the line under the title: [_HomeScreenState._sayIfCut] looks for it.
+  final Key reasonKey;
   final VoidCallback onShare;
   final VoidCallback onOpenList;
   final VoidCallback onDismiss;
@@ -3300,21 +3408,25 @@ class _SavedCard extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final time = take.durationMs > 0 ? ' · ${_clock(take.durationMs)}' : '';
-    // Why the take ended, when it was not the singer who ended it.
-    final why = take.failure == 'no_space'
-        ? '저장 공간이 부족해 중단됐어요'
-        : take.failure != null
-            ? '오류로 중단됐어요'
-            : switch (take.reason) {
-                'cap' => '최대 시간에 도달해 저장했어요',
-                kMrFreeCapReason => kMrFreeCapMessage,
-                _kLowSpaceReason => kLowSpaceMessage,
-                _ => null,
-              };
+    final why = take.why;
+    final link = take.reason == kMrFreeCapReason && !Premium.entitled;
+    // Read out as the card comes: nothing else says it where the line is on
+    // screen (a snackbar here lies over Stop at large text sizes). Its own
+    // node inside the link, which is read as what it does.
+    final reason = Semantics(
+      key: reasonKey,
+      container: link,
+      liveRegion: why != null,
+      child: Text(why ?? '이 기기에만 저장됐어요',
+          style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+    );
     return Panel(
       key: const Key('savedCard'),
       margin: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-      padding: const EdgeInsets.fromLTRB(16, 4, 4, 8),
+      // The link's row has the bottom padding in it, and 2 dp of the top.
+      padding: link
+          ? const EdgeInsets.fromLTRB(16, 2, 4, 0)
+          : const EdgeInsets.fromLTRB(16, 4, 4, 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -3348,25 +3460,41 @@ class _SavedCard extends StatelessWidget {
               ),
             ],
           ),
-          Padding(
-            padding: const EdgeInsets.only(right: 12),
-            // Read out as the card comes: nothing else says it (a snackbar
-            // here lies over Stop at large text sizes).
-            child: Semantics(
-              liveRegion: why != null,
-              child: Text(why ?? '이 기기에만 저장됐어요',
-                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
-            ),
-          ),
-          if (take.reason == kMrFreeCapReason && !Premium.entitled)
-            TextButton.icon(
-              key: const Key('savedPremiumLink'),
-              onPressed: onPremium,
-              icon:
-                  const Icon(Icons.workspace_premium_outlined, color: kPremium),
-              label: const Text('프리미엄으로 더 길게 녹음하기',
-                  style:
-                      TextStyle(color: kPremium, fontWeight: FontWeight.w700)),
+          if (!link)
+            Padding(padding: const EdgeInsets.only(right: 12), child: reason)
+          else
+            Semantics(
+              container: true,
+              button: true,
+              label: '프리미엄으로 더 길게 녹음하기',
+              child: Material(
+                type: MaterialType.transparency,
+                child: InkWell(
+                  key: const Key('savedPremiumLink'),
+                  onTap: onPremium,
+                  borderRadius: BorderRadius.circular(12),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 48),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(0, 8, 8, 8),
+                      child: Row(
+                        children: [
+                          Expanded(child: reason),
+                          const SizedBox(width: 4),
+                          const ExcludeSemantics(
+                            child: Icon(Icons.workspace_premium_outlined,
+                                color: kPremium, size: 18),
+                          ),
+                          const ExcludeSemantics(
+                            child: Icon(Icons.chevron_right_rounded,
+                                color: kPremium, size: 18),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ),
         ],
       ),

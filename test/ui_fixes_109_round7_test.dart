@@ -501,9 +501,9 @@ void main() {
 
   // D, E, F: the status-bar tap (iOS) on the unpinned page.
   group('a status-bar tap', () {
-    // 375x435: idle is pinned, idle with a take the free limit cut is not
-    // (round 10: its card is taller than the settings' 149 dp. The plain
-    // card is not, and stays pinned).
+    // 375x435: idle is pinned, with a saved take too (round 11: no card is
+    // taller than the settings' 149 dp. The one of a take the free limit cut
+    // was, with its link on a row of its own).
     // 375x400: idle is not pinned.
     void openShort(WidgetTester tester, double height) =>
         window(tester, Size(375, height), 1.0, top: 20, bottom: 0);
@@ -523,20 +523,19 @@ void main() {
 
     // D: the scroll to the top went on to the top of the page it started on
     // after that page was gone, past the end of the one that replaced it.
+    // (The page that replaces it was the one without the card that unpinned
+    // the chrome. Round 11: no card does. The window grows instead.)
     testWidgets('its scroll ends when the chrome is pinned again',
         (tester) async {
-      openShort(tester, 435);
+      openShort(tester, 400);
       await pumpHome(tester);
-      expect(pinned(tester), isTrue);
-      await start(tester);
-      await saveTake(tester, reason: 'mr_free_cap');
-      await stop(tester);
       expect(pinned(tester), isFalse);
       tester.simulateStatusBarTap();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
       expect(position(tester, _page).pixels, greaterThan(0));
-      await dismissSaved(tester);
+      tester.view.physicalSize = const Size(375, 435);
+      await tester.pump();
       expect(pinned(tester), isTrue);
       expect(position(tester, _page).pixels, 0);
       await expectStill(tester, 0);
