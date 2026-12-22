@@ -414,7 +414,7 @@ class SampleIndexPropertyTest {
             val p0 = probe.calls
             val ps0 = probe.seeks
             val at0 = main.at
-            val stays = witness && index.witness == null && index.readToEnd
+            val stays = witness && index.readToEnd
             if (stays && main.at != s.lead + index.size) fail(s, round, "readToEnd, and the extractor is on ${main.at}, the index ends at ${s.lead + index.size}")
             val mainWas = main
             val probeWas = probe
@@ -430,9 +430,10 @@ class SampleIndexPropertyTest {
             if (stays && got >= 0) {
                 probes--  // the seek that put it on the place is not a probe
                 index.witness = main
+                val dropped = wit ?: spare
                 wit = main
                 main = probe
-                probe = spare ?: Fake(s.file, s.map, s.garbage, 0)
+                probe = dropped ?: Fake(s.file, s.map, s.garbage, 0)
                 spare = null
             }
             stats.maxCalls = maxOf(stats.maxCalls, calls)
@@ -588,7 +589,8 @@ class SampleIndexPropertyTest {
      * target (what MrTransport does), over and over. A seek that landed on an unread copy lands there again: what was
      * learned of it is kept, and a shape does not go astray at the same copy again and again (2342 did it 6 times,
      * 682 8 times, before). Played on from the landing, a landing that is not what the frame says is astray at the
-     * first sample that is not what follows the checkpoint.
+     * first sample that is not what follows the checkpoint. With a witness that may be far on, past the end of the
+     * index: the session plays on to it, or to the end of the stream.
      */
     @Test fun aSessionDoesNotGoAstrayAtTheSameCopyAgain() = sessionSweep(witness = false)
 
@@ -602,13 +604,18 @@ class SampleIndexPropertyTest {
         println("session: astray $astrays in ${r.shapesAstray} shapes, most ${r.most} in one, on the right place ${r.wrongAstray}")
         println("session: wrong place, not astray: ${r.silentWrong} resumes in ${silentShapes.size} of $shapes shapes")
         assertTrue("a shape went astray more than once again: ${r.worst}", r.worst.isEmpty())
-        assertTrue("astray $astrays times in $shapes shapes", astrays <= SESSION_ASTRAY_RATE * shapes)
-        assertTrue("wrong place, not astray, in ${silentShapes.size} of $shapes shapes: ${silentShapes.sorted().take(20)}", silentShapes.size <= SESSION_SILENT_RATE * shapes)
+        assertTrue("astray again from the same landing: ${r.repeated.take(10)}", r.repeated.isEmpty())
+        val astrayRate = if (witness) SESSION_WITNESS_ASTRAY_RATE else SESSION_ASTRAY_RATE
+        val silentRate = if (witness) SESSION_WITNESS_SILENT_RATE else SESSION_SILENT_RATE
+        assertEquals("wrong place, not astray, at the end of the stream with a witness there", 0, r.silentWitnessed)
+        assertTrue("astray $astrays times in $shapes shapes", astrays <= astrayRate * shapes)
+        assertTrue("wrong place, not astray, in ${silentShapes.size} of $shapes shapes: ${silentShapes.sorted().take(20)}", silentShapes.size <= silentRate * shapes)
     }
 
     private class SessionResult(
         val astrays: Int, val shapesAstray: Int, val wrongAstray: Int, val shapes: Int, val silentWrong: Int,
-        val silentShapes: Set<Int>, val most: Int, val worst: List<String>,
+        val silentShapes: Set<Int>, val most: Int, val worst: List<String>, val repeated: List<String>,
+        val silentWitnessed: Int,
     )
 
     private fun runSession(seeds: Iterable<Int>, witness: Boolean = false): SessionResult {
@@ -617,9 +624,11 @@ class SampleIndexPropertyTest {
         var wrongAstray = 0
         var shapes = 0
         var silentWrong = 0
+        var silentWitnessed = 0
         val silentShapes = HashSet<Int>()
         var most = 0
         val worst = ArrayList<String>()
+        val repeated = ArrayList<String>()
         for (seed in seeds) {
             val rnd = Random(seed.toLong())
             val s = shapeOf(seed, rnd)
@@ -635,6 +644,7 @@ class SampleIndexPropertyTest {
             val span = s.n.toLong() * au
             var frame = 0L
             var mine = 0
+            val atLanding = HashMap<Int, Int>()  // astrays by the sample the extractor was put on
             for (round in 1..SESSION_ROUNDS) {
                 frame = if (round == 1 || sim.nextInt(3) > 0) (sim.nextDouble() * span).toLong() else minOf(span - 1, frame + sim.nextInt(20 * au))
                 val target = (frame / au).toInt()
@@ -642,20 +652,24 @@ class SampleIndexPropertyTest {
                     spare = wit
                     wit = null
                 }
-                val stays = witness && index.witness == null && index.readToEnd
+                val stays = witness && index.readToEnd
                 val got = index.resume(probe, if (stays) probe else main, frame, rate, -1)
                 if (stays && got >= 0) {
                     index.witness = main
+                    val dropped = wit ?: spare
                     wit = main
                     main = probe
-                    probe = spare ?: Fake(s.file, s.map, s.garbage, 0)
+                    probe = dropped ?: Fake(s.file, s.map, s.garbage, 0)
                     spare = null
                 }
                 var astray = false
                 val rightPlace = got >= 0 && main.at == usedPOf(index) + s.lead
+                val landing = main.at
                 if (got >= 0) {
                     var k = 0
-                    while (k < 300 && main.timeUs() >= 0) {
+                    // With a witness a wrong place shows at the first sample that is not the file's, however far on: play
+                    // on to there, or to the end of the stream.
+                    while ((witness || k < 300) && main.timeUs() >= 0) {
                         index.fed(main.hash(), main.timeUs())
                         main.advance()
                         k++
@@ -668,10 +682,12 @@ class SampleIndexPropertyTest {
                 if (got >= 0 && !rightPlace && !astray) {  // the extractor is not where the index says it is, and nothing shows it
                     silentWrong++
                     silentShapes += seed
+                    if (index.witness != null) silentWitnessed++
                 }
                 if (astray) {
                     mine++
                     astrays++
+                    atLanding.merge(landing, 1, Int::plus)
                     if (rightPlace) {  // the extractor was on the place the frame says, and the index held other samples after it
                         wrongAstray++
                         if (System.getProperty("showWrong") != null) println("wrong astray: seed $seed round $round")
@@ -688,18 +704,22 @@ class SampleIndexPropertyTest {
             if (mine > 0 && System.getProperty("sessionLog") != null) println("SESS $seed $mine")
             most = maxOf(most, mine)
             if (mine > 2) worst += "seed $seed: $mine"
+            for ((landing, k) in atLanding) {
+                if (k > 1) repeated += "seed $seed: $k at sample $landing"
+            }
         }
-        return SessionResult(astrays, shapesAstray, wrongAstray, shapes, silentWrong, silentShapes, most, worst)
+        return SessionResult(astrays, shapesAstray, wrongAstray, shapes, silentWrong, silentShapes, most, worst, repeated, silentWitnessed)
     }
 
     /**
      * The session sim on two shapes that are wrong in place and silent, and still are after the crossing confirmation
-     * (26 resumes): landings on unread copies that no probe tells apart. Not in [SESSION_PINNED] until they are 0.
+     * (26 resumes): landings on unread copies that no probe tells apart. With a witness, played on to the end of the
+     * stream, none is. Not in [SESSION_PINNED] until they are 0 without one.
      */
     @Test fun sessionWrongPlaceSeedsWithAWitness() {
         val r = runSession(listOf(20000, 29168), witness = true)
         println("sessionWrongPlaceSeedsWithAWitness: ${r.silentWrong} resumes in ${r.silentShapes.size} shapes ${r.silentShapes.sorted()}")
-        assertTrue("more than the 15 resumes known: ${r.silentWrong}", r.silentWrong <= 15)
+        assertEquals("resumes on the wrong place, not astray", 0, r.silentWrong)
     }
 
     @Test fun sessionWrongPlaceSeeds() {
@@ -887,6 +907,15 @@ class SampleIndexPropertyTest {
 
         /** Shapes of the session sim with a resume on the wrong place that nothing shows (not astray), as a share of the shapes: 6 of 1807 shapes (56 resumes) at the default 2400 sims when it was written, 83 of 30000 shapes at HEAD. With the crossing confirmation: 8 of 1809 shapes (65 resumes, the same in three runs: the sim is seeded) at the default, so 9 is allowed and 1 shape is the margin; 93 of 22461 shapes (759 resumes) at 30000 sims, where 7A alone adds 8 to 10 shapes (7B: 81) and the root skip and the extrapolation of the seek 2 each. */
         const val SESSION_SILENT_RATE = 0.005
+
+        /**
+         * The two rates with a witness, the sim playing on to astray or the end of the stream: 35 astrays and no silent
+         * shape in 1809 at the default 2400 sims; 412 and 419 astrays, 2 silent shapes each, in 22461 and 22575 (sims
+         * 1-30000 and 30001-60000). The silent ones have no witness (no resume found a place while the extractor was at
+         * the end of the index) and end the stream hundreds of samples early, which MrTransport redoes from 0.
+         */
+        const val SESSION_WITNESS_ASTRAY_RATE = 0.022
+        const val SESSION_WITNESS_SILENT_RATE = 0.0002
 
         /** Of the two classes of [exemptWhy]: 2 of their 17 closeness checks (of 665 asked) at the time it was written, 1 of each. */
         const val EXEMPT_CEILING = 3

@@ -55,7 +55,7 @@ class SampleIndexFixes6Test {
         }
 
         fun resume(frame: Long, from: Long = -1): Long {
-            val stays = index.witness == null && index.readToEnd
+            val stays = index.readToEnd
             val got = index.resume(probe, if (stays) probe else main, frame, rate, from)
             if (stays && got >= 0) {
                 index.witness = main

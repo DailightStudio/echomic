@@ -32,7 +32,8 @@ class SampleIndexFixes7Test {
         override fun timeUs(): Long = if (at >= file.size) -1L else basisUs + (at - basisAt) * au * 1_000_000L / rate
         override fun hash(): Int {
             check(!failHash) { "hash" }
-            return hashOf(file[at])
+            // At the end there are no bytes to read, and what PcmDecoder's cursor gives is the hash of none.
+            return if (at < file.size) hashOf(file[at]) else SampleIndex.hashOf(ByteBuffer.allocate(0), 0)
         }
         override fun advance() {
             check(!failAdvance) { "advance" }
@@ -44,7 +45,11 @@ class SampleIndexFixes7Test {
 
     /** What a [PcmDecoder] does with its [Checkpoints], on a file whose samples are the numbers in [file]. */
     private inner class Decoder(val file: IntArray, map: (Long) -> Long) {
-        val cp = Checkpoints(Cursor(file, map)) { Cursor(file, map) }
+        var opened = 0  // extractors opened beside the decoder's own
+        val cp = Checkpoints(Cursor(file, map)) {
+            opened++
+            Cursor(file, map)
+        }
         val main get() = cp.main as Cursor
         val index get() = field(cp, "index") as SampleIndex
 
@@ -195,9 +200,13 @@ class SampleIndexFixes7Test {
         return d to witness
     }
 
-    private fun assertAstrayWithNoBar(d: Decoder, size: Int) {
+    // [usedT]: the seek time of the anchor the extractor was put on, before it went astray.
+    private fun assertAstrayWithNoBar(d: Decoder, size: Int, usedT: Long) {
         assertTrue("astray", d.cp.astray)
+        repeat(10) { d.feed() }  // where the extractor is is not known any more: none of this is appended
         assertEquals("index size", size, d.index.size)
+        val anchors = (field(d.index, "aT") as LongArray).take(field(d.index, "aN") as Int)
+        assertFalse("the anchor it was put on is not used again", usedT in anchors)
         assertEquals("the witness is dropped", null, d.index.witness)
         assertEquals("nothing says it was a copy", 0, field(d.index, "xN"))
         val hashes = field(d.index, "hashes") as IntArray
@@ -211,14 +220,50 @@ class SampleIndexFixes7Test {
     @Test fun aWitnessThatFailsAtTheCompareMakesTheExtractorAstray() {
         val (d, witness) = onTheCopy(5_500)
         witness.failHash = true
+        val usedT = field(d.index, "usedT") as Long
         d.feed()  // not the file's sample
-        assertAstrayWithNoBar(d, 5_500)
+        assertAstrayWithNoBar(d, 5_500, usedT)
     }
 
     @Test fun aWitnessThatFailsToAdvanceMakesTheExtractorAstray() {
         val (d, witness) = onTheCopy(5_499)
         witness.failAdvance = true
+        val usedT = field(d.index, "usedT") as Long
         d.feed()  // the file's sample: equal and appended, and then the witness cannot follow
-        assertAstrayWithNoBar(d, 5_500)
+        assertAstrayWithNoBar(d, 5_500, usedT)
+    }
+
+    // The witness is dropped, and the redo from 0 reads to the end of the index: that extractor stays there and the
+    // dropped one is the next probe. No fourth extractor is opened.
+    @Test fun aDroppedWitnessIsTheNextProbeAndNoFourthExtractorIsOpened() {
+        val n = 8_000
+        val d = Decoder(IntArray(n) { music(it) }) { us -> us * n / secondsOf(n) }
+        d.fromStartTo(5_000)
+        assertTrue("first", d.cp.resume(3_600L * au, rate, -1) >= 0)
+        val witness = d.index.witness as Cursor
+        assertTrue("second", d.cp.resume(2_000L * au, rate, -1) >= 0)
+        assertEquals("the decoder's, the witness and the probe", 2, d.opened)
+        witness.failHash = true
+        while (!d.cp.astray) d.feed()
+        assertEquals(null, d.index.witness)
+        witness.failHash = false
+        d.fromStartTo(d.index.size)
+        assertTrue("after the redo", d.cp.resume(3_600L * au, rate, -1) >= 0)
+        assertTrue("with the dropped one as the probe", d.cp.resume(2_000L * au, rate, -1) >= 0)
+        assertEquals("opened", 2, d.opened)
+    }
+
+    // The witness is at the end of the file: a sample the placed extractor still has is not the file's, even one with
+    // no bytes, which hashes as the witness's read at the end does.
+    @Test fun aSamplePastWhereTheFileEndsIsNotAppended() {
+        val n = 5_000
+        val d = Decoder(IntArray(n) { music(it) }) { us -> us * n / secondsOf(n) }
+        d.fromStartTo(n)
+        assertTrue("found", d.cp.resume(3_600L * au, rate, -1) >= 0)
+        while (d.main.timeUs() >= 0) d.feed()
+        assertFalse("to the end of the file", d.cp.astray)
+        d.cp.fed(ByteBuffer.allocate(0), 0, secondsOf(n))
+        assertTrue("astray", d.cp.astray)
+        assertEquals("index size", n, d.index.size)
     }
 }

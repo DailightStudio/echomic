@@ -1059,8 +1059,8 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
  *
  * [main]: the decoder's own extractor at the start; after a [resume] that found a place it may be the one that was the
  * probe (see [SampleIndex.witness]: the one that read in order to the end of the index stays there). [openProbe]:
- * opens the second one, at the first [resume] that has an index, and a new one after each rotation. Three extractors
- * at most: the decoder's, the witness, the probe.
+ * opens the second one, at the first [resume] that has an index, and a third after the first rotation: from then on the
+ * one that stayed before is the next probe. Three extractors at most: the decoder's, the witness, the probe.
  */
 internal class Checkpoints(main: SampleCursor, private val openProbe: () -> SampleCursor) {
     /** The cursor of the extractor the decoder reads: after a [resume] that found a place it may be the one that was the probe. */
@@ -1108,14 +1108,14 @@ internal class Checkpoints(main: SampleCursor, private val openProbe: () -> Samp
         }
         // The decoder's extractor read in order to the end of the index: it stays there, and what is appended after
         // this resume is compared with what it reads. The probe is put on the place and is the decoder's from now on.
-        val stays = ix.witness == null && ix.readToEnd
+        val stays = ix.readToEnd
         val at = try {
             ix.resume(p, if (stays) p else main, frame, rate, from)
         } catch (e: Exception) {
             SampleIndex.LOST  // the extractor that was to be put on the place failed on the way
         }
         if (stays && at >= 0) {
-            val dropped = witness  // one the index dropped: the next probe (three extractors at most)
+            val dropped = witness  // the one that stayed before, if any: the next probe (three extractors at most)
             ix.witness = main
             witness = main
             main = p
