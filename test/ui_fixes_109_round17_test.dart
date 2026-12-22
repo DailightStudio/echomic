@@ -18,6 +18,8 @@ const _audio = MethodChannel('com.dailightstudio.echomic/audio');
 const _events = EventChannel('com.dailightstudio.echomic/events');
 const _peaks = MethodChannel('com.dailightstudio.echomic/peaks');
 const _import = MethodChannel('com.dailightstudio.echomic/mr_import');
+// share_plus: a share that went through (no notice comes of it).
+const _share = MethodChannel('dev.fluttercommunity.plus/share');
 const _importEvents =
     EventChannel('com.dailightstudio.echomic/mr_import_events');
 const _permissions = MethodChannel('flutter.baseflow.com/permissions/methods');
@@ -45,6 +47,7 @@ void main() {
   // Holds back the engine's answer to Start until completed.
   Completer<void>? startGate;
   final audioCalls = <String>[];
+  var shares = 0;
   Future<void> Function()? onStop;
   // What was announced to the screen reader (SemanticsService).
   final said = <String>[];
@@ -62,6 +65,7 @@ void main() {
     adsGate = null;
     startGate = null;
     audioCalls.clear();
+    shares = 0;
     onStop = null;
     said.clear();
     recordClock = () => mono;
@@ -99,6 +103,10 @@ void main() {
       if (call.method == 'requestPermissions') {
         return {for (final id in call.arguments as List) id: 1};
       }
+      return null;
+    });
+    messenger.setMockMethodCallHandler(_share, (call) async {
+      if (call.method == 'share') shares++;
       return null;
     });
     messenger.setMockMessageHandler(_wakelock,
@@ -155,6 +163,7 @@ void main() {
     for (final channel in [_audio, _import, _peaks, _permissions, ump, ads]) {
       messenger.setMockMethodCallHandler(channel, null);
     }
+    messenger.setMockMethodCallHandler(_share, null);
     messenger.setMockMessageHandler(_wakelock, null);
     messenger.setMockDecodedMessageHandler<dynamic>(
         SystemChannels.accessibility, null);
@@ -381,7 +390,8 @@ void main() {
         await tester.pump(const Duration(milliseconds: 10));
         if (whenEnd == 'afterReply') await emit(tester, end);
         await shown(tester);
-        expect(buttons(tester), at, reason: 'buttons moved after a tap on Stop');
+        expect(buttons(tester), at,
+            reason: 'buttons moved after a tap on Stop');
         // The take's end that never came does not hold the captions for good.
         await tester.pump(const Duration(seconds: 12));
         caught(tester);
@@ -399,8 +409,11 @@ void main() {
     await tester.pump(const Duration(seconds: 3));
     await emit(tester, blipEnd());
     await shown(tester);
-    // Round 18: no clock decides whose the end is; the Stop tap owns it
-    // however late it comes, and the hold waits for a moment that is no tap.
+    // The Stop tap owns its take's end however late the reply is (round 18),
+    // and up to 4 s ([_kStopEndBound], round 19) after it: this end, 3 s after
+    // the reply, is still the tap's, and the hold waits for a moment that is
+    // no tap. An end that never comes stops owning anything after those 4 s
+    // (round 19, L3).
     expect(captions(tester), isNot(reference(1.0, 350)));
     await tester.pump(const Duration(seconds: 12));
     caught(tester);
@@ -523,7 +536,8 @@ void main() {
   // The sweep of round 16, with every Stop and Start a tap of the real button
   // and the end of a take that Stop ends sent after the stop has replied.
   for (final second in ['user', 'cut', 'blip']) {
-    testWidgets('sweep (taps): the take buttons never move, second take $second',
+    testWidgets(
+        'sweep (taps): the take buttons never move, second take $second',
         (tester) async {
       final moves = <String>[];
       var most = 0.0;
@@ -557,7 +571,20 @@ void main() {
               if (find.byKey(card).evaluate().isEmpty) return;
               final d = await moved(tester, () async {
                 final share = cardButton(Icons.ios_share_rounded);
-                if (share.evaluate().isNotEmpty) press(tester, share);
+                if (share.evaluate().isNotEmpty) {
+                  final before = shares;
+                  press(tester, share);
+                  // The share reads its file before it reaches the platform:
+                  // some turns of the real event loop, more under load. Its
+                  // failure notice used to come over a later tap; it goes
+                  // through now, and the sweep waits for it to arrive.
+                  for (var i = 0; i < 200 && shares == before; i++) {
+                    await settle(tester);
+                  }
+                  expect(shares, before + 1,
+                      reason: 'the share reached the platform');
+                  await settle(tester);
+                }
                 await shown(tester);
                 if (cardButton(Icons.queue_music_rounded)
                     .evaluate()
@@ -597,12 +624,18 @@ void main() {
               await emit(tester, end);
             }
 
-            /// Notices queue (a failed share has one): wait them all out.
+            /// Notices queue (a failed share has one): wait them all out, and
+            /// any route (the list) that is still on its way off.
             Future<void> noSnackBar() async {
               for (var i = 0; i < 20; i++) {
                 await tester.pump(const Duration(seconds: 2));
                 await frames(tester);
-                if (find.byType(SnackBar).evaluate().isEmpty) return;
+                if (find.byType(SnackBar).evaluate().isEmpty &&
+                    !tester
+                        .state<NavigatorState>(find.byType(Navigator).first)
+                        .canPop()) {
+                  return;
+                }
               }
               fail('notices never went');
             }
@@ -668,7 +701,8 @@ void main() {
         }
       }
       // ignore: avoid_print
-      print('second=$second: rows=$rows taps=$taps skipped=$skipped max move=$most\n'
+      print(
+          'second=$second: rows=$rows taps=$taps skipped=$skipped max move=$most\n'
           '${moves.take(40).join('\n')}');
       expect(rows, greaterThan(10));
       expect(moves, isEmpty);
