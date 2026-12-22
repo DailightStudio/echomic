@@ -4,6 +4,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Random
 import java.util.TreeMap
+import java.util.TreeSet
 
 /**
  * [SampleIndex.resume] against a brute-force oracle (.agent_handoff/waveform_search_redesign.md, step 3).
@@ -130,7 +131,7 @@ class SampleIndexPropertyTest {
             "silences=${silences.joinToString { "${it[0]}+${it[1]}" }} copies=${copies.joinToString { "${it[0]}->${it[1]}+${it[2]}" }}"
     }
 
-    private fun shapeOf(seed: Int, rnd: Random): Shape {
+    private fun shapeOf(seed: Int, rnd: Random, longCopy: Boolean = false): Shape {
         val n = 2000 + rnd.nextInt(10_001)
         val lead = rnd.nextInt(4)
         val read = SampleIndex.RUN + 1 + rnd.nextInt(n - SampleIndex.RUN)
@@ -173,6 +174,20 @@ class SampleIndexPropertyTest {
                     }
                     at += len + tail.nextInt(60)
                 }
+            }
+        }
+        // Fixes 5, item 1: a copy of 600 to 3000 samples, longer than what the index counts on (COPY_REACH, 600; the
+        // copies above are 500 at most). In one of two the stretch ends about where the read part does, and the copy
+        // is past it (a landing on the copy, read on past the end of the index, is the case the reach is a bet on).
+        // Drawn apart from [rnd] and [tail]: the rest of the shape is what it would be.
+        if (longCopy) {
+            val lc = Random(seed * 15485863L + 3)
+            val len = LONG_COPY_MIN + lc.nextInt(2400)
+            if (n >= 2 * len + 100) {
+                val src = if (lc.nextBoolean()) lc.nextInt(n - 2 * len + 1) else maxOf(0, minOf(n - 2 * len, read - len - 30 + lc.nextInt(100)))
+                val dst = src + len + lc.nextInt(n - src - 2 * len + 1)
+                for (i in 0 until len) file[dst + i] = file[src + i]
+                copies += intArrayOf(src, dst, len)
             }
         }
         val percent = 50 + rnd.nextInt(151)
@@ -330,9 +345,10 @@ class SampleIndexPropertyTest {
         failures += "$s, resume $round: $what"
     }
 
-    private fun runShape(seed: Int) {
+    private fun runShape(seed: Int, longCopy: Boolean = false) {
         val rnd = Random(seed.toLong())
-        val s = shapeOf(seed, rnd)
+        val s = shapeOf(seed, rnd, longCopy)
+
         for (c in s.classes) stats.shapes.merge(c, 1, Int::plus)
         val index = SampleIndex(lead = s.lead)
         var idx = s.file.copyOfRange(s.lead, s.read)
@@ -504,7 +520,8 @@ class SampleIndexPropertyTest {
             // The decoder plays on from the checkpoint, and the index grows by what it reads (the next resume is asked
             // of that index): past the end of it, and in a shape with a copy, what follows a copy is appended too.
             if (found && !index.astray && play.nextInt(3) > 0) {
-                var k = play.nextInt(1500)
+                var k = play.nextInt(if (longCopy) 4000 else 1500)  // the long shapes also play on for minutes: the samples that follow are what a later resume meets
+
                 while (k-- > 0 && main.timeUs() >= 0 && !index.astray) {
                     index.fed(main.hash(), main.timeUs())
                     main.advance()
@@ -712,8 +729,40 @@ class SampleIndexPropertyTest {
         assertTrue("the run is only worth something if it asked: ${stats.searched} searched", stats.searched >= 2000)
     }
 
+    /**
+     * Fixes 5, item 1 (held back). Taking what an extractor appends after a resume for the file's once it has matched
+     * [SampleIndex]'s COPY_REACH samples of the index assumes that copies are shorter than that. This asks the question of
+     * shapes with a copy of 600 to 3000 samples: soundness of every resume, as of the others. The shapes that fail are
+     * [KNOWN_UNSOUND_LONG] (of the first 15000 shapes, `-DlongSeeds=15000`); one more is a regression. With the change of item 1
+     * it is 12519 and 12622 (see the handoff).
+     */
+    @Test fun searchWithCopiesLongerThanTheCopyReach() {
+        var shapes = 0
+        val seeds = TreeSet<Int>()
+        for (seed in LONG_FROM..LONG_SEEDS) {
+            failures.clear()
+            runShape(seed, longCopy = true)
+            shapes++
+            if (failures.isNotEmpty()) seeds += seed
+            if (failures.isNotEmpty() && System.getProperty("listAll") != null) for (f in failures) println("LONGFAIL $f")
+        }
+        println("long copies: $shapes shapes, ${seeds.size} unsound: $seeds")
+        val other = seeds.filter { it !in KNOWN_UNSOUND_LONG }
+        assertTrue("soundness failures with a long copy, not known: $other", other.isEmpty())
+    }
+
     private companion object {
         val SEEDS = Integer.getInteger("seeds", 1500)
+        val LONG_FROM = Integer.getInteger("longFrom", 1)
+        val LONG_SEEDS = Integer.getInteger("longSeeds", 1500)
+        const val LONG_COPY_MIN = 600
+
+        /** The shapes of [searchWithCopiesLongerThanTheCopyReach] that are unsound at the time it was written: see the test. */
+        val KNOWN_UNSOUND_LONG = listOf(
+            884, 1008, 1017, 1052, 1194, 1647, 1748, 1947, 2674, 2885, 3894, 4079, 4806, 4924, 7029,
+            7218, 9225, 9753, 10719, 11014, 11816, 12172, 12200, 12576, 13240, 13369, 13597, 14528, 14919,
+        )
+
         val SEED_FROM = Integer.getInteger("seedFrom", 1)
         const val SESSION_ROUNDS = 20
 
@@ -761,9 +810,9 @@ class SampleIndexPropertyTest {
         /** Of the two classes of [exemptWhy]: 2 of their 17 closeness checks (of 665 asked) at the time it was written, 1 of each. */
         const val EXEMPT_CEILING = 3
 
-        const val PROVISIONAL = "the nearest checkpoint is in what was appended after a checkpoint near the end of the index (provisional)"
+        const val PROVISIONAL = "the nearest checkpoint is in what was appended after a resume (provisional: no crossing confirmation or read from 0 has been over it)"
 
-        /** Of the closeness checks asked, the count the search may fail because the nearest checkpoint is provisional, of 1500 shapes: 21 with the crossing confirmation (38 before it, with the 32-sample reach), plus 2. An absolute count, so that every unchecked append taken for provisional (6.5% of the asked) fails it. */
+        /** Of the closeness checks asked, the count the search may fail because the nearest checkpoint is provisional, of 1500 shapes: 21 with the crossing confirmation (38 before it), plus 2. An absolute count, so that every unchecked append taken for provisional (6.5% of the asked) fails it. */
         const val PROVISIONAL_CEILING = 23
 
         /** Resumes that left the extractor on an unread copy of the checkpoint, of 1500 shapes: 31 at the time it was written. */

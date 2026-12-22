@@ -74,11 +74,11 @@ internal interface SampleCursor {
  * find checkpoints in the appended samples (a few unsound shapes in 60000 remain, pinned in the tests). The next
  * [resume] that needs them makes a crossing confirmation ([cross]): one seek, aimed at the original a little before the
  * first provisional sample, that reads on across it and compares the bytes with the index. A match confirms them; a
- * mismatch or a landing that cannot be in the original drops them ([rejectRoot]). The anchor the appending resume was
- * put on (the root) is not used while they are unconfirmed: it may be the copy. A seek that is put on the right place
- * and meets the provisional samples is astray too (the index is what is wrong there): they are dropped, and the place
- * is not remembered as a copy. The anchors are looked at again when the index grows, but only for the runs that end in
- * the new samples ([refresh]).
+ * mismatch or a landing that cannot be in the original drops them ([rejectRoot]), and the extractor is astray. The
+ * anchor the appending resume was put on (the root) is not used while they are unconfirmed: it may be the copy. A seek
+ * that is put on the right place and meets the provisional samples is astray too (the index is what is wrong there):
+ * they are dropped, and the place is not remembered as a copy. The anchors are looked at again when the index grows,
+ * but only for the runs that end in the new samples ([refresh]).
  *
  * Belongs to one open decoder (so to the loaded source). [cap] bounds the memory: 12 bytes a sample. [lead]:
  * samples of the file the decoder had fed before the index was there; they are not in it.
@@ -126,7 +126,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     private var sInMin = -1
     private var sInMax = -1
     private var wMax = INF  // by [settle], when a landing said nothing: the last place it may be on that is in the index
-    private var wMin = -1  // and the first
 
     /**
      * After [resume]: a sample that followed was not the one that follows that place in the read from the start.
@@ -377,11 +376,17 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
 
     /** The samples from [provFrom] on were appended from a copy: they go, with the anchors, and the copy is remembered. */
     private fun rejectRoot() {
-        copied(minOf(rootP, maxOf(0, provFrom - COPY_REACH)), provFrom - RUN)
+        // Not from the root: a root far below was matched sample by sample, and nothing says that stretch was a copy.
+        copied(maxOf(0, provFrom - COPY_REACH), provFrom - RUN)
         size = provFrom
         aN = 0
         if (softSize > size) softSize = size
-        if (next > size) next = -1
+        // The extractor was on a copy as far as this tells: what it reads on is not the file at the place it is taken
+        // for, and it appends nothing (from the same root again) until a read from 0.
+        next = -1
+        astray = true
+        usedT = -1
+        usedP = -1
         provFrom = INF
         rootT = -1
         rootP = -1
@@ -497,7 +502,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         val uH = IntArray(PROBES_MAX * (RUN + 1))
         val uLen = IntArray(PROBES_MAX)
         val uMax = IntArray(PROBES_MAX)  // wMax of each
-        val uMin = IntArray(PROBES_MAX)  // wMin of each
         var uN = 0
         val h = IntArray(RUN + 1)
         val xAim = times[g] - GOOD_US / 2
@@ -569,16 +573,11 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                 var bj = 0
                 if (mode == 1) bj = k - 2
                 if (mode == 2) for (j in 1 until k - 1) if (pts[j + 1] - pts[j] > pts[bj + 1] - pts[bj]) bj = j
-                if (mode == 3) {
-                    var hiT = -1L
-                    for (j in 0 until uN) if (uT[j] > tA && uT[j] < tB && uMin[j] in 0..g && uMax[j] > g && uT[j] > hiT) hiT = uT[j]
-                    for (j in 0 until k - 1) if (pts[j] == hiT) bj = j
-                }
                 return pts[bj] + (pts[bj + 1] - pts[bj]) / 2
             }
 
             // Where the seek has to go for the sample to be at xAim: from the slope of the last anchors.
-            var t = if (lastR == R_UNKNOWN) gap(gapMode(uT, uMin, uMax, uN, tA, tB, g, unkRun)) else -1L
+            var t = if (lastR == R_UNKNOWN) gap(gapMode(uT, uMax, uN, tA, tB, g, unkRun)) else -1L
             if (t < 0 || used(t, uT, uN)) {
                 val bPast = iB >= 0 && aLo[iB] >= size
                 if (iB < 0 || bPast) {
@@ -596,7 +595,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                 if (iB >= 0 && stall >= 1) t = tA + w / 2
                 if (iB >= 0) t = t.coerceIn(tA + 1, tB - 1)
                 // The same seek time as one that said nothing: a gap instead.
-                val first = gapMode(uT, uMin, uMax, uN, tA, tB, g, unkRun)
+                val first = gapMode(uT, uMax, uN, tA, tB, g, unkRun)
                 for (k in 0..2) if (t <= tA || used(t, uT, uN)) t = gap((first + k) % 3)
             }
             if (iB >= 0) t = t.coerceIn(tA + 1, tB - 1)
@@ -626,7 +625,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             if (lastR == R_UNKNOWN) {
                 uT[uN] = t
                 uLen[uN] = n
-                uMin[uN] = wMin
                 uMax[uN] = wMax
                 System.arraycopy(h, 0, uH, uN * (RUN + 1), n)
                 uN++
@@ -645,12 +643,10 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                         uN--
                         uT[j] = uT[uN]
                         uLen[j] = uLen[uN]
-                        uMin[j] = uMin[uN]
                         uMax[j] = uMax[uN]
                         System.arraycopy(uH, uN * (RUN + 1), uH, j * (RUN + 1), RUN + 1)
                         again = true
                     } else {
-                        uMin[j] = wMin
                         uMax[j] = wMax
                         j++
                     }
@@ -664,10 +660,9 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
      * Which gap to look in after a probe said nothing: 0 on A, 1 on B, 2 the largest. Where the first that said
      * nothing may be on a silence that goes past [g], the checkpoints are before it; where the last is on one that
      * ends before [g], they are after it. Where it is on both sides of [g] (the candidates are before it and after it),
-     * the gap on A is tried first and the largest after four probes in a row that said nothing. Else (and when that
-     * has not led anywhere) they take turns.
+     * the gap on A is tried first. After more than four probes in a row that said nothing, the three take turns.
      */
-    private fun gapMode(uT: LongArray, uMin: IntArray, uMax: IntArray, uN: Int, tA: Long, tB: Long, g: Int, run: Int): Int {
+    private fun gapMode(uT: LongArray, uMax: IntArray, uN: Int, tA: Long, tB: Long, g: Int, run: Int): Int {
         if (run > 4) return (run + 2) % 3
         var lo = -1
         var hi = -1
@@ -677,7 +672,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             if (hi < 0 || uT[j] > uT[hi]) hi = j
         }
         return when {
-            lo >= 0 && uMax[lo] > g && uMin[lo] in 0..g && run == 4 -> 2
             lo < 0 || uMax[lo] > g -> 0
             uMax[hi] <= g -> 1
             else -> 2
@@ -729,7 +723,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
      */
     private fun settle(t: Long, h: IntArray, n: Int, g: Int): Int {
         wMax = INF
-        wMin = -1
         for (s in 0..1) {
             if (n < s + RUN) break
             val p = strongAt(h, s)
@@ -768,7 +761,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             !inf && sInMax <= g -> put(t, sInMin, sInMax, 0, false)
             else -> {
                 wMax = sInMax
-                wMin = sInMin
                 return R_UNKNOWN
             }
         }
