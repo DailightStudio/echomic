@@ -120,21 +120,32 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
      * decoder is to hand out first: at or before [frame], [WARM_US] after that sample (the codec restarts cold:
      * an MP3 frame leans on the ones before it).
      *
+     * A window in which the probe finds nothing (silence all over it, a loop) is followed by the one before it, up
+     * to [WINDOWS] of them: the drop is 4 s longer for each, rather than a read from the start.
+     *
      * [from]: the frame the decoder is on, -1 when that is not known. A checkpoint that may be behind a decoder
      * that is itself before the target is none.
      *
      * [NOT_KNOWN]: no such place was found, [main] was not moved. Only [probe] is, until the place is known.
-     * [LOST]: [main] was moved and is not on the sample [probe] found.
+     * [LOST]: [main] was moved and is not on the sample [probe] found. Only an extractor that disagrees with the
+     * one that was probed gets there (the same seek, the same file), so there is no retry: the caller starts from
+     * 0, which no seek map gets wrong, for a target ahead of the decoder too.
      */
     fun resume(probe: SampleCursor, main: SampleCursor, frame: Long, rate: Int, from: Long = -1): Long {
         if (size < RUN) return NOT_KNOWN
-        val top = minOf(frame * 1_000_000L / rate - WARM_US, times[size - RUN])
-        val low = top - WINDOW_US
-        if (low <= 0 || (from in 0..frame && low < from * 1_000_000L / rate)) return NOT_KNOWN
-        val x = try {
-            search(probe, low, top)
-        } catch (e: Exception) {
-            -1L  // a probe that fails found nothing, and nothing was moved
+        var top = minOf(frame * 1_000_000L / rate - WARM_US, times[size - RUN])
+        var x = -1L
+        for (w in 0 until WINDOWS) {
+            val low = top - WINDOW_US
+            if (low <= 0 || (from in 0..frame && low < from * 1_000_000L / rate)) return NOT_KNOWN
+            x = try {
+                search(probe, low, top)
+            } catch (e: Exception) {
+                return NOT_KNOWN  // a probe that fails found nothing, and nothing was moved
+            }
+            if (x >= 0) break
+            // The window says nothing (silence or a loop covers it): one that ends before it, and a longer drop.
+            top = low
         }
         if (x < 0) return NOT_KNOWN
         val j = found
@@ -195,9 +206,10 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     }
 
     /**
-     * Reads [RUN] samples at the cursor. Where that run is in the index, when it is there exactly once and no two
-     * of its samples are alike. [UNREAD]: the file ends here, or the run is not in the index. [AMBIGUOUS]: two of
-     * its samples are alike, or it is there more than once: it says nothing about where it is.
+     * Reads [RUN] samples at the cursor and looks for that run in the index, always: a run of samples that are
+     * alike (silence) is unread when the index does not hold it, as any other. [UNREAD]: the file ends here, or the
+     * run is not in the index. [AMBIGUOUS]: the run is there more than once, or two of its samples are alike and it
+     * is there: it says nothing about where it is. Otherwise the place it is at.
      */
     private fun locate(cursor: SampleCursor): Int {
         var alike = false
@@ -208,7 +220,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             run[k] = h
             cursor.advance()
         }
-        if (alike) return AMBIGUOUS
         var at = UNREAD
         for (i in 0..size - RUN) {
             var k = 0
@@ -218,7 +229,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                 at = i
             }
         }
-        return at
+        return if (alike && at >= 0) AMBIGUOUS else at
     }
 
     companion object {
@@ -237,6 +248,9 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         const val WINDOW_US = 4_000_000L
         const val WARM_US = 300_000L
 
+        /** Windows tried for one target, each ending where the one before it began. */
+        const val WINDOWS = 3
+
         /** From a probe that told nothing to the next one. */
         private const val STEP_US = 250_000L
 
@@ -254,5 +268,62 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             for (i in 0 until n) h = (h xor (buf.get(i).toInt() and 0xFF)) * 16777619
             return h
         }
+    }
+}
+
+/**
+ * What a decoder keeps for a seek by decoding, and nothing until [keep] is called: no index (12 bytes and a hash of
+ * every input byte per sample), no second extractor. [PcmDecoder] holds one and only forwards to it, so what it
+ * does when it is not asked is what this class does (the JVM cannot build a [PcmDecoder], `MediaExtractor` is
+ * not there; this can be built, and is, in SampleIndexTest).
+ *
+ * [main]: the decoder's own extractor. [openProbe]: opens the second one, at the first [resume] that has an index.
+ */
+internal class Checkpoints(private val main: SampleCursor, private val openProbe: () -> SampleCursor) {
+    private var index: SampleIndex? = null
+    private var probe: SampleCursor? = null
+    private var fedFromStart = 0  // samples fed since the first of the file; -1 after a seek to anywhere else
+
+    val keeping: Boolean get() = index != null
+    val probing: Boolean get() = probe != null
+    val astray: Boolean get() = index?.astray == true
+
+    /** From the sample the extractor is on: the ones the codec had before are not in the index ([lead]). */
+    fun keep() {
+        if (index == null && fedFromStart >= 0) index = SampleIndex(lead = fedFromStart)
+    }
+
+    /**
+     * The first [n] bytes of [buf] go to the codec as the sample at [timeUs] (the extractor's). Returns the time to
+     * give the codec: that of the read from the start where there is an index, [timeUs] where there is none.
+     */
+    fun fed(buf: java.nio.ByteBuffer, n: Int, timeUs: Long): Long {
+        val ix = index
+        val t = if (ix == null) timeUs else ix.fed(SampleIndex.hashOf(buf, n), timeUs)
+        if (fedFromStart >= 0) fedFromStart++
+        return t
+    }
+
+    /** The extractor was moved by a seek to [us]. */
+    fun seeked(us: Long) {
+        fedFromStart = if (us == 0L) 0 else -1
+        if (us == 0L) index?.atStart() else index?.lost()
+    }
+
+    /** [SampleIndex.resume]; [SampleIndex.NOT_KNOWN] with nothing moved when there is no index or no second extractor. */
+    fun resume(frame: Long, rate: Int, from: Long): Long {
+        val ix = index ?: return SampleIndex.NOT_KNOWN
+        val p = probe ?: try {
+            openProbe().also { probe = it }
+        } catch (e: Exception) {
+            return SampleIndex.NOT_KNOWN
+        }
+        val at = try {
+            ix.resume(p, main, frame, rate, from)
+        } catch (e: Exception) {
+            SampleIndex.LOST  // the decoder's own extractor failed on the way to the place
+        }
+        if (at >= 0) fedFromStart = -1
+        return at
     }
 }

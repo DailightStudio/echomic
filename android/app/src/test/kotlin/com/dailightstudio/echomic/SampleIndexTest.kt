@@ -3,6 +3,7 @@ package com.dailightstudio.echomic
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import java.nio.ByteBuffer
 import org.junit.Test
 
 /** The checkpoints of a seek by decoding, against extractors whose seek does not land where it says. */
@@ -172,6 +173,62 @@ class SampleIndexTest {
         }
     }
 
+    // Round 9, item 1. The index ends at 261 s, 52 s of silence follow, and the container is 14 % short: the first
+    // probe for a target just past the end lands in the silence. That is a run of samples that are alike, which was
+    // answered "says nothing about where it is" before the index was looked at; the index does not hold it, and
+    // that is the answer: past what was read, earlier.
+    @Test fun silenceThatWasNotReadIsUnreadAndNotAmbiguous() {
+        val count = 29_974  // 783 s
+        val readTo = 10_000  // 261 s
+        val silent = readTo until readTo + 1_990  // 52 s
+        val c = Cursor(count, linear(secondsOf(count) * 86 / 100, count), { i -> if (i in silent) 7 else i * -1640531527 })
+        val index = SampleIndex()
+        c.feed(index, readTo)
+        assertOnTheFrameItSays(c, index.resume(c.probe, c, 60L * rate, rate), 60L * rate)
+        val got = index.resume(c.probe, c, 264L * rate, rate)
+        assertTrue("$got", got >= 0)
+        assertEquals(c.at.toLong() * au + SampleIndex.warmFrames(rate), got)
+        assertTrue("dropped ${264L * rate - got} frames", got <= 264L * rate && 264L * rate - got < 8L * rate)
+    }
+
+    // The same for the shapes around it: how far the container is off, how long the silence, how far past.
+    @Test fun silenceRightPastTheEndOfWhatWasReadNeverLosesTheSearch() {
+        val count = 29_974
+        val readTo = 10_000
+        for (percent in listOf(80, 86, 95, 100, 110, 200)) for (silenceS in listOf(3, 12, 52)) for (past in listOf(1, 3, 6)) {
+            val silent = readTo until readTo + (silenceS * rate / au)
+            val c = Cursor(count, linear(secondsOf(count) * percent / 100, count), { i -> if (i in silent) 7 else i * -1640531527 })
+            val index = SampleIndex()
+            c.feed(index, readTo)
+            val target = (secondsOf(readTo) / 1_000_000L + past) * rate
+            val name = "container at $percent %, $silenceS s of silence, $past s past"
+            val got = index.resume(c.probe, c, target, rate)
+            assertTrue("$name: $got", got >= 0)
+            assertEquals(name, c.at.toLong() * au + SampleIndex.warmFrames(rate), got)
+            assertTrue("$name: dropped ${target - got} frames", got <= target && target - got < 8L * rate)
+        }
+    }
+
+    // Round 9, item 2. Silence over the whole window before the target (296 s to 299.5 s, the window is 295.7 s to
+    // 299.7 s): every step beside the first probe lands in it, and the answer was "not known", which the transport
+    // turns into a read from 0. A window that ends before the silence is tried next, up to [SampleIndex.WINDOWS]
+    // of them: the drop is longer, by 4 s a window, and that is the bound (here: three windows, 12.3 s).
+    @Test fun silenceOverTheWholeWindowFindsACheckpointBeforeIt() {
+        val count = 23_000
+        val silent = (296L * rate / au).toInt()..(299_500_000L * rate / au / 1_000_000L).toInt()
+        val bytes = { i: Int -> if (i in silent) 7 else i * -1640531527 }
+        for ((name, claimed) in mapOf("0.5 s too long" to secondsOf(count) + 500_000, "twice too long" to secondsOf(count) * 2)) {
+            val c = Cursor(count, linear(claimed, count), bytes)
+            val index = SampleIndex()
+            c.feed(index, 20_800)  // 543 s
+            val got = index.resume(c.probe, c, 300L * rate, rate)
+            assertTrue("$name: $got", got >= 0)
+            assertEquals(name, c.at.toLong() * au + SampleIndex.warmFrames(rate), got)
+            assertFalse("$name: sample ${c.at}", c.at in silent)
+            assertTrue("$name: dropped ${300L * rate - got} frames", 300L * rate - got <= 13L * rate)
+        }
+    }
+
     // Round 8, item 4. The probe lands in the second A, which was not read yet, on bytes the index has once: from
     // the first. Nothing there can tell. What follows the copy is not what followed the original.
     @Test fun aCopyOfAPartThatWasReadIsFoundOutByWhatFollowsIt() {
@@ -267,4 +324,58 @@ class SampleIndexTest {
         assertTrue("sample ${c.at}", c.at in 4_000 - 8 - 4 * rate / au - 1..4_000 - 8)
         assertEquals(SampleIndex.NOT_KNOWN, index.resume(c.probe, c, 200L * rate, rate, 150L * rate))
     }
+
+    // Round 9, item 5. What a decoder does when it is not asked: [Checkpoints] is the part of PcmDecoder that holds
+    // the index and the second extractor, and PcmDecoder only forwards to it (the JVM cannot build a PcmDecoder).
+    // The peaks pass and file echo read the file once, in order: no index (12 bytes and a hash of every byte per
+    // sample), no second extractor, no seek, whatever they are asked to resume.
+    @Test fun aDecoderThatWasNotAskedKeepsNoIndexAndOpensNoSecondExtractor() {
+        val count = 23_000
+        val c = Cursor(count, linear(secondsOf(count), count), { SampleIndex.hashOf(sampleBytes(it), 4) })
+        var opened = 0
+        val cp = Checkpoints(c) { opened++; c.probe }
+        while (c.timeUs() >= 0) {
+            assertEquals(c.timeUs(), cp.fed(sampleBytes(c.at), 4, c.timeUs()))
+            c.advance()
+        }
+        cp.seeked(0)
+        assertFalse(cp.keeping)
+        assertEquals(SampleIndex.NOT_KNOWN, cp.resume(300L * rate, rate, -1))
+        assertEquals(SampleIndex.NOT_KNOWN, cp.resume(10L * rate, rate, 400L * rate))
+        assertFalse(cp.probing)
+        assertEquals(0, opened)
+        assertEquals(0, c.seeks)
+        assertEquals(0, c.probe.seeks)
+    }
+
+    // ... and when it is asked, from the sample it is on: the ones before were fed without a hash, and a read from
+    // the start goes by them. The second extractor is opened by the first [resume], not before.
+    @Test fun aDecoderThatWasAskedKeepsTheIndexAndOpensTheSecondExtractorWhenItResumes() {
+        val count = 23_000
+        val c = Cursor(count, linear(secondsOf(count) + 500_000, count), { SampleIndex.hashOf(sampleBytes(it), 4) })
+        var opened = 0
+        val cp = Checkpoints(c) { opened++; c.probe }
+        c.at = 6
+        repeat(6) { cp.fed(sampleBytes(it), 4, 0) }  // what the open fed
+        cp.keep()
+        assertTrue(cp.keeping)
+        while (c.timeUs() >= 0) {
+            cp.fed(sampleBytes(c.at), 4, c.timeUs())
+            c.advance()
+        }
+        assertFalse(cp.probing)
+        assertEquals(0, opened)
+        assertOnTheFrameItSays(c, cp.resume(300L * rate, rate, -1), 300L * rate)
+        assertEquals(1, opened)
+        assertTrue(c.probe.seeks > 0)
+        assertOnTheFrameItSays(c, cp.resume(60L * rate, rate, -1), 60L * rate)
+        assertEquals(1, opened)
+        // A decoder that was moved by a seek nothing checked has no start to count from.
+        val moved = Checkpoints(c) { c.probe }
+        moved.seeked(5_000_000L)
+        moved.keep()
+        assertFalse(moved.keeping)
+    }
+
+    private fun sampleBytes(i: Int): ByteBuffer = ByteBuffer.allocate(4).putInt(0, i * -1640531527)
 }

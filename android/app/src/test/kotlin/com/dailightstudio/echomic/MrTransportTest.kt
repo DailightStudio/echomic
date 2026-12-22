@@ -22,6 +22,9 @@ class MrTransportTest {
         // An audio block stores its tail (flush point - 40) right after a load/seek, before the
         // producer reads freeFrames() again.
         val handoverLag: Int = 0,
+        // The position is where the last seek put it plus the frames that were played since (see [play]); false:
+        // it stays where the seek put it.
+        val advances: Boolean = false,
     ) : MrNative {
         @Volatile var pushed = 0
         @Volatile var consumed = 0  // frames the "audio thread" freed (a tail store)
@@ -31,8 +34,14 @@ class MrTransportTest {
         @Volatile var pos = 0L     // what the player says its position is: where the last seek put it
         @Volatile var first = -1L  // the frame of the file the ring got first after the last load / seek
         @Volatile var ends = 0     // song ends the "audio thread" reached
-        override fun load(fileRate: Int, durationMs: Long): Int {
+        @Volatile var rate = 44100
+
+        /** The "audio thread" plays what the ring holds: the frames are freed and the position moves on. */
+        @Synchronized fun play() { consumed = pushed }
+
+        @Synchronized override fun load(fileRate: Int, durationMs: Long): Int {
             log += "load($fileRate,$durationMs)"
+            rate = fileRate
             pos = 0
             first = -1
             pushed = 0
@@ -43,7 +52,7 @@ class MrTransportTest {
         override fun unload() { log += "unload" }
         override fun setPlaying(on: Boolean) { log += "play($on)" }
         override fun setVolume(v: Float) {}
-        override fun beginSeek(ms: Long) {
+        @Synchronized override fun beginSeek(ms: Long) {
             pos = ms
             first = -1
             pushed = 0
@@ -52,7 +61,7 @@ class MrTransportTest {
         }
         override fun freeFrames(): Int { freeCalls++; return capacity - pushed + consumed }
         override fun isRunning() = running
-        override fun push(buf: ByteBuffer, frames: Int, ch: Int): Int {
+        @Synchronized override fun push(buf: ByteBuffer, frames: Int, ch: Int): Int {
             check(buf.isDirect && ch == 2)
             val n = minOf(frames, freeFrames())
             if (n > 0 && first < 0) first = buf.asFloatBuffer().get(0).toLong()
@@ -60,7 +69,7 @@ class MrTransportTest {
             return n
         }
         override fun markEnd() { log += "end" }
-        override fun positionMs() = pos
+        @Synchronized override fun positionMs() = if (advances) pos + consumed * 1000L / rate else pos
         override fun state() = st
         override fun endCount() = ends
     }
@@ -363,12 +372,13 @@ class MrTransportTest {
         assertEquals(emptyList<String>(), logged().filter { it.startsWith("seekTo") })
     }
 
-    // Item 1, the other half: a target ahead of the decoder with no checkpoint to be found before it (ten seconds
-    // of silence) is reached from where the decoder is. It was read from 0.
+    // Item 1, the other half: a target ahead of the decoder with no checkpoint to be found before it (twenty
+    // seconds of silence: more than the windows of round 9 reach) is reached from where the decoder is. It was
+    // read from 0.
     @Test fun aSeekForwardThatFindsNoCheckpointGoesOnFromWhereTheDecoderIs() {
         val sr = 44100
         val nat = FakeNative()
-        val silent = (290L * sr / AU).toInt()..(300L * sr / AU).toInt()
+        val silent = (280L * sr / AU).toInt()..(300L * sr / AU).toInt()
         val src = FakeSource(
             "a", 600 * sr, claimedFrames = 600 * sr + sr / 2,
             bytes = { if (it in silent) 7 else it * -1640531527 },
@@ -407,14 +417,34 @@ class MrTransportTest {
         assertEquals(emptyList<String>(), logged().filter { it.startsWith("seekTo") })
     }
 
+    /** The ms of the [k]th seek (0-based) the player was given. */
+    private fun seekMs(k: Int) = logged().filter { it.startsWith("beginSeek") }[k].removePrefix("beginSeek(").removeSuffix(")").toLong()
+
+    /** The "audio thread" of a [FakeNative] that [FakeNative.advances]: plays what the ring holds, until stopped. */
+    private fun playing(nat: FakeNative, t: MrTransport): AutoCloseable {
+        val stop = java.util.concurrent.atomic.AtomicBoolean(false)
+        val th = Thread {
+            while (!stop.get()) {
+                nat.play()
+                t.wake()
+                Thread.sleep(1)
+            }
+        }
+        th.start()
+        return AutoCloseable { stop.set(true); th.join() }
+    }
+
     // Item 4. The same 200 s twice, byte for byte; the container says 148 s. Read to 153 s, then back to 120 s:
     // the probe lands in the second copy, on bytes the index knows from the first, and the checkpoint is taken.
-    // What gives it away is the end of the file, 200 s before the length says so.
+    // What is checked: nothing in the bytes tells A+A from A until the file ends, 200 s before the length says so
+    // (a whole-file copy: every sample that follows matches too), so that is where the seek is made again. By
+    // then the player has moved on, and the seek is made to where it is, not to 120 s: the audio that follows
+    // starts at the position the player says it is at (the same bytes as the 200 s before it, so no jump).
     @Test fun aCheckpointInAByteIdenticalCopyIsFoundOutAtTheEndAndTheSeekIsMadeAgain() {
         val sr = 44100
         val copy = 7656  // samples: 200 s
         val total = 2 * copy * AU
-        val nat = FakeNative()
+        val nat = FakeNative(advances = true)
         val src = FakeSource("a", total, claimedFrames = 6_533_120, bytes = { (it % copy) * -1640531527 })
         val t = make(nat, mapOf("a" to { src }))
         load(t, "a", total * 1000L / sr, decoded = true)
@@ -422,20 +452,25 @@ class MrTransportTest {
         waitFor("a full ring") { full(nat) }
         seekLandsAt(t, nat, 120_000)  // the audio of 320 s: nothing can tell yet
         waitFor("a full ring") { full(nat) }
-        nat.capacity = 1 shl 25  // the song plays on
-        t.wake()
-        waitFor("end") { "end" in log }
-        assertEquals(120L * sr, nat.first)
-        assertEquals(total - 120 * sr, nat.pushed)
+        assertEquals(2, seeks())
+        playing(nat, t).use {
+            waitFor("the seek again") { seeks() == 3 }
+            waitFor("end") { "end" in logged() }
+        }
+        val again = seekMs(2)
+        assertTrue("the seek again was made to $again ms: the player was not at 120 s any more", again > 130_000)
+        assertEquals(again * sr / 1000, nat.first)
+        assertEquals((total - again * sr / 1000).toInt(), nat.pushed)
         assertEquals(1, logged().count { it == "end" })
         assertTrue(errors.isEmpty())
     }
 
     // Item 4, a copy that something else follows (A B A C, read to 63 s: A and the start of B): the samples after
-    // the copy are not the ones the index has after the original.
+    // the copy are not the ones the index has after the original. The seek is made again to where the player is
+    // by then, 12 s of A later, not to 40 s.
     @Test fun aCheckpointInACopyIsFoundOutByWhatFollowsItAndTheSeekIsMadeAgain() {
         val sr = 44100
-        val nat = FakeNative()
+        val nat = FakeNative(advances = true)
         val src = FakeSource(
             "a", 9000 * AU, claimedFrames = 2016 * AU,
             bytes = { (if (it in 5000 until 7000) it - 5000 else it) * -1640531527 },
@@ -446,11 +481,38 @@ class MrTransportTest {
         waitFor("a full ring") { full(nat) }
         seekLandsAt(t, nat, 40_000)  // the second A
         waitFor("a full ring") { full(nat) }
-        nat.capacity = 1 shl 22  // the song plays on, into what follows the copy
-        t.wake()
-        waitFor("the seek again") { logged().count { it == "beginSeek(40000)" } == 2 }
-        waitFor("audio after the seek") { nat.first >= 0 }
-        assertEquals(40L * sr, nat.first)
+        assertEquals(2, seeks())
+        playing(nat, t).use {
+            waitFor("the seek again") { seeks() == 3 }
+            waitFor("audio after the seek") { nat.first >= 0 }
+        }
+        val again = seekMs(2)
+        assertTrue("the seek again was made to $again ms: the player was not at 40 s any more", again > 45_000)
+        assertEquals(again * sr / 1000, nat.first)
+        assertTrue(errors.isEmpty())
+    }
+
+    // Round 9, item 2. Silence over the window before the target (296 s to 299.5 s): no seek to 0, a checkpoint
+    // from the window before it. The drop is that of three windows at most (12.3 s), where the whole read from 0
+    // was 300 s.
+    @Test fun aSeekIntoWhereSilenceCoversTheWindowStartsFromAnEarlierCheckpoint() {
+        val sr = 44100
+        val nat = FakeNative()
+        val silent = (296L * sr / AU).toInt()..(299_500_000L * sr / AU / 1_000_000L).toInt()
+        val src = FakeSource(
+            "a", 600 * sr, claimedFrames = 600 * sr + sr / 2,
+            bytes = { if (it in silent) 7 else it * -1640531527 },
+        )
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a", 600_000, decoded = true)
+        assertEquals(540L * sr, seekLandsAt(t, nat, 540_000))
+        waitFor("a full ring") { full(nat) }
+        val before = src.reads
+        assertEquals(300L * sr, seekLandsAt(t, nat, 300_000))
+        waitFor("a full ring") { full(nat) }
+        val dropped = src.reads - before - nat.pushed
+        assertTrue("the seek to 300 s read and dropped $dropped frames", dropped < 13 * sr)
+        assertEquals(emptyList<String>(), logged().filter { it.startsWith("seekTo") })
         assertTrue(errors.isEmpty())
     }
 
