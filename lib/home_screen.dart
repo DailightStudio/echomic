@@ -163,6 +163,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // The line of the saved take's card that says why it ended: where it is on
   // screen decides whether the notice above the page says it ([_CutNoticeSlot]).
   final GlobalKey _savedReason = GlobalKey();
+  // Whether that notice has its row, and what the deck gave up for it.
+  final _CutRow _cutRow = _CutRow();
   // Short state for the stage header; _hint carries the sentence that says
   // what to do, below it, where it can wrap at any font size.
   String _status = '대기 중';
@@ -299,6 +301,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               if (rec) _saved = null; // a new take replaces the old card
               if (saved != null) _saved = saved;
             });
+            _announceCut(saved);
           } else if (type == 'route') {
             _routeEvents++;
             _applyRoute(RouteInfo.fromMap(event));
@@ -542,6 +545,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _recSeconds.dispose();
     _pageDriveTop = null;
     _pageScroll.dispose();
+    _cutRow.dispose();
     for (final t in _pendingSend.values) {
       t.cancel();
     }
@@ -961,6 +965,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         ),
         duration: const Duration(seconds: 5),
       ));
+  }
+
+  /// Why a take was cut, read out once as its card comes, wherever the line
+  /// is on screen (no live region on the card or the notice: a region is read
+  /// again when it scrolls in or out, or a route is popped).
+  void _announceCut(_SavedTake? take) {
+    final why = take?.why;
+    final view = View.maybeOf(context);
+    if (why == null || view == null) return;
+    SemanticsService.sendAnnouncement(view, why, Directionality.of(context));
   }
 
   /// The notice that says why the saved take was cut was tapped
@@ -1677,6 +1691,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     key: const Key('homeBox'),
                     line: why == null ? null : _savedReason,
                     pageScroll: _pageScroll,
+                    row: _cutRow,
+                    // Only where Stop stays whole under the row, with the
+                    // captions gone: smaller windows do without it.
+                    room: liveViewport - _CutNotice.rowHeight(context) >=
+                        _ControlDeck.stopFloor,
                     notice: why == null
                         ? const SizedBox.shrink()
                         : _CutNotice(
@@ -1742,6 +1761,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                       ))
                                     : null,
                                 viewport: liveViewport,
+                                row: _cutRow,
                                 running: _running,
                                 busy: _busy,
                                 recording: _recording,
@@ -2136,45 +2156,66 @@ class _RenderPinnedBody extends RenderBox
 }
 
 /// [page], and over it [notice] on a row of its own while the line of the
-/// saved take's card that says why the take was cut ([line]) is not whole on
-/// screen. [line] is null when no take was cut: there is no notice then.
+/// saved take's card that says why the take was cut ([line]) is not whole in
+/// this box. [line] is null when no take was cut: there is no notice then.
 ///
 /// The row is taken from the top of [page], which is anchored at its bottom
 /// (the page is a reversed scroll view): nothing under the row moves as it
-/// comes or goes, and what the chrome looks like is not decided by the height
-/// the page has here ([_PinnedBody.viewport] is this box's). So whether the
-/// line is whole in this box does not depend on the notice being there. It is
-/// read from where the line really is once a frame is done (layout may not
-/// read what is below it), and the row comes in the frame after: as a card
-/// comes, as the window or the text changes, as the page scrolls
-/// ([pageScroll]: a scroll lays nothing out by itself). Chrome that is pinned
-/// has the card whole on screen, so only a page that scrolls ever gives up
-/// the row.
+/// comes or goes. The deck keeps its captions clear of the row only while it
+/// is there ([_CutRow], [_CaptionFit]), which moves the card down by what the
+/// captions give up ([_CutRow.given]): whether the line is whole is judged
+/// where it would be without that, or the row would take itself away and come
+/// back. It is read from where the line really is once a frame is done
+/// (layout may not read what is below it), and the row comes in the frame
+/// after, with the captions: as a card comes, as the window or the text
+/// changes, as the page scrolls ([pageScroll]: a scroll lays nothing out by
+/// itself). Chrome that is pinned has the card whole on screen, so only a page
+/// that scrolls ever gives up the row.
+///
+/// There is no row ([room] false) where Stop would not be whole under it even
+/// with the captions gone: a window that small says why on the card, if it
+/// can, and aloud.
 class _CutNoticeSlot extends MultiChildRenderObjectWidget {
   _CutNoticeSlot({
     super.key,
     required this.line,
     required this.pageScroll,
+    required this.row,
+    required this.room,
     required Widget notice,
     required Widget page,
   }) : super(children: [notice, page]);
 
   final GlobalKey? line;
   final ScrollController pageScroll;
+  final _CutRow row;
+  final bool room;
 
   @override
   MultiChildRenderObjectElement createElement() => _CutNoticeSlotElement(this);
 
   @override
   RenderObject createRenderObject(BuildContext context) =>
-      _RenderCutNoticeSlot(line, pageScroll);
+      _RenderCutNoticeSlot(line, pageScroll, row, room);
 
   @override
   void updateRenderObject(
           BuildContext context, _RenderCutNoticeSlot renderObject) =>
       renderObject
         ..line = line
-        ..pageScroll = pageScroll;
+        ..pageScroll = pageScroll
+        ..room = room;
+}
+
+/// Whether the notice of a cut take has its row ([_RenderCutNoticeSlot] says,
+/// [_ControlDeck] listens), and what the deck gave up to keep Stop whole under
+/// it.
+class _CutRow extends ValueNotifier<bool> {
+  _CutRow() : super(false);
+
+  /// How much taller the deck would be without the row: the captions that give
+  /// way to it ([_RenderCaptionFit]).
+  double given = 0;
 }
 
 // A notice that is not shown is off stage, like the captions [_CaptionFit]
@@ -2197,7 +2238,7 @@ class _RenderCutNoticeSlot extends RenderBox
     with
         ContainerRenderObjectMixin<RenderBox, _CutNoticeSlotParentData>,
         RenderBoxContainerDefaultsMixin<RenderBox, _CutNoticeSlotParentData> {
-  _RenderCutNoticeSlot(this._line, this._pageScroll);
+  _RenderCutNoticeSlot(this._line, this._pageScroll, this._row, this._room);
 
   GlobalKey? _line;
   set line(GlobalKey? value) {
@@ -2212,6 +2253,15 @@ class _RenderCutNoticeSlot extends RenderBox
     if (attached) _pageScroll.removeListener(_scrolled);
     _pageScroll = value;
     if (attached) _pageScroll.addListener(_scrolled);
+    markNeedsLayout();
+  }
+
+  final _CutRow _row;
+
+  bool _room;
+  set room(bool value) {
+    if (value == _room) return;
+    _room = value;
     markNeedsLayout();
   }
 
@@ -2240,7 +2290,7 @@ class _RenderCutNoticeSlot extends RenderBox
   /// the page puts itself inside a new extent while it lays out. One frame
   /// later the row comes or goes, with nothing under it moved.
   void _checkAfterFrame() {
-    if (_line == null || _checking) return;
+    if ((_line == null && !shown) || _checking) return;
     _checking = true;
     SchedulerBinding.instance.addPostFrameCallback((_) {
       _checking = false;
@@ -2251,16 +2301,17 @@ class _RenderCutNoticeSlot extends RenderBox
   void _check() {
     final line = _lineIn(lastChild!);
     var cut = false;
-    if (line != null) {
+    if (line != null && _room) {
       // In this box, where the page's bottom is this box's whether the row is
-      // there or not.
-      final top = line.localToGlobal(Offset.zero, ancestor: this).dy;
+      // there or not, and the line where it is without the row's captions.
+      final top = line.localToGlobal(Offset.zero, ancestor: this).dy -
+          (shown ? _row.given : 0);
       cut = top < -precisionErrorTolerance ||
           top + line.size.height > size.height + precisionErrorTolerance;
     }
-    if (line is _RenderSaidOnCard) line.noticed = cut;
     if (cut != shown) {
       shown = cut;
+      _row.value = cut;
       markNeedsLayout();
     }
   }
@@ -2295,8 +2346,6 @@ class _RenderCutNoticeSlot extends RenderBox
         minWidth: size.width,
         maxWidth: size.width,
         maxHeight: max(0, size.height - (row ? notice.size.height : 0)));
-    // Without a card to say it for there is no row.
-    if (_line == null) shown = false;
     page.layout(under(shown), parentUsesSize: true);
     (page.parentData! as BoxParentData).offset =
         Offset(0, size.height - page.size.height);
@@ -2412,6 +2461,7 @@ class _ControlDeck extends StatelessWidget {
   const _ControlDeck({
     this.header,
     required this.viewport,
+    required this.row,
     required this.running,
     required this.busy,
     required this.recording,
@@ -2432,6 +2482,9 @@ class _ControlDeck extends StatelessWidget {
   /// idle, or the captions picked by it would change on Start.
   final double viewport;
 
+  /// While the notice of a cut take has its row the captions keep clear of it.
+  final _CutRow row;
+
   final bool running;
   final bool busy;
   final bool recording;
@@ -2450,6 +2503,12 @@ class _ControlDeck extends StatelessWidget {
 
   /// Every control sits in a slot this tall (the Start/Stop disc fills it).
   static const double _slot = 84;
+
+  /// The least the page can show of the deck with Stop whole: its slot and
+  /// what is under it (the captions gone).
+  static double get stopFloor => _slot + _padding.bottom + _edge;
+
+  static const double _edge = 1;
 
   @override
   Widget build(BuildContext context) {
@@ -2595,7 +2654,8 @@ class _ControlDeck extends StatelessWidget {
       borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
       // Flutter only paints a radius with a uniform border; the bottom edge
       // is hidden by the divider below anyway.
-      border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
+      border:
+          Border.all(width: _edge, color: Colors.white.withValues(alpha: 0.06)),
     );
     // What the Container keeps clear around its child: its padding and the
     // decoration's (the border).
@@ -2650,23 +2710,25 @@ class _ControlDeck extends StatelessWidget {
                 // are above the captions: in a window too short for both, it
                 // is the captions that give way (smaller, then fewer, then
                 // none), not the top of the Stop button. Under the captions
-                // is the deck's whole bottom inset, border included. The
-                // notice of a cut take ([_CutNotice]) takes its row from the
-                // top of the page, which keeps its bottom: the captions leave
-                // that row too, in every state, or Stop would be cut by it
-                // (and move as it comes).
-                _CaptionFit(
-                  maxHeight: viewport -
-                      _slot -
-                      inset.bottom -
-                      _CutNotice.rowHeight(context),
-                  children: [
-                    captionRow(
-                        maxScale: kPinnedTextScaleMax, lines: 2, subs: true),
-                    captionRow(maxScale: 1, lines: 1, subs: true),
-                    captionRow(maxScale: 1, lines: 1, subs: false),
-                    const SizedBox.shrink(),
-                  ],
+                // is the deck's whole bottom inset, border included. While the
+                // notice of a cut take ([_CutNotice]) has its row, taken from
+                // the top of the page, which keeps its bottom, the captions
+                // leave that row too, or Stop would be cut by it. Without the
+                // row nothing is reserved.
+                ValueListenableBuilder<bool>(
+                  valueListenable: row,
+                  builder: (context, rowShown, _) => _CaptionFit(
+                    maxHeight: viewport - _slot - inset.bottom,
+                    reserve: rowShown ? _CutNotice.rowHeight(context) : 0,
+                    row: row,
+                    children: [
+                      captionRow(
+                          maxScale: kPinnedTextScaleMax, lines: 2, subs: true),
+                      captionRow(maxScale: 1, lines: 1, subs: true),
+                      captionRow(maxScale: 1, lines: 1, subs: false),
+                      const SizedBox.shrink(),
+                    ],
+                  ),
                 ),
               ],
             ),
@@ -2677,27 +2739,37 @@ class _ControlDeck extends StatelessWidget {
   }
 }
 
-/// Shows the first of [children] that is at most [maxHeight] tall, else the
-/// last, and takes its size. Which one is decided in layout, from the height
+/// Shows the first of [children] that is at most [maxHeight] less [reserve]
+/// tall, else the last, and takes its size. What [reserve] takes from the
+/// height it would have been without is left in [row]. Which one is decided in layout, from the height
 /// each really takes (text size, wrapping), like the plans of [_FirstFit].
 /// Nothing in it depends on the state of the session, so neither does the
 /// choice.
 class _CaptionFit extends MultiChildRenderObjectWidget {
-  const _CaptionFit({required this.maxHeight, required super.children});
+  const _CaptionFit({
+    required this.maxHeight,
+    required this.reserve,
+    required this.row,
+    required super.children,
+  });
 
   final double maxHeight;
+  final double reserve;
+  final _CutRow row;
 
   @override
   MultiChildRenderObjectElement createElement() => _CaptionFitElement(this);
 
   @override
   RenderObject createRenderObject(BuildContext context) =>
-      _RenderCaptionFit(maxHeight);
+      _RenderCaptionFit(maxHeight, reserve, row);
 
   @override
   void updateRenderObject(
           BuildContext context, _RenderCaptionFit renderObject) =>
-      renderObject.maxHeight = maxHeight;
+      renderObject
+        ..maxHeight = maxHeight
+        ..reserve = reserve;
 }
 
 // The children that are not shown are off stage, as in an IndexedStack.
@@ -2719,7 +2791,16 @@ class _RenderCaptionFit extends RenderBox
     with
         ContainerRenderObjectMixin<RenderBox, _CaptionFitParentData>,
         RenderBoxContainerDefaultsMixin<RenderBox, _CaptionFitParentData> {
-  _RenderCaptionFit(this._maxHeight);
+  _RenderCaptionFit(this._maxHeight, this._reserve, this._row);
+
+  final _CutRow _row;
+
+  double _reserve;
+  set reserve(double value) {
+    if (value == _reserve) return;
+    _reserve = value;
+    markNeedsLayout();
+  }
 
   double _maxHeight;
   set maxHeight(double value) {
@@ -2741,11 +2822,23 @@ class _RenderCaptionFit extends RenderBox
   @override
   void performLayout() {
     shown = null;
+    RenderBox? plain; // the one that fits without the reserve
     for (var child = firstChild; child != null; child = childAfter(child)) {
       child.layout(constraints, parentUsesSize: true);
       shown = child;
-      if (child.size.height <= _maxHeight + precisionErrorTolerance) break;
+      if (plain == null &&
+          child.size.height <= _maxHeight + precisionErrorTolerance) {
+        plain = child;
+      }
+      if (child.size.height <=
+          _maxHeight - _reserve + precisionErrorTolerance) {
+        break;
+      }
     }
+    // The ones that are laid out are the ones up to the one shown, and that
+    // is never before the one that fits without the reserve.
+    _row.given = (plain ?? shown)?.size.height ?? 0;
+    _row.given -= shown?.size.height ?? 0;
     size = constraints.constrain(shown?.size ?? Size.zero);
   }
 
@@ -3595,13 +3688,12 @@ class _SavedCard extends StatelessWidget {
     final time = take.durationMs > 0 ? ' · ${_clock(take.durationMs)}' : '';
     final why = take.why;
     final link = take.premiumLink;
-    // Read out as the card comes, where the line is on screen: where it is
-    // not the notice says it and is read out instead ([_SaidOnCard]). Its own
-    // node inside the link, which is read as what it does.
-    final reason = _SaidOnCard(
+    // Not a live region: it is read out once, as the card comes
+    // ([_HomeScreenState._announceCut]). Its own node inside the link, which
+    // is read as what it does.
+    final reason = Semantics(
       key: reasonKey,
       container: link,
-      aloud: why != null,
       child: Text(why ?? '이 기기에만 저장됐어요',
           style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
     );
@@ -3687,70 +3779,6 @@ class _SavedCard extends StatelessWidget {
   }
 }
 
-/// The line of [_SavedCard] under its title, as a [Semantics] would have it:
-/// a node of its own if [container], a live region if [aloud]. Not a live
-/// region while the notice above the page says the same thing
-/// ([_RenderCutNoticeSlot] sets that as it lays out): why a take was cut is
-/// read out by one of the two, the one that is showing it.
-class _SaidOnCard extends SingleChildRenderObjectWidget {
-  const _SaidOnCard({
-    super.key,
-    required this.container,
-    required this.aloud,
-    required super.child,
-  });
-
-  final bool container;
-  final bool aloud;
-
-  @override
-  RenderObject createRenderObject(BuildContext context) =>
-      _RenderSaidOnCard(container: container, aloud: aloud);
-
-  @override
-  void updateRenderObject(
-          BuildContext context, _RenderSaidOnCard renderObject) =>
-      renderObject
-        ..container = container
-        ..aloud = aloud;
-}
-
-class _RenderSaidOnCard extends RenderProxyBox {
-  _RenderSaidOnCard({required bool container, required bool aloud})
-      : _container = container,
-        _aloud = aloud;
-
-  bool _container;
-  set container(bool value) {
-    if (value == _container) return;
-    _container = value;
-    markNeedsSemanticsUpdate();
-  }
-
-  bool _aloud;
-  set aloud(bool value) {
-    if (value == _aloud) return;
-    _aloud = value;
-    markNeedsSemanticsUpdate();
-  }
-
-  /// The notice above the page is showing what this line says.
-  bool _noticed = false;
-  set noticed(bool value) {
-    if (value == _noticed) return;
-    _noticed = value;
-    markNeedsSemanticsUpdate();
-  }
-
-  @override
-  void describeSemanticsConfiguration(SemanticsConfiguration config) {
-    super.describeSemanticsConfiguration(config);
-    config
-      ..isSemanticBoundary = _container
-      ..liveRegion = _aloud && !_noticed;
-  }
-}
-
 /// Why the saved take was cut, on a row of its own above the page, outside
 /// every scroll view like the row of [_MicLivePill] over it. It is there while
 /// the line of the take's card that says so is not whole on screen
@@ -3775,7 +3803,7 @@ class _CutNotice extends StatelessWidget {
   static const rowPadding = EdgeInsets.fromLTRB(20, 3, 12, 3);
 
   /// The height the row takes from the page while it is there, at the text
-  /// size of [context]: the deck keeps it clear above its buttons
+  /// size of [context]: the deck keeps its captions clear of it then
   /// ([_ControlDeck]).
   static double rowHeight(BuildContext context) =>
       rowPadding.vertical +
@@ -3791,7 +3819,6 @@ class _CutNotice extends StatelessWidget {
         builder: (context) => Semantics(
           container: true,
           button: true,
-          liveRegion: true,
           child: Material(
             type: MaterialType.transparency,
             child: InkWell(

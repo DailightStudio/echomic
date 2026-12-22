@@ -783,8 +783,10 @@ void main() {
           final line =
               find.descendant(of: find.byKey(card), matching: find.text(says));
           expect(line, findsOneWidget);
+          // Said once as the card comes (round 13), not a live region.
+          expect(tester.getSemantics(line), isSemantics(label: says));
           expect(tester.getSemantics(line),
-              isSemantics(label: says, isLiveRegion: true));
+              isNot(isSemantics(isLiveRegion: true)));
           expect(pinned(tester), isTrue);
           expect(tester.getRect(startStop()), stop);
           expectDiscVisible(tester, 'with the card');

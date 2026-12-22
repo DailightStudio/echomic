@@ -317,17 +317,14 @@ void main() {
   // every state, and was then taller than a short window's page: the page
   // shows its bottom, so the top of the Stop disc was cut off.
   group('in a window too short for the deck, the captions give way', () {
-    // (window, bars, text scale) -> the captions left under the buttons. The
-    // captions leave the row of the cut-take notice too ([_CutNotice]: 6 dp
-    // and a line of the pill, 24 dp at 1.0x, 30 dp from 1.3x up), in every
-    // state: the windows are that much taller than the page they need.
+    // (window, bars, text scale) -> the captions left under the buttons.
     const cases = [
       // Everything at the text's own size.
-      (Size(360, 384), 24.0, 48.0, 1.0, (scale: 1.0, subs: true)),
+      (Size(360, 360), 24.0, 48.0, 1.0, (scale: 1.0, subs: true)),
       // Two lines of captions, at 1.0x.
-      (Size(360, 360), 24.0, 24.0, 2.0, (scale: 1.0, subs: true)),
+      (Size(360, 330), 24.0, 24.0, 2.0, (scale: 1.0, subs: true)),
       // The buttons' names only.
-      (Size(411, 330), 24.0, 0.0, 1.3, (scale: 1.0, subs: false)),
+      (Size(411, 300), 24.0, 0.0, 1.3, (scale: 1.0, subs: false)),
       // Nothing but the buttons.
       (Size(411, 270), 24.0, 0.0, 1.3, null),
     ];

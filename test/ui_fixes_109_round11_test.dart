@@ -386,14 +386,16 @@ void main() {
         expect(box.height - plain, lessThanOrEqualTo(22));
         expect(pinned(tester), isTrue);
 
-        // Read as what it does, the line in it as what it says (aloud as the
-        // card comes).
+        // Read as what it does, the line in it as what it says (aloud once as
+        // the card comes: round 13, not a live region).
         expect(
             tester.getSemantics(find.byKey(link)),
             isSemantics(
                 label: '프리미엄으로 더 길게 녹음하기', isButton: true, hasTapAction: true));
         expect(tester.getSemantics(line(kMrFreeCapMessage)),
-            isSemantics(label: kMrFreeCapMessage, isLiveRegion: true));
+            isSemantics(label: kMrFreeCapMessage));
+        expect(tester.getSemantics(line(kMrFreeCapMessage)),
+            isNot(isSemantics(isLiveRegion: true)));
 
         // The buttons of the card are not under the link.
         for (final tip in ['닫기', '공유']) {

@@ -310,8 +310,17 @@ void main() {
     final a = area(tester);
     final screen = Offset.zero & tester.view.physicalSize;
     final whole = lineWhole(tester, says);
-    expect(find.byKey(notice).evaluate().isNotEmpty, !whole, reason: when);
-    if (whole) return false;
+    // Round 13: no row where Stop would not be whole under it (the page, less
+    // the row, under 97 dp): the line is on the card, as far as it is.
+    final row = 6 +
+        TextScaler.linear(min(tester.platformDispatcher.textScaleFactor, 1.3))
+            .scale(18)
+            .ceilToDouble();
+    final live = find.byKey(_pill).evaluate().isNotEmpty;
+    final room = a.height - (live ? 0 : row) - row >= 97;
+    expect(find.byKey(notice).evaluate().isNotEmpty, !whole && room,
+        reason: when);
+    if (whole || !room) return false;
     final bar = tester.getRect(find.byKey(notice));
     final text =
         find.descendant(of: find.byKey(notice), matching: find.text(says));
@@ -453,11 +462,12 @@ void main() {
               reason: name);
         }
 
-        // One node says it, and none spans Stop.
-        expect(
-            tester.getSemantics(find.byKey(notice)),
-            isSemantics(
-                label: kMrFreeCapMessage, isButton: true, isLiveRegion: true));
+        // One node says it, and none spans Stop. (Round 13: read out once as
+        // the card comes, by an announcement: no live region says it.)
+        expect(tester.getSemantics(find.byKey(notice)),
+            isSemantics(label: kMrFreeCapMessage, isButton: true));
+        expect(tester.getSemantics(find.byKey(notice)),
+            isNot(isSemantics(isLiveRegion: true)));
         expect(tester.getSemantics(line(kMrFreeCapMessage)),
             isNot(isSemantics(isLiveRegion: true)));
         var live = 0;
@@ -477,7 +487,7 @@ void main() {
             .owner!
             .semanticsOwner!
             .rootSemanticsNode!);
-        expect(live, 1, reason: name);
+        expect(live, 0, reason: name);
         Rect global(SemanticsNode node) {
           var rect = node.rect;
           for (SemanticsNode? n = node; n != null; n = n.parent) {

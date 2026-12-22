@@ -298,16 +298,13 @@ void main() {
 
     // (text scale, the window height whose page is [whole] dp during a
     // session: bars 24/48, a 50 dp banner).
-    // The captions leave the row of the cut-take notice too ([_CutNotice]:
-    // 6 dp and a line of the pill), so they change that much higher.
     for (final (scale, from) in [(1.0, 308.0), (1.3, 314.0)]) {
-      final row = 6 + (18 * scale).ceilToDouble();
       for (final (width, part) in [(360.0, 0.0), (360.57, 0.43)]) {
         testWidgets(
-            'every dp from ${from + part} to ${390 + row + part} at ${scale}x, '
+            'every dp from ${from + part} to ${390 + part} at ${scale}x, '
             '$width dp wide', (tester) async {
           final seen = <String>{};
-          for (var height = from + part; height <= 390 + row + part; height++) {
+          for (var height = from + part; height <= 390 + part; height++) {
             final when = '${width}x$height at ${scale}x';
             window(tester, Size(width, height), scale);
             Ads.resetForTesting();
