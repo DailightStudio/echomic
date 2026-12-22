@@ -436,6 +436,9 @@ class SampleIndexPropertyTest {
                 probe = dropped ?: Fake(s.file, s.map, s.garbage, 0)
                 spare = null
             }
+            // The seek that asks a probe that read nothing for the first sample is not a probe either.
+            val ends = s.file.size.toLong()
+            if (got < 0 && probeWas.log.lastOrNull()?.get(0) == 0L && probeWas.log.any { it[1] == ends }) probes--
             stats.maxCalls = maxOf(stats.maxCalls, calls)
             stats.maxProbes = maxOf(stats.maxProbes, probes)
             val where = "frame $frame from $from -> $got"
