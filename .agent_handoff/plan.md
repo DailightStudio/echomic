@@ -1,111 +1,203 @@
-# Speaker mode (platform AEC on the built-in speaker) — implementation plan
+# Waveform search fixes 4: plan (review of 9aec7fa)
 
-Repo: C:\Users\Jay-server\Desktop\projects\echomic (1.0.3+11). All anchors below were read on 2026-10-24.
-Build/verify commands (every step): `PATH=/c/dev/flutter/bin:$PATH flutter analyze` and
-`PATH=/c/dev/flutter/bin:$PATH flutter build apk --release --target-platform android-x64`; emulator smoke = install, Start, watch logcat tag `EchomicEngine`.
-iOS compiles only on CI (`.github/workflows/build.yml` job `ios`, `flutter build ios --release --no-codesign`).
+Anchors are at HEAD 9aec7fa. `SI` = `android/app/src/main/kotlin/com/dailightstudio/echomic/SampleIndex.kt`,
+`PT` = `android/app/src/test/kotlin/com/dailightstudio/echomic/SampleIndexPropertyTest.kt`,
+`UT` = `android/app/src/test/kotlin/com/dailightstudio/echomic/SampleIndexTest.kt` (1101 lines; new tests go before
+its last `private fun sampleBytes` at line 1100). Architect scratch with every prototype and sweep log:
+`.scratch/arch-sf4/` (build with `build.sh <out> <srcs>`, run with `run.sh <out> -DseedFrom=.. -Dseeds=.. -DsimSeeds=..`).
 
-## Design (decisions, with reasons)
+## The finding, and the conflict
 
-Mode = `raw` (today's path) | `speaker_aec`. Desired mode = `(policy == auto) && routeIsBuiltInSpeaker`.
-Policy (`auto` | `off`) is a SharedPreferences value owned by Dart, pushed to native via a new method `setSpeakerAec(enabled)` before start and whenever the switch changes. Native owns route detection and the mode switch so a mid-session plug/unplug never round-trips through Dart.
+Probes alone can never decide whether the samples appended after a resume can be trusted. Suppose the extractor is
+put on an unread copy of a stretch that runs to the end of the index. Every probe at a seek time above the copy's start
+then reads the same thing in the copy world as in the true world, and the copy's start can lie any distance below the
+checkpoint. Only a read from 0 (or a read of the original across the index end) proves the appended samples.
 
-Android `speaker_aec`: input `InputPreset::VoiceCommunication` (AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION, Oboe Definitions.h:444 — this is the input source the audio policy attaches the platform AEC preprocessing to). Output stays `Usage::Game`/`ContentType::Music` — the existing comment at audio_engine.cpp:76-85 documents exactly why `Usage::VoiceCommunication` is wrong here (earpiece routing, call-volume stream, ducking other apps' MR). For the same reason do NOT set `MODE_IN_COMMUNICATION` or `setCommunicationDevice` — with the output on the media path there is no earpiece problem to fix, and `MODE_IN_COMMUNICATION` would attenuate YouTube/Melon MR. Platform AEC reference on Android is taken by the HAL from the device output mix, not per-stream (vendor dependent — REAL-DEVICE RISK #1). `android.media.audiofx.AcousticEchoCanceler` on a `SessionId::Allocate` input is kept as a contingency (Step 6) because `setSessionId` is API 28+ (AudioStreamBuilder.h:316) and allocating a session id typically costs the MMAP/low-latency path.
+So "soundness 0 on 1-60000" and "R4 0/72 with ordinary seeks finding checkpoints as a39d6d9 did" cannot both be met
+by any rule inside SampleIndex. Measured in scratch: property seeds 1-60000; session sim with 30000 seeds and the exact
+place check from step 1; R4 = `.scratch/review-sf3/x4/R4.kt`; AtR = ReviewUnit3 `armingThenRewind`.
 
-iOS `speaker_aec`: `engine.inputNode.setVoiceProcessingEnabled(true)` before the input format is read (it changes the format), `isVoiceProcessingAGCEnabled = false` (our compressor does gain), on iOS 17+ `voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: true, duckingLevel: .min)` so MR from another app is not ducked. iOS 16 (deployment target 16.0): enable anyway — ducked MR beats howl. Session stays `.playAndRecord` + `.mixWithOthers` + `.defaultToSpeaker` (AudioEngine.swift:510-511). API names above are from Apple docs as remembered, not compile-verified locally — CI compile is the check (RISK #2).
+| variant (scratch file) | soundness fails 1-30000 / 30001-60000 | session wrong place, not astray (shapes) | R4 NOT_KNOWN /288 | AtR case 0 / case 1 | residue |
+|---|---|---|---|---|---|
+| HEAD (`SI.kt`) | 0 / 8 | 83 | 72 | found / 5 NOT_KNOWN | 4 WRONG |
+| HEAD + steps 3-4 (`SI_fx.kt`) | 0 / 7 | 84 | not run | not run | not run |
+| 7B strict, every unchecked append provisional (`SI_m2.kt -DnoCross`) | 0 / 4 (39198 39949 46709 52736) | 81 | 72 | 5 NOT_KNOWN / 5 NOT_KNOWN | 4 WRONG |
+| 7A crossing, root-interpolated aim (`SI_m2.kt`) | 1 (26098) / 6 (39198 39949 46709 50371 52736 57677) | 91 | 0 | found / found | 4 WRONG |
+| crossing, anchor aim, compare to budget, root not reused (`SI_m7.kt`) | 6 / 7 | 92 (and 3 astrays in one shape) | 0 | found / found | 4 NOT_KNOWN |
 
-Our echo/reverb under AEC: AEC models mic = h * output; our output (dry + echo tail + shifter) is the far-end reference, so the acoustic return of our tail is cancelled — desired. The dry voice is near-end and should pass, but two effects need a real device (RISK #3): (a) AEC adaptation only converges during gaps because near-end is almost always active; (b) the residual-echo suppressor (NLP) may attenuate the voice while the reference is loud ("half-duplex" pumping on sustained notes). Mitigation already in the plan: output gain caps (the AEC cannot cancel clipped output), shifter + suppressor stay on, and the user override `off`.
+Logs: `.scratch/arch-sf4/{cur2_s,fx_a,fx_b,nc_a,nc_b,m2_a,m2_b,m7_a,m7_b}.txt`.
 
-Gain caps in `speaker_aec` (both platforms): input gain capped to 2.0x (vs 4.0) and master multiplied by 0.7 after the user's master. Applied in the DSP hot path from an atomic/plain bool, no reconfigure needed.
+The failures left in the strict variant are not new. In each one, a first resume landed on a copy near the index end
+and appended that copy's continuation. A later landing on the copy then agrees with those wrong samples, so it never
+goes astray. The test's soundness oracle (PT:445) also counts that later landing as "in the index", only because
+`size` grew. The session sim's wrong-place shapes barely move in any variant (81-92 of 30000). Most of them are
+landings on unread copies that no probe can tell apart.
 
-### State machine (native, per platform)
-```
-Idle --start(policy)------------------------> Running(mode = desired())
-Running(m) --route event, desired()==m-------> Running(m)              (no-op)
-Running(m) --route event, desired()!=m-------> Switching --ok--> Running(desired)
-                                                        --fail--> Stopped(reason "engine")
-Running(raw) --unplug, policy off------------> Stopped(reason "unplug")   (today's behaviour)
-Running(raw) --unplug, policy auto-----------> Switching -> Running(speaker_aec)
-Running(any) --stop--------------------------> Idle
-```
-Android `Switching` = detached thread, 300 ms debounce (reuse `kRestartDebounce`), under `lifecycleLock_`, `closeStreams()` then `openStreams()`; `running_` stays true throughout (same contract as the ErrorDisconnected restart at audio_engine.cpp:293-345). `openStreams()` reads the desired-mode atomic, so whichever of the disconnect-restart / mode-switch threads wins reopens correctly; the loser sees `desired == active` and returns. iOS `Switching` = `internalStop(keepObservers: true)` + `start()` on the main queue, exactly the existing `.newDeviceAvailable` path (AudioEngine.swift:593-598).
+**Recommendation: 7A** (crossing confirmation, plus not reusing the root anchor, the one line from `SI_m7.kt`). It is
+the only option that keeps ordinary seeks working. 7B fails R4 72/72 and every step back in AtR, including case 0,
+which HEAD and a39d6d9 find. That is the "do not ship" regression of fixes-3 item 1.
+
+**Owner decision D1:** accept 7A with a named residue of about 6 unsound shapes in 60000. They are pinned as
+`KNOWN_UNSOUND` (step 5), against the requested 0, which no option reaches. If D1 is refused, the only other choice
+is 7B, which gives up R4 and AtR. The combination 7A + root skip has not been swept; step 8 measures it.
+
+Steps 1-6 do not depend on D1, and all of them were prototyped in scratch.
 
 ## Steps
 
-### Step 1 — Android native: mode flag, VoiceCommunication input, caps, switch thread
-Files: `android/app/src/main/cpp/audio_engine.h`, `audio_engine.cpp`, `jni_bridge.cpp`.
-1. `audio_engine.h`: after `void setFrequencyShiftEnabled(bool en) { ... }` (line 57) add
-   `void setSpeakerAecDesired(bool on);` and `bool isSpeakerAecActive() const { return speakerAecActive_.load(); }`.
-   Near `std::atomic<bool> boost_{true};` (line 120) add `std::atomic<bool> speakerAecDesired_{false}; std::atomic<bool> speakerAecActive_{false};` and a private `void scheduleModeSwitch();`.
-   Next to `static constexpr float kMaxGain = 4.0f;` (line 145) add `kSpeakerMaxGain = 2.0f; kSpeakerMasterCap = 0.7f;`.
-2. `audio_engine.cpp` `openStreams()` (line 69): read `const bool aec = speakerAecDesired_.load();` at the top. Change line 111
-   `->setInputPreset(oboe::InputPreset::VoicePerformance)` to
-   `->setInputPreset(aec ? oboe::InputPreset::VoiceCommunication : oboe::InputPreset::VoicePerformance)`.
-   Leave lines 87-88 (`setUsage(Game)`, `setContentType(Music)`) unchanged; extend the comment at 76-85 with one sentence: output stays on the media path even in speaker mode, only the input preset changes.
-   After the `LOGI("Streams started: ...` at line 181 set `speakerAecActive_.store(aec);` and include `aec=%d` in the log.
-3. `runDsp()` caps: line 239 `echo_.process(buf, numFrames, boost ? gain_.load() : 1.0f);` becomes
-   `const bool aec = speakerAecActive_.load(); float g = boost ? gain_.load() : 1.0f; if (aec) g = std::min(g, kSpeakerMaxGain); echo_.process(buf, numFrames, g);`
-   Line 246 `const float master = masterGain_.load();` becomes `float master = masterGain_.load(); if (aec) master *= kSpeakerMasterCap;`.
-4. New `setSpeakerAecDesired(bool on)`: `speakerAecDesired_.store(on); if (running_.load() && on != speakerAecActive_.load()) scheduleModeSwitch();`
-   `scheduleModeSwitch()`: copy the body shape of `handleInputReadFailure()` (lines 348-380): detached thread, `sleep_for(kRestartDebounce)`, `lock_guard(lifecycleLock_)`, `if (!running_) return; if (speakerAecDesired_ == speakerAecActive_) return;` then `generation_++`, `closeStreams(); if (!openStreams()) { closeStreams(); running_.store(false); } else generation_++;`. Guard re-entry with a `std::atomic<bool> modeSwitchPending_` the same way `inputFailurePending_` is used (header line 143).
-   Do not touch `start()`/`stop()` (lines 46-67); `start()` already calls `openStreams()` which now honours the flag.
-5. `jni_bridge.cpp`: before `}  // extern "C"` (line 133) add
-   `Java_com_dailightstudio_echomic_AudioEnginePlugin_nativeSetSpeakerAec(JNIEnv*, jobject, jboolean on)` -> `gEngine->setSpeakerAecDesired(on == JNI_TRUE)` and
-   `..._nativeIsSpeakerAecActive(JNIEnv*, jobject) -> jboolean`.
-Verify: apk build (x64) compiles; logcat on emulator shows `aec=0` with today's behaviour (Kotlin not yet calling the new JNI). Reviewer: lock order unchanged (only `lifecycleLock_`), no lock taken on the audio thread.
+### Step 1. Session sim: the exact right-place check, and assert it (test only)
+PT:574, current:
+```kotlin
+                val rightPlace = got >= 0 && main.at == ((got - warm) / au).toInt() + s.lead
+```
+Replace it with the place the resume actually used:
+`val rightPlace = got >= 0 && main.at == usedPOf(index) + s.lead`, where `usedPOf` reads the private field `usedP`
+(SI:100) by reflection, like `provFromField` at PT:321-322. The old line counts the lead twice: `got` is already in
+file frames.
 
-### Step 2 — Android Kotlin: policy, speaker detection, live switching, unplug behaviour
-File: `android/app/src/main/kotlin/com/dailightstudio/echomic/AudioEnginePlugin.kt`.
-1. Field `private var speakerAecPolicyAuto = true` (next to `stopReason`, line 46). Externals at line 307: add `private external fun nativeSetSpeakerAec(on: Boolean)` and `private external fun nativeIsSpeakerAecActive(): Boolean`.
-2. `routeInfo()` (lines 239-260): extract the device loop into `private fun outputKind(): String` (returns "speaker"|"wired"|"bluetooth"); `routeInfo()` adds `info["mode"] = if (nativeIsSpeakerAecActive()) "speaker_aec" else "raw"`. Emulator note: `getDevices(OUTPUT)` on the x86_64 emulator reports only the built-in speaker, so `outputKind()=="speaker"` and AEC mode will be requested — expected.
-3. `private fun applyDesiredMode() = nativeSetSpeakerAec(speakerAecPolicyAuto && outputKind() == "speaker")`.
-   Call it (a) in `"start" ->` before `val ok = nativeStart()` (line 89); (b) in `pushRoute()` (line 268) before the event is built; (c) in a new method case `"setSpeakerAec" -> { speakerAecPolicyAuto = call.argument<Boolean>("enabled") ?: true; applyDesiredMode(); result.success(null) }` placed after the `"setFrequencyShift"` case (lines 152-156).
-4. Noisy receiver (line 216-230): replace `endSession(reason = "unplug")` at line 220 with
-   `if (speakerAecPolicyAuto) nativeSetSpeakerAec(true) else endSession(reason = "unplug")`.
-   The native ErrorDisconnected restart (audio_engine.cpp:293-345) will also fire for the unplugged stream; both paths reopen with `speakerAecDesired_ == true` (see state machine).
-Verify: analyze + x64 apk; emulator: Start -> logcat `aec=1`; `adb shell cmd media.audio_policy`-free check: call `routeInfo` via the UI (Step 4) later. A failed VoiceCommunication open on the emulator would surface as `Failed to open input stream` — if so, fall back is Step 6.
+After the play loop (PT:575-585), count `got >= 0 && !rightPlace && !astray` into `silentWrong`, and add each such
+seed to a `silentShapes` set.
 
-### Step 3 — iOS: voice processing in speaker mode, caps, live switching
-Files: `ios/Runner/AudioEngine.swift`, `ios/Runner/AudioEnginePlugin.swift`.
-1. `AudioEngine.swift` state (near `private var isReconfiguring = false`, line 201): `var speakerAecPolicyAuto = true`, `private(set) var speakerAecActive = false`.
-   Add `private func routeIsBuiltInSpeaker() -> Bool` = `currentRoute.outputs.contains { $0.portType == .builtInSpeaker || $0.portType == .builtInReceiver }` (same port set `routeInfo()` maps to "speaker", line 404) and `private func desiredSpeakerAec() -> Bool { speakerAecPolicyAuto && routeIsBuiltInSpeaker() }`.
-2. `start()` (line 267): after `try configureSession()` (line 272) and before `let inputFormat = engine.inputNode.outputFormat(forBus: 0)` (line 279) insert:
-   ```swift
-   let aec = desiredSpeakerAec()
-   if engine.inputNode.isVoiceProcessingEnabled != aec { try engine.inputNode.setVoiceProcessingEnabled(aec) }
-   if aec {
-       engine.inputNode.isVoiceProcessingAGCEnabled = false
-       if #available(iOS 17.0, *) {
-           engine.inputNode.voiceProcessingOtherAudioDuckingConfiguration =
-               AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: true, duckingLevel: .min)
-       }
-   }
-   speakerAecActive = aec
-   ```
-   `setVoiceProcessingEnabled` throws and must run while the engine is stopped — true at this point. The format guard at 285-287 already covers a 0 Hz format after the toggle.
-3. `renderSource()` caps: line 676 `echo.process(scratch, frameCount: count, gain: boostEnabled ? gain : 1)` -> `gain: min(boostEnabled ? gain : 1, speakerAecActive ? 2.0 : 4.0)`; line 682 `let vol = masterVolume` -> `let vol = masterVolume * (speakerAecActive ? 0.7 : 1.0)`.
-4. Route observer: `.oldDeviceUnavailable` (lines 569-580): keep the stop when `!speakerAecPolicyAuto`; otherwise do the live reconfigure (`isReconfiguring = true; internalStop(keepObservers: true); _ = start(); isReconfiguring = false`, as 593-598). `.newDeviceAvailable` guard (lines 590-592): extend the condition with `|| self.speakerAecActive != self.desiredSpeakerAec()` so plugging in headphones switches back to raw even when the format is unchanged.
-   Add `func setSpeakerAec(_ auto: Bool)`: set the policy; if `isRunning && speakerAecActive != desiredSpeakerAec()` run the same reconfigure block on `DispatchQueue.main.async`.
-5. `routeInfo()` (line 411): `info["mode"] = speakerAecActive ? "speaker_aec" : "raw"`.
-6. `AudioEnginePlugin.swift`: after `case "setFrequencyShift"` (lines 86-90) add `case "setSpeakerAec": if let enabled = (call.arguments as? [String: Any])?["enabled"] as? Bool { engine.setSpeakerAec(enabled) }; result(nil)`.
-Verify: no local compiler — `git push` triggers the CI `ios` job; a compile error there means an API name above is wrong (check Apple docs for `AVAudioInputNode`). Reviewer: confirm `setVoiceProcessingEnabled` is never called while `engine.isRunning`.
+At PT:607-609, print `wrong place, not astray: $silentWrong resumes in ${silentShapes.size} shapes`, and assert
+`silentShapes.size <= SESSION_SILENT_RATE * shapes`. Add the constant next to `SESSION_ASTRAY_RATE` at PT:672, sized
+from the number this step measures at the default 2400 sims, with that number in its doc. The measured baseline at
+30000 sims is HEAD 83 shapes and 995 resumes, with right-place astray 8 (`.scratch/arch-sf4/cur2_s.txt`).
 
-### Step 4 — Dart: channel API, prefs, UI, analytics
-Files: `lib/audio_engine.dart`, `lib/analytics.dart`, `lib/home_screen.dart`.
-1. `audio_engine.dart`: after `setFrequencyShift` (lines 95-97) add `Future<void> setSpeakerAec(bool enabled)` invoking `'setSpeakerAec', {'enabled': enabled}`. `RouteInfo` (103-121): add `final bool speakerAec;` parsed from `raw['mode'] == 'speaker_aec'` (default false).
-2. `analytics.dart` line 36-39: `echoStart(AudioOutput output, double? latencyMs, bool speakerAec)` adds `'mode': speakerAec ? 'speaker_aec' : 'raw'`. Update the call at `home_screen.dart:417` to pass `_speakerAec`.
-3. `home_screen.dart`:
-   - Constants near `_kFreqShiftKey` (line 44): `const String _kSpeakerAecKey = 'speakerAec'; const bool _kDefaultSpeakerAec = true;`. State next to `_freqShiftEnabled` (97): `bool _speakerAecAuto = _kDefaultSpeakerAec; bool _speakerAec = false;`.
-   - `_loadPrefs` (261) / `_savePrefs` (279) / `_resetAdvanced` (308, 316): read/write/reset `_speakerAecAuto` alongside freqShift; `_resetAdvanced` also calls `_engine.setSpeakerAec(_speakerAecAuto)`.
-   - `_applyRoute` (190-197): `_speakerAec = info.speakerAec;`.
-   - `_runningStatus()` (185-188): prefix `_speakerAec ? '스피커 모드 · ' : ''`.
-   - `_showRouteHint()` (210): speaker text becomes `_speakerAec ? '스피커 모드: 하울링을 자동으로 줄입니다. 이어폰을 쓰면 더 또렷합니다.' : '스피커로 쓰면 하울링이 생길 수 있습니다. 이어폰을 권장합니다.'`. First-run guide line 234 and the first-3-sessions snackbar (393): reword to `'스피커로 쓰면 스피커 모드가 자동으로 켜져 하울링을 줄입니다. 이어폰을 쓰면 더 또렷합니다.'`.
-   - `_toggle()` setters block (399-409): add `await _engine.setSpeakerAec(_speakerAecAuto);` after `setFrequencyShift`. `_stoppedMessage` (64-68) unchanged — "unplug" now only happens with policy off.
-   - 고급 설정: after the `'하울링 억제'` SwitchListTile (614-625) add a SwitchListTile `title: '스피커 모드 자동'`, subtitle `_speakerAecAuto ? '스피커로 쓰면 에코 제거를 자동으로 켭니다' : '항상 끕니다 (하울링 주의)'`, `onChanged: (v) { setState(() => _speakerAecAuto = v); _engine.setSpeakerAec(v); _savePrefs(); }`, same `contentPadding/dense` as the switch above.
-Verify: analyze clean; x64 apk; emulator: status reads `스피커 모드 · 실행 중 ...`, toggling the switch mid-session flips the status within ~0.5 s and logcat shows a close/reopen with `aec=0/1`; switch persists across restart.
+Also add a test `sessionWrongPlaceSeeds` that runs the session sim on seeds 20000 and 29168 and prints their count.
+Do not assert it here; step 7 sets the assertion.
 
-### Step 5 — Real-device validation checklist (no code; owner runs, reviewer records)
-Android phone + iPhone: (1) speaker: no howl at default master, voice not pumping on a held note (RISK #3); (2) plug wired mid-session: status drops `스피커 모드`, latency readout returns to today's value; unplug: engine keeps running, status gains `스피커 모드`, no howl burst > 1 s; (3) YouTube MR volume unchanged when Start is pressed (Android: proves no comm-mode ducking; iOS 17: proves `.min` ducking); (4) Android: output actually on loudspeaker not earpiece with the VoiceCommunication input preset (RISK #1b); (5) logcat `Streams started` burst size in AEC mode vs raw (latency cost of the AEC capture path). Emulator cannot answer any of these.
+Fix the stale doc at PT:262-264. Its current text, "(A probe that lands on what an anchor or an earlier probe read
+is the same landing, ... P5 unexplained went from 14 to 3 of 30000 shapes. ...)", credits the `same` detection,
+which was removed. Replace it with a sentence on what is left of the class (the borderline cases), without the
+`same` claim.
 
-### Step 6 — Contingency (only if Step 5 (1) shows no cancellation on Android)
-`audio_engine.cpp` input builder (line 104-118): add `->setSessionId(aec ? oboe::SessionId::Allocate : oboe::SessionId::None)` (API 28+, minSdk is 24 — guard with `__ANDROID_API__`/runtime SDK check passed from Kotlin). Expose `nativeGetInputSessionId()`; in Kotlin after a successful start and after each `route` event, `if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(id)?.enabled = true`, releasing the previous instance in `endSession()`. Accept the MMAP/latency loss in speaker mode only.
+Done when: PT compiles, and gradle `:app:testDebugUnitTest` shows the new print with the assert green at the
+default seeds.
+
+### Step 2. Time base: no drift on chained resumes (SI only, plus one test)
+Root cause: SI:263 `offsetUs = times[p] - t` takes `times[p]`, which may itself be an appended time. Each hop adds
+the extractor's µs truncation (always the same sign). Measured with `.scratch/arch-sf4/drift/Drift.kt` on HEAD: the
+worst time is -14 µs after 30 hops, and 1471 samples are a PCM frame off.
+
+Fix by snapping to the frame grid (prototype `SI_drift.kt`: 0 µs and 0 frames off after 30 hops):
+- SI:88: add the fields `snapRate = 0`, `baseFrame = 0L` and `baseExt = 0L`.
+- SI:130 (`atStart`) and SI:140 (`lost`): add `snapRate = 0` next to `offsetUs = 0`.
+- SI:151, current `val t = timeUs + offsetUs`, becomes
+  `val t = if (snapRate > 0) (baseFrame + frameOf(timeUs - baseExt, snapRate)) * 1_000_000L / snapRate else timeUs + offsetUs`.
+- After SI:263, add `snapRate = rate; baseFrame = frameOf(times[p], rate); baseExt = t`.
+
+Test in UT: a file of 40000 distinct hashes with a clean linear map. Feed 0..2000, then do 30 times: resume to
+`size - 50` and feed 400. After each hop, assert that `frameOf(times[i], rate) == i * au` for every i < size,
+reading `times` by reflection. This fails on HEAD (hop 26 or later).
+
+### Step 3. A probe past what was read is past, even with an anchor in the index above it (seed 46709)
+Root cause: at SI:640, `if (aT[i] > t && aHi[i] < size) return R_UNKNOWN` returns before `past(t)`. In 46709 the
+probe at 31.94 s landed on the unread 2287 (a full run, nowhere in the index). It said nothing because an anchor above
+it (35.08 s) was on a copy. The later seek at 32.74 s, on another copy, was then taken.
+
+SI:636-644, current:
+```kotlin
+    private fun unmatched(t: Long, h: IntArray, n: Int): Int {
+        var below = false
+        for (i in 0 until aN) {
+            if (aT[i] < t) below = true
+            if (aT[i] > t && aHi[i] < size) return R_UNKNOWN
+        }
+        // With none before it, it may be on the samples the decoder fed before the index was there.
+        return if (below || !inLead(h, n)) past(t) else R_UNKNOWN
+    }
+```
+Change it so the loop only sets `above = true` for that condition. Then, if `above && n >= RUN && !inLead(h, n)` and
+`scan(h, s, 0, -1)` finds `sCount == 0` for each `s` in `0..1` with `n >= s + RUN`, return `past(t)`. `past` already
+turns the anchors above into past ones (SI:660-667). Otherwise keep the old returns. (Prototype: `SI_fx.kt`.)
+
+Done when: seed 46709 passes (`-DseedFrom=46709 -Dseeds=46709`), and a UT case rebuilds the 46709 shape (PT's
+`shapeOf(46709, Random(46709))`) and asserts no wrong place.
+
+### Step 4. P5 closeness: seeds 8618 and 26022 (SI `search`/`gapMode`)
+- **26022.** The weak anchors `1386..INF` (51.93-52.58 s) are neither A nor B for g=1429. `gap()` (SI:425-444) does
+  not use them as points, so mode 1 bisects a gap that holds them, and `used()` pushes the probes down toward A.
+  Fix: in `gap()`, after the unknowns loop (SI:430-435), also add every `aT[i]` with `tA < aT[i] < tB` and
+  `aLo[i] <= g` as a point. Size `pts` as `LongArray(uN + aN + 2)` (SI:426).
+- **8618.** The unknowns in the silence straddle g (some candidates at or before g, some after). `gapMode` (SI:531-545)
+  sees only `uMax > g`, so it always returns 0, the gap on A, and never probes just above 54.37 s.
+  Fix: record `wMin`:
+  - add a field next to `wMax` (SI:117), reset it at SI:591, and set `wMin = sInMin` beside `wMax = sInMax` at SI:629;
+  - add `uMin` next to `uMax` (SI:379), with its stores at SI:495, SI:513 and SI:517;
+  - pass `uMin` to `gapMode` (SI:447, SI:465);
+  - in `gapMode`, before `lo < 0 || uMax[lo] > g -> 0`, add
+    `lo >= 0 && uMax[lo] > g && uMin[lo] in 0..g -> 2` (the largest gap).
+
+  Prototype `SI_p5.kt`/`SI_fx.kt`: each seed passes, 8618 in 29 probes.
+
+Done when: both seeds pass and the 60k sweep (step 8) shows no rise in P5 unexplained (HEAD: 2 in 1-30000, 9 in
+30001-60000).
+
+### Step 5. Pins and ceilings (test only)
+- PT:669 `PINNED`: add 16774, 25431, 26098 (mutant-sensitive seeds from the review), 46709 (step 3), 8618 and
+  26022 (step 4). Pin a seed only if it passes after steps 3-4 (26098 waits for step 8 under 7A). Seeds that still fail go into a new `KNOWN_UNSOUND` list. After steps 3-4 that is
+  39198, 39949, 43400, 45950, 50371, 52736, 57677 (`fx_b.txt`). After 7A it is about 26098, 39198, 39949, 50371,
+  52736, 57677; step 8 sets the final list. Give it the doc "copy appended at the index end, see D1".
+  A test runs them and asserts each fails only with the known message. Remove a seed from that list once it passes.
+- PT:658 `SESSION_PINNED`: add 8363 and 12164 (and 20000 and 29168, once step 7 settles them).
+- PT:680 `PROVISIONAL_RATE = 0.08` does not catch a return to all-provisional (6.5%). Replace the rate with an
+  absolute ceiling, `PROVISIONAL_CEILING` = the count measured at the default 1500 seeds after step 7 plus 2, and
+  assert at PT:642 `prov <= PROVISIONAL_CEILING`. Then all-provisional (which multiplies the class) fails it.
+
+### Step 6. Committed repros (test only; the asserts land with step 7)
+Copy these into UT as tests. Each asserts what step 7 must deliver:
+- `skipPastAfterRewind` from `.scratch/review-sf3/x4/R4.kt`: assert NOT_KNOWN == 0 of 288 (7A) or <= 72 (7B).
+- `armingThenRewind`, both cases, from `.scratch/review-sf3/extra/ReviewUnit3.kt:71-89`. Case 1: read 0..2000, back to
+  1500, skip to 2400, play to 25000. In both cases the seeks back to 24800, 24000, 22000, 15000 and 5000 are each
+  found within 1 s (7A).
+- `residue` from ReviewUnit3.kt:31-47: assert no "WRONG PLACE", meaning `got < 0 || pOf(got) == c.at`.
+  HEAD fails all 4 cases.
+
+These are the PROV_REACH mutant killers. R4 fails any distance gate that leaves the provisional mark on after a skip
+past what was read. Run `.scratch/review-sf3/x4/mutres.txt`'s mutants (r16, r24, reach48, refreshAll), plus "no
+cross" and "cross always confirms" for 7A. Each must fail at least one default test.
+
+### Step 7. Provisional mechanism (blocked on D1)
+Common to both options:
+- Delete `provArmed` (SI:110, :250, :265) and `PROV_REACH` (SI:806-807).
+- At SI:197, every append while `!checked` starts the provisional stretch:
+  `if (!checked && provFrom == INF) { provFrom = size; rootT = usedT; rootP = usedP }`, with two new fields next
+  to `usedP` (SI:100). Clear them where `provFrom = INF` is set (SI:167, :180, :183).
+- Rewrite the class doc at SI:64-76 to say this, with the conflict sentence above.
+
+**7B (strict).** Nothing more.
+
+**7A (crossing confirmation)**: port `cross` and `rejectRoot` verbatim from `.scratch/arch-sf4/SI_m2.kt` (the
+measured variant).
+- After `val meter = Meter()` (SI:231), add `crossUsed = 0`. Then, if `provFrom < size && provFrom <= g + RUN`, run
+  `try { cross(CountingCursor(probe, meter), meter) } catch (e: Exception) { return NOT_KNOWN }`.
+- The cross seek counts as probe 1 of `PROBES_MAX`: set `crossUsed = 1` at its `seekTo`, and start `search` with
+  `var probes = crossUsed; crossUsed = 0` at SI:383. Without this the prototype reached 33 probes (`m_a.txt`: 194
+  failures).
+- `cross` does the following:
+  - Take the lowest strong anchor with `aT < rootT`, `aLo + RUN <= provFrom` and `aLo < rootP`, or (0, 0) if there
+    is none.
+  - Aim at `max(xL, provFrom - ((CURSOR_BUDGET/2)/3 - RUN - 2))`. Get the seek time by interpolating between that
+    anchor and (rootT, rootP).
+  - Read RUN+1 hashes and take a strong landing c (s = 0 or 1).
+  - Not strong: if the run is nowhere in the index and not `inLead`, call `rejectRoot`; otherwise it is
+    inconclusive.
+  - If `c > rootP + 1`, call `rejectRoot`.
+  - Otherwise compare forward up to `min(size, provFrom + RUN)` within about half the budget. A mismatch or EOF at
+    `i >= provFrom` calls `rejectRoot`; an earlier mismatch is inconclusive. A full match confirms (`provFrom = INF`).
+- `rejectRoot()`: `copied(minOf(rootP, maxOf(0, provFrom - COPY_REACH)), provFrom - RUN)`, then `size = provFrom`,
+  `aN = 0`, clamp `softSize`, `if (next > size) next = -1`, and clear prov/root.
+- `best()` (SI:272-281): after `if (!aStrong[i] || aLo[i] > g) continue`, add
+  `if (provFrom < size && rootT >= 0 && aT[i] == rootT) continue`. While unconfirmed, the root may be a copy. This
+  turns residue's 4 WRONG places into NOT_KNOWN (measured in `SI_m7.kt`).
+
+Known residue of 7A: the cross landing is itself on the same copy (26098: the aim follows the root's seek time into
+the copy), or the copy runs on identically for more than RUN samples past the index end (57677, 39949). Do not widen
+the comparison or change the aim in this step. `SI_m7.kt` tried both and measured worse (6 failures in 1-30000).
+
+### Step 8. Validation (reviewer)
+- 60k sweep in two halves via `.scratch/arch-sf4/run.sh` with PT copied in. Soundness failures must equal exactly
+  the `KNOWN_UNSOUND` list of the chosen D1 option, and no others.
+- R4 per the D1 option. Session asserts green. Most probes <= 32, most calls <= 1024.
+- Mutants from step 6 killed. `cd android && ./gradlew :app:testDebugUnitTest` green with
+  JDK `C:\UnityEditors\6000.3.25f1\Editor\Data\PlaybackEngines\AndroidPlayer\OpenJDK`.
