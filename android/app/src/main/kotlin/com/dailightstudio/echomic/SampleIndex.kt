@@ -1032,11 +1032,18 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
  * does when it is not asked is what this class does (the JVM cannot build a [PcmDecoder], `MediaExtractor` is
  * not there; this can be built, and is, in SampleIndexTest).
  *
- * [main]: the decoder's own extractor. [openProbe]: opens the second one, at the first [resume] that has an index.
+ * [main]: the decoder's own extractor at the start; after a [resume] that found a place it may be the one that was the
+ * probe (see [SampleIndex.witness]: the one that read in order to the end of the index stays there). [openProbe]:
+ * opens the second one, at the first [resume] that has an index, and a new one after each rotation. Three extractors
+ * at most: the decoder's, the witness, the probe.
  */
-internal class Checkpoints(private val main: SampleCursor, private val openProbe: () -> SampleCursor) {
+internal class Checkpoints(main: SampleCursor, private val openProbe: () -> SampleCursor) {
+    /** The cursor of the extractor the decoder reads: after a [resume] that found a place it may be the one that was the probe. */
+    var main: SampleCursor = main
+        private set
     private var index: SampleIndex? = null
     private var probe: SampleCursor? = null
+    private var witness: SampleCursor? = null  // the one left at the end of the index (see SampleIndex.witness)
     private var fedFromStart = 0  // samples fed since the first of the file; -1 after a seek to anywhere else
 
     /** Set by [keep] only: nothing else makes the index. */
@@ -1074,10 +1081,20 @@ internal class Checkpoints(private val main: SampleCursor, private val openProbe
         } catch (e: Exception) {
             return SampleIndex.NOT_KNOWN
         }
+        // The decoder's extractor read in order to the end of the index: it stays there, and what is appended after
+        // this resume is compared with what it reads. The probe is put on the place and is the decoder's from now on.
+        val stays = ix.witness == null && ix.readToEnd
         val at = try {
-            ix.resume(p, main, frame, rate, from)
+            ix.resume(p, if (stays) p else main, frame, rate, from)
         } catch (e: Exception) {
-            SampleIndex.LOST  // the decoder's own extractor failed on the way to the place
+            SampleIndex.LOST  // the extractor that was to be put on the place failed on the way
+        }
+        if (stays && at >= 0) {
+            val dropped = witness  // one the index dropped: the next probe (three extractors at most)
+            ix.witness = main
+            witness = main
+            main = p
+            probe = dropped
         }
         if (at >= 0) fedFromStart = -1
         return at

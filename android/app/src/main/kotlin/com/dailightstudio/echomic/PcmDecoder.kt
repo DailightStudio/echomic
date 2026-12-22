@@ -75,7 +75,7 @@ class PcmDecoder private constructor(private val attach: (MediaExtractor) -> Uni
     override var durationUs = 0L
         private set
 
-    private val extractor = MediaExtractor()
+    private var extractor = MediaExtractor()  // the one the codec is fed from: after a resumeAt it may be the probe
     private var codec: MediaCodec? = null
     private val info = MediaCodec.BufferInfo()
 
@@ -98,15 +98,15 @@ class PcmDecoder private constructor(private val attach: (MediaExtractor) -> Uni
     private var maxInput = 0
     private var scratch: ByteBuffer? = null
     private var track = -1
-    private val cursor = cursorOf(extractor)
+    private val extractors = arrayListOf(extractor)  // every one opened, for close()
 
     // The index of what was fed to the codec, and a second extractor on the same file, opened by the first
     // [resumeAt] (the place is looked for with this one, so the decoder's own stays where it is until the place is
-    // found). Only when asked for: [keepCheckpoints].
-    private val checkpoints = Checkpoints(cursor) { openProbe() }
-    private var probe: MediaExtractor? = null
+    // found, and then stays there as the witness while the probe becomes the decoder's: see [Checkpoints]).
+    // Only when asked for: [keepCheckpoints].
+    private val checkpoints = Checkpoints(ExCursor(extractor)) { openProbe() }
 
-    private fun cursorOf(ex: MediaExtractor) = object : SampleCursor {
+    private inner class ExCursor(val ex: MediaExtractor) : SampleCursor {
         override fun seekTo(us: Long) = ex.seekTo(us, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
         override fun timeUs() = ex.sampleTime
         override fun hash(): Int {
@@ -125,8 +125,8 @@ class PcmDecoder private constructor(private val attach: (MediaExtractor) -> Uni
             ex.release()
             throw e
         }
-        probe = ex
-        return cursorOf(ex)
+        extractors += ex
+        return ExCursor(ex)
     }
 
     init {
@@ -213,6 +213,7 @@ class PcmDecoder private constructor(private val attach: (MediaExtractor) -> Uni
     override fun resumeAt(frame: Long, from: Long): Long {
         val c = codec ?: throw IOException("closed")
         val at = checkpoints.resume(frame, sampleRate, from)
+        extractor = (checkpoints.main as ExCursor).ex
         if (at == SampleIndex.NOT_KNOWN) return -1
         if (at < 0) {
             // LOST: the decoder's extractor was moved and is not where the probe's was, so it is not known where
@@ -249,9 +250,8 @@ class PcmDecoder private constructor(private val attach: (MediaExtractor) -> Uni
             try { c.stop() } catch (e: Exception) { }
             try { c.release() } catch (e: Exception) { }
         }
-        try { extractor.release() } catch (e: Exception) { }
-        try { probe?.release() } catch (e: Exception) { }
-        probe = null
+        for (ex in extractors) try { ex.release() } catch (e: Exception) { }
+        extractors.clear()
     }
 
     // Makes curBuf hold at least one byte of PCM; false at end of stream.

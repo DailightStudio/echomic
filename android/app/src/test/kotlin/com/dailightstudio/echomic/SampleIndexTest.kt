@@ -430,12 +430,16 @@ class SampleIndexTest {
     }
 
     // ... and when it is asked, from the sample it is on: the ones before were fed without a hash, and a read from
-    // the start goes by them. The second extractor is opened by the first [resume], not before.
+    // the start goes by them. The second extractor is opened by the first [resume], not before. The decoder's own,
+    // which read to the end of the index, stays there (the witness) and the second becomes the decoder's.
     @Test fun aDecoderThatWasAskedKeepsTheIndexAndOpensTheSecondExtractorWhenItResumes() {
         val count = 23_000
-        val c = Cursor(count, linear(secondsOf(count) + 500_000, count), { SampleIndex.hashOf(sampleBytes(it), 4) })
+        val bytes = { i: Int -> SampleIndex.hashOf(sampleBytes(i), 4) }
+        val map = linear(secondsOf(count) + 500_000, count)
+        val c = Cursor(count, map, bytes)
         var opened = 0
-        val cp = Checkpoints(c) { opened++; c.probe }
+        val opens = ArrayList<Cursor>()
+        val cp = Checkpoints(c) { opened++; Cursor(count, map, bytes).also { opens += it } }
         c.at = 6
         repeat(6) { cp.fed(sampleBytes(it), 4, 0) }  // what the open fed
         cp.keep()
@@ -446,16 +450,90 @@ class SampleIndexTest {
         }
         assertFalse(cp.probing)
         assertEquals(0, opened)
-        assertOnTheFrameItSays(c, cp.resume(300L * rate, rate, -1), 300L * rate)
+        assertTrue(cp.main === c)
+        val got = cp.resume(300L * rate, rate, -1)
+        assertOnTheFrameItSays(opens[0], got, 300L * rate)
         assertEquals(1, opened)
-        assertTrue(c.probe.seeks > 0)
-        assertOnTheFrameItSays(c, cp.resume(60L * rate, rate, -1), 60L * rate)
+        assertTrue("the decoder's extractor is the one that was the probe", cp.main === opens[0])
+        assertTrue("the old one stays at the end of the index", c.at == count && c.seeks == 0)
+        assertTrue(opens[0].seeks > 0)
+    }
+
+    @Test fun aThirdResumeAddsNoExtractor() {
+        val count = 23_000
+        val bytes = { i: Int -> SampleIndex.hashOf(sampleBytes(i), 4) }
+        val map = linear(secondsOf(count) + 500_000, count)
+        val c = Cursor(count, map, bytes)
+        var opened = 0
+        val cp = Checkpoints(c) { opened++; Cursor(count, map, bytes) }
+        cp.keep()
+        while (c.timeUs() >= 0) {
+            cp.fed(sampleBytes(c.at), 4, c.timeUs())
+            c.advance()
+        }
+        var got = cp.resume(300L * rate, rate, -1)
         assertEquals(1, opened)
+        assertOnTheFrameItSays(cp.main as Cursor, got, 300L * rate)
+        got = cp.resume(60L * rate, rate, -1)
+        assertEquals(2, opened)
+        assertOnTheFrameItSays(cp.main as Cursor, got, 60L * rate)
+        assertTrue("two resumes left no witness behind", c.at == count)
+        got = cp.resume(200L * rate, rate, -1)
+        assertEquals(2, opened)
+        assertOnTheFrameItSays(cp.main as Cursor, got, 200L * rate)
         // A decoder that was moved by a seek nothing checked has no start to count from.
-        val moved = Checkpoints(c) { c.probe }
+        val moved = Checkpoints(c) { c }
         moved.seeked(5_000_000L)
         moved.keep()
         assertFalse(moved.hasCheckpoints)
+    }
+
+    // A resume that finds no place moves nothing the decoder reads with: the extractor stays the decoder's.
+    @Test fun aResumeThatFindsNoPlaceLeavesTheDecodersExtractorTheDecoders() {
+        val count = 23_000
+        val bytes = { i: Int -> SampleIndex.hashOf(sampleBytes(i), 4) }
+        val map = linear(secondsOf(count), count)
+        val c = Cursor(count, map, bytes)
+        val cp = Checkpoints(c) { Cursor(count, map, bytes) }
+        cp.keep()
+        while (c.timeUs() >= 0) {
+            cp.fed(sampleBytes(c.at), 4, c.timeUs())
+            c.advance()
+        }
+        val seeks = c.seeks
+        assertEquals(SampleIndex.NOT_KNOWN, cp.resume(300L * rate, rate, 300L * rate))  // the decoder is on the target: no place behind it to go to
+        assertTrue(cp.main === c)
+        assertEquals(count, c.at)
+        assertEquals(seeks, c.seeks)
+    }
+
+    // The decoder's extractor, put by a resume on a long copy, is astray at the first sample that is not the file's.
+    @Test fun anExtractorPutOnALongCopyIsAstrayAtTheFirstSampleThatIsNotTheFiles() {
+        val n = 16_000
+        val shown = { i: Int -> if (i in 9_000 until 11_500) i - 6_000 else i }  // the stretch 3000..5500 is in the file again at 9000
+        val bytes = { i: Int -> SampleIndex.hashOf(sampleBytes(shown(i)), 4) }
+        val t3 = secondsOf(3_000)
+        val map = { us: Long -> if (us < t3) us * n / secondsOf(n) else us * n / secondsOf(n) + 6_000 }
+        val c = Cursor(n, map, bytes)
+        val cp = Checkpoints(c) { Cursor(n, map, bytes) }
+        cp.keep()
+        while (c.at < 5_000) {
+            cp.fed(sampleBytes(c.at), 4, c.timeUs())
+            c.advance()
+        }
+        val got = cp.resume(3_600L * au, rate, -1)
+        assertTrue("found", got >= 0)
+        val d = cp.main as Cursor
+        val p = ((got - SampleIndex.warmFrames(rate)) / au).toInt()
+        assertEquals("on the copy of the place", p + 6_000, d.at)
+        repeat(5_000 - p + 500) {
+            assertFalse("astray inside what the copy shares", cp.astray)
+            cp.fed(sampleBytes(shown(d.at)), 4, d.timeUs())
+            d.advance()
+        }
+        assertFalse(cp.astray)
+        cp.fed(sampleBytes(shown(d.at)), 4, d.timeUs())
+        assertTrue("astray at the sample that is not the file's", cp.astray)
     }
 
     // ---- The redesign of the search (.agent_handoff/waveform_search_redesign.md): the review of round 10. ----
