@@ -425,7 +425,10 @@ void main() {
       expect(captions(tester), empty);
     });
 
-    testWidgets('sharing the card releases the hold', (tester) async {
+    // Round 16: the card is still there after Share, so is the hold (the next
+    // Record would move the buttons otherwise); closing it gives them back.
+    testWidgets('sharing the card keeps the hold until it is closed',
+        (tester) async {
       window(tester, const Size(360, 350), 1.0);
       await pumpHome(tester);
       await start(tester);
@@ -437,6 +440,9 @@ void main() {
       await shown(tester);
       expect(captions(tester), isNot(reference(1.0, 350)));
       press(tester, cardButton(Icons.ios_share_rounded));
+      await shown(tester);
+      expect(captions(tester), isNot(reference(1.0, 350)));
+      press(tester, cardButton(Icons.close_rounded));
       await shown(tester);
       expect(captions(tester), reference(1.0, 350));
       await tester.pump(const Duration(seconds: 6));

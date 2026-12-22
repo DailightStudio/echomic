@@ -259,6 +259,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           } else if (type == 'record') {
             final rec = event['recording'] as bool? ?? false;
             _SavedTake? saved;
+            // A take that ends under a finger on the take buttons (Record,
+            // or Stop of the session) does not give the captions back.
+            final byTap = _userStopPending || _busy;
+            final ended = !rec && _recording;
             if (!rec && _recording) {
               var reason = event['reason'] as String? ?? 'unknown';
               if (_mrCapStop && reason == 'user') reason = kMrFreeCapReason;
@@ -300,6 +304,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               _recording = rec;
               if (rec) _saved = null; // a new take replaces the old card
               if (saved != null) _saved = saved;
+              // No card to explain the hold, and no tap to move under:
+              // a take lost on its own (error, route) gives them back.
+              if (ended && !byTap) _releaseStaleHold();
             });
             _announceCut(saved);
           } else if (type == 'route') {
@@ -390,6 +397,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final why = _saved?.why;
       if (_cutUnsaid && why != null) _say(why);
       _cutUnsaid = false;
+      if (_cutRow.held && _saved == null) setState(_releaseStaleHold);
       Reminder.cancelIfReturned();
       Purchases.init();
       Premium.refresh(); // the trial's expiry timer does not run in deep sleep
@@ -906,8 +914,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   // "파일에 에코 넣기" offers the same styles; when the sliders match none of
   // them the current settings come first, preselected.
-  void _openRecordings({bool addEcho = false}) {
-    setState(_cutRow.release);
+  Future<void> _openRecordings({bool addEcho = false}) async {
     final presets = [
       for (final p in _kPresets)
         FileEchoPreset(p.name, p.delayMs, p.feedback, p.reverb,
@@ -921,13 +928,26 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               tone: _echoTone, premium: _echoTone > 0));
       selected = 0;
     }
-    Navigator.of(context).push(MaterialPageRoute<void>(
+    await Navigator.of(context).push(MaterialPageRoute<void>(
         builder: (_) => RecordingsScreen(
               echoPresets: presets,
               echoSelected: selected,
               echoRunning: _running,
               autoAddEcho: addEcho,
             )));
+    // Back from the list: a moment that is no tap. The card is where it was
+    // (the list does not clear it), so its hold stays with it.
+    if (mounted && _cutRow.held && _saved == null) {
+      setState(_releaseStaleHold);
+    }
+  }
+
+  /// The captions' hold ([_CutRow.held]) goes at a moment that is not a tap on
+  /// the take buttons (a take lost on its own, back from the list, the app
+  /// resumed) when no card is there to
+  /// explain it. A card that is there keeps it until it is closed.
+  void _releaseStaleHold() {
+    if (_saved == null) _cutRow.release();
   }
 
   /// The take has run [elapsed] and the MR played in it: without Premium it is cut here, saved as it is.
@@ -1759,10 +1779,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                     take: _saved!,
                                     running: _running,
                                     reasonKey: _savedReason,
-                                    onShare: () {
-                                      setState(_cutRow.release);
-                                      _shareRecording(_saved!.path!);
-                                    },
+                                    onShare: () =>
+                                        _shareRecording(_saved!.path!),
                                     onOpenList: _openRecordings,
                                     onDismiss: () => setState(() {
                                       _saved = null;
@@ -1774,15 +1792,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             // The plan draws what is above the buttons. The
                             // buttons themselves are drawn one way whatever the
                             // state ([_ControlDeck]), or they would move. The
-                            // buttons move in two places only: where the
-                            // row of a cut take first takes the captions
-                            // (the cut card arrives: 39 dp at 360x350 and
-                            // 1.0x), and where the card is closed, shared or
-                            // the list opened and the captions come back
-                            // ([_CutRow.release]). Nothing moves as the row
-                            // goes, a take begins or ends, or the session
-                            // starts or stops: the captions stay clear of the
-                            // row until then ([_CutRow.held]).
+                            // buttons move in places that are no tap on
+                            // them: where the row of a cut take first takes
+                            // the captions (the cut card arrives: 39 dp at
+                            // 360x350 and 1.0x), where the card is closed,
+                            // and, with no card left, at the next moment that
+                            // is no tap ([_releaseStaleHold]). Nothing moves
+                            // as the row goes, a take begins or ends, the
+                            // card is shared or the list opened, or the
+                            // session starts or stops: the captions stay clear
+                            // of the row until then ([_CutRow.held]).
                             deck: KeyedSubtree(
                               key: const Key('controlDeck'),
                               child: _ControlDeck(
@@ -2253,10 +2272,13 @@ class _CutNoticeSlot extends MultiChildRenderObjectWidget {
 /// What the row took from the captions is kept once the row has been shown
 /// ([held]), whether the row is there or not: the row goes when a new take is
 /// started (its card goes), and the buttons it took the room for must not move
-/// under the finger that just pressed Record, Stop or Start. It is given back
-/// only when the card goes by something other than those buttons ([release]:
-/// the card is closed, shared or the list opened; a restart of the app starts
-/// with nothing held).
+/// under the finger that just pressed Record, Stop or Start. The hold goes with
+/// the card, not with the row: a plain card that replaces a cut card (the
+/// singer's own take) carries it until that card is closed, and sharing the
+/// card or opening the list leaves it, the card being there still. It is given
+/// back ([release]) when the card is closed, or, with no card left (a take
+/// that was lost with no file), at the next moment that is no tap on the take
+/// buttons: a take that ends on its own, back from the list, the app resumed. A restart of the app starts with nothing held.
 class _CutRow extends ValueNotifier<bool> {
   _CutRow() : super(false);
 
@@ -2267,11 +2289,11 @@ class _CutRow extends ValueNotifier<bool> {
   bool _held = false;
 
   /// Whether the captions keep clear of the row, row or no row: it was shown
-  /// and nothing but the take buttons has taken its card since.
+  /// and its card (or a plain one in its place) is there, or nothing but the
+  /// take buttons has acted since.
   bool get held => _held;
 
-  /// The card went by something else than the take buttons: the captions come
-  /// back (the caller rebuilds the deck).
+  /// The captions come back (the caller rebuilds the deck).
   void release() => _held = false;
 
   @override
