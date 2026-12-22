@@ -665,6 +665,20 @@ class SampleIndexPropertyTest {
         assertTrue("P5: $p5Failures", p5Failures.isEmpty())
     }
 
+    /**
+     * The shapes of [KNOWN_UNSOUND] fail, and only with the soundness message (the extractor is left on a sample the
+     * frame does not say). One that passes is no longer known unsound: take it out of the list, and into [PINNED].
+     */
+    @Test fun knownUnsoundShapesFailOnlyWithTheKnownMessage() {
+        for (seed in KNOWN_UNSOUND) {
+            failures.clear()
+            runShape(seed)
+            assertTrue("seed $seed passes now: take it out of KNOWN_UNSOUND", failures.isNotEmpty())
+            val other = failures.filter { !it.contains(": the extractor is on ") || !it.contains(", the frame says ") }
+            assertTrue("seed $seed fails with another message: $other", other.isEmpty())
+        }
+    }
+
     @Test fun searchAgainstABruteForceOracle() {
         val t0 = System.nanoTime()
         for (seed in SEED_FROM..SEEDS) runShape(seed)
@@ -687,8 +701,8 @@ class SampleIndexPropertyTest {
         println("P5 exempt: $edge of ${stats.edgeAsked} asked in the class, ceiling $EXEMPT_CEILING")
         assertTrue("the exempt class grew: $edge", edge <= EXEMPT_CEILING)
         val prov = p5Failures[PROVISIONAL]?.size ?: 0
-        println("P5 provisional: $prov of ${stats.provAsked} asked in the class (of ${stats.p5Asked} asked), ceiling rate $PROVISIONAL_RATE of the asked")
-        assertTrue("the provisional class grew: $prov of ${stats.p5Asked}", prov <= PROVISIONAL_RATE * stats.p5Asked)
+        println("P5 provisional: $prov of ${stats.provAsked} asked in the class (of ${stats.p5Asked} asked), ceiling $PROVISIONAL_CEILING")
+        assertTrue("the provisional class grew: $prov of ${stats.p5Asked}", prov <= PROVISIONAL_CEILING)
         println("aliased ceiling $ALIASED_CEILING")
         assertTrue("an unread copy is the only place the extractor may not be on: ${stats.aliased} times", stats.aliased <= ALIASED_CEILING)
         assertTrue("the run is only worth something if it asked: ${stats.searched} searched", stats.searched >= 2000)
@@ -704,7 +718,7 @@ class SampleIndexPropertyTest {
          * code does not. Of the session sim: the ones where the astray of the same copy is repeated (3 or 4 times in one
          * shape) without the check for a copy that was found out ([SampleIndex.isCopied]).
          */
-        val SESSION_PINNED = listOf(2533, 2738, 4238, 9464, 10108)
+        val SESSION_PINNED = listOf(2533, 2738, 4238, 9464, 10108, 8363, 12164)
 
         val SESSION_SEEDS = ((Integer.getInteger("simFrom", 1)..Integer.getInteger("simSeeds", 2400)) + SESSION_PINNED).distinct()
 
@@ -715,7 +729,15 @@ class SampleIndexPropertyTest {
          * landed past what was read is not taken for a place in it; and the others, where the search without a look below
          * a weak anchor does not find the nearest checkpoint (before a silence, or in a map of steps).
          */
-        val PINNED = listOf(13688, 14991, 2833, 3232, 15280, 370, 1662, 2280, 10868, 12672, 13793, 19304, 21987, 24685)
+        val PINNED = listOf(13688, 14991, 2833, 3232, 15280, 370, 1662, 2280, 10868, 12672, 13793, 19304, 21987, 24685, 16774, 25431, 46709, 8618)
+
+        /**
+         * A copy appended at the index end, see D1: a resume landed on an unread copy near the end of the index and
+         * appended its continuation, and a later landing on the copy agrees with those samples. No probe tells the two
+         * apart (only a read from 0 does), so the extractor is left on the copy's sample. The rest of the 60000 are
+         * [PINNED] or in the exempt classes. Seeds from the sweep after steps 3 and 4 (the list is set again after step 7).
+         */
+        val KNOWN_UNSOUND = listOf(39198, 39949, 43400, 45950, 50371, 52736, 57677)
 
         /** Astrays of the session sim per shape (of 20 rounds, not the "back" shapes): 37 of 2400 at the time it was written (81 of 3000 shapes of 30 before). */
         const val SESSION_ASTRAY_RATE = 0.03
@@ -728,8 +750,8 @@ class SampleIndexPropertyTest {
 
         const val PROVISIONAL = "the nearest checkpoint is in what was appended after a checkpoint near the end of the index (provisional)"
 
-        /** Of the closeness checks asked, the share the search may fail because the nearest checkpoint is provisional: about 5% at the time it was written. */
-        const val PROVISIONAL_RATE = 0.08
+        /** Of the closeness checks asked, the count the search may fail because the nearest checkpoint is provisional, of 1500 shapes: 36 at the time it was written (step 5, before the crossing confirmation), plus 2. An absolute count, so that every unchecked append taken for provisional (6.5% of the asked) fails it. */
+        const val PROVISIONAL_CEILING = 38
 
         /** Resumes that left the extractor on an unread copy of the checkpoint, of 1500 shapes: 31 at the time it was written. */
         const val ALIASED_CEILING = 40
