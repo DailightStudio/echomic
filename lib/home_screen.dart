@@ -139,10 +139,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // The user's own stop is on its way: it keeps its reason, the cap must not claim it.
   bool _userStopPending = false;
   // The session's Stop was tapped while a take was recording: native sends the take's end from its 50 ms
-  // poll, which can come after the stop has replied. Cleared by the next 'record' event, or by [_sessionStopTimer]
-  // when native sends none.
+  // poll, which can come after the stop has replied (however late: a slow close takes seconds). Cleared by the
+  // next 'record' event or the next session start, not by a clock.
   bool _sessionStopPending = false;
-  Timer? _sessionStopTimer;
+  // A Start/Stop or Record tap is settling: its snackbar hides, native's poll and the frames that follow are
+  // still to come ([_kTapSettle]). [_releaseStaleHold] waits it out.
+  bool _tapSettling = false;
+  Timer? _tapSettleTimer;
   // The snackbar that tells a take was lost: its closing ends the hold it explained.
   ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _lostBar;
   // The take started entitled (an owner, or a trial running): it is never cut by the free cap, even if the
@@ -300,7 +303,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             }
             _mrCapStop = false;
             _userStopPending = false;
-            _clearSessionStopPending();
+            _sessionStopPending = false;
             if (rec && !_recording) {
               _recStart = recordClock();
               _takeEntitled = Premium.entitled;
@@ -566,7 +569,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     Premium.active.removeListener(_onPremiumChanged);
     _cancelLatencySample();
-    _sessionStopTimer?.cancel();
+    _tapSettleTimer?.cancel();
     _eventSub?.cancel();
     _mr.dispose();
     _rmsLevel.dispose();
@@ -961,19 +964,41 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  void _clearSessionStopPending() {
-    _sessionStopTimer?.cancel();
-    _sessionStopTimer = null;
-    _sessionStopPending = false;
+  /// How long after a Start/Stop or Record tap (and after its engine call
+  /// returned) nothing gives the captions back. The longest thing a tap sets
+  /// going is the hide of a snackbar (250 ms, then its `closed` fires) and
+  /// native's take-end poll (50 ms, after the reply); 600 ms is twice that, for
+  /// slow frames.
+  static const _kTapSettle = Duration(milliseconds: 600);
+
+  /// A take button was tapped, or its call came back: [_releaseStaleHold]
+  /// waits [_kTapSettle] from now.
+  void _markTap() {
+    _tapSettling = true;
+    _tapSettleTimer?.cancel();
+    _tapSettleTimer = Timer(_kTapSettle, () {
+      _tapSettling = false;
+      _tapSettleTimer = null;
+    });
   }
 
   /// The captions' hold ([_CutRow.held]) goes at a moment that is not a tap on
   /// the take buttons (a take lost on its own, a session that ended on its own,
   /// the notice of a lost take gone, back from the list, the app resumed) when
   /// no card is there to explain it. A card that is there keeps it until it is
-  /// closed.
+  /// closed. Every caller is a moment that can fall just after a tap, so the
+  /// guard is here: while a session starts or stops ([_busy]), a take's end
+  /// is the tap's ([_userStopPending], [_sessionStopPending]), or a tap is
+  /// settling, the hold stays for the next moment that is none of those.
   void _releaseStaleHold() {
-    if (_saved == null) _cutRow.release();
+    if (_busy ||
+        _userStopPending ||
+        _sessionStopPending ||
+        _tapSettling ||
+        _saved != null) {
+      return;
+    }
+    _cutRow.release();
   }
 
   /// The take has run [elapsed] and the MR played in it: without Premium it is cut here, saved as it is.
@@ -1018,10 +1043,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     // A take dropped with no card leaves a hold that only this notice
     // explains: when it is gone (and no later one has taken its place), so is
     // the reason to keep it.
-    bar.closed.whenComplete(() {
+    // Only a notice that ran out or was dismissed by the user ends it: one
+    // hidden or replaced by a tap's own snackbar (a lapsed trial, a re-offer)
+    // is the tap's, and the hold waits for the next moment that is no tap.
+    bar.closed.then((reason) {
       if (_lostBar != bar) return;
       _lostBar = null;
-      if (mounted) setState(_releaseStaleHold);
+      if (!mounted) return;
+      if (reason == SnackBarClosedReason.timeout ||
+          reason == SnackBarClosedReason.swipe ||
+          reason == SnackBarClosedReason.dismiss) {
+        setState(_releaseStaleHold);
+      }
     });
   }
 
@@ -1094,6 +1127,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _toggleRecording() async {
     // The native side reports start/stop through the 'record' event; the
     // UI follows that event rather than these calls.
+    _markTap();
     try {
       if (_recording) {
         _haptic();
@@ -1123,6 +1157,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
     } catch (e) {
       debugPrint('recording toggle failed: $e');
+    } finally {
+      if (mounted) _markTap();
     }
   }
 
@@ -1218,6 +1254,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _toggle() async {
     if (_busy) return;
+    _markTap();
     setState(() => _busy = true);
     // Start reached the engine: a later throw is not a start failure.
     bool engineStarted = false;
@@ -1225,14 +1262,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (_running) {
         // A take is recording: its end is the Stop tap's, wherever native
         // sends it (before the reply, or from its poll after it).
-        if (_recording) {
-          _sessionStopPending = true;
-          _sessionStopTimer?.cancel();
-          _sessionStopTimer = Timer(const Duration(seconds: 2), () {
-            _sessionStopPending = false;
-            _sessionStopTimer = null;
-          });
-        }
+        if (_recording) _sessionStopPending = true;
         await _engine.stop();
         _cancelLatencySample();
         WakelockPlus.disable();
@@ -1268,6 +1298,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           _sessionEnded(lapsed: lapsed);
         }
       } else {
+        // A new session: no take of the last one is left to end.
+        _sessionStopPending = false;
         final PermissionStatus mic = await Permission.microphone.request();
         if (!mic.isGranted) {
           Analytics.startFailed(mic.isPermanentlyDenied
@@ -1349,7 +1381,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     } catch (e) {
       debugPrint('toggle failed: $e');
       // A stop that threw ends no session here: the sheet's re-offer must not wait for an unrelated one.
-      if (_running) takeTrialReoffer();
+      if (_running) {
+        takeTrialReoffer();
+        _sessionStopPending = false; // the stop failed: the session goes on
+      }
       if (!_running && !engineStarted) {
         Analytics.startFailed(e is PlatformException && e.code == 'background'
             ? 'background'
@@ -1368,6 +1403,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       });
     } finally {
       if (mounted) {
+        _markTap(); // what this tap set going (a hidden snackbar) is still to come
         // A start that did not happen: what [_onPremiumChanged] left alone
         // while busy is settled here.
         var lapsed = false;

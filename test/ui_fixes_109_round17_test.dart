@@ -399,7 +399,9 @@ void main() {
     await tester.pump(const Duration(seconds: 3));
     await emit(tester, blipEnd());
     await shown(tester);
-    expect(captions(tester), reference(1.0, 350));
+    // Round 18: no clock decides whose the end is; the Stop tap owns it
+    // however late it comes, and the hold waits for a moment that is no tap.
+    expect(captions(tester), isNot(reference(1.0, 350)));
     await tester.pump(const Duration(seconds: 12));
     caught(tester);
   });
@@ -502,6 +504,8 @@ void main() {
     await settle(tester);
     await tester.pump(const Duration(milliseconds: 100));
     expect(captions(tester), held);
+    // Round 18: the Start's own settle window (600 ms) is over.
+    await tester.pump(const Duration(seconds: 1));
     lifecycle(tester, [
       AppLifecycleState.inactive,
       AppLifecycleState.paused,
