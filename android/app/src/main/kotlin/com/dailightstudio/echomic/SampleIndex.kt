@@ -29,22 +29,36 @@ internal interface SampleCursor {
  * practice it does not go back as the time grows. So [resume] is a bracket search over the seek time `t`, and what
  * a probe learns is kept as an anchor for as long as the index lives (see [put]): "a seek to `t` lands on index
  * sample `p`", or "on some sample in lo..hi". A run that is in the index exactly once, whose [RUN] samples all
- * differ and whose first is not like the one before it (that is the end of a silence), is a strong landing: of
- * where the seek landed, or one sample later (AOSP accepts a header at the landing without checking it, so the
- * first sample may be garbage). Anything else is weak: silence, a loop, or a run that was not read are never
- * evidence of place. A weak landing only moves the bracket where every sample it may be on agrees on the
+ * differ and whose first is not equal to the sample before it in the index, is a strong landing: of where the
+ * seek landed, or one sample later (AOSP accepts a header at the landing without checking it, so the first
+ * sample may be garbage). A first sample equal to the one before it is the end of a silence, and the place a seek
+ * lands in a silence is no checkpoint. Anything else is weak: silence, a loop, or a run that was not read are
+ * never evidence of place. A weak landing only moves the bracket where every sample it may be on agrees on the
  * direction, and a landing that may be on what was not read counts that as a candidate until an anchor above it
  * proves it was read. Where anchors contradict each other (the seek does go back) the answer is [NOT_KNOWN] and
- * the anchors are dropped. A resume makes at most [PROBES_MAX] probes and [CURSOR_BUDGET] calls on both cursors.
+ * the anchors are dropped.
  *
- * What [resume] returns, from the sample [frame] is on, [WARM_US] before it, at most [DROP_MAX_US] before the last
- * sample it found at least [WARM_US] before [frame] (a drop of more than [GOOD_US] only when nothing nearer is
- * reachable): a checkpoint, [NOT_KNOWN] with the decoder's extractor not touched, or [LOST].
+ * Where a probe says nothing (a weak landing whose candidates are on both sides of the target), the next seek
+ * time is not aimed at the target: it is the middle of a gap (a gap probe) between the times that are known and
+ * the ones that said nothing, in turns the gap on the lower bound, the one on the upper bound (where the
+ * checkpoints are when the silence is before the target) and the largest, see [gapMode]. A resume makes at most
+ * [PROBES_MAX] probes and [CURSOR_BUDGET] calls on both cursors, and stops at a checkpoint within [GOOD_US] of
+ * the target.
+ *
+ * What [resume] returns: the frame [WARM_US] after a checkpoint, or [NOT_KNOWN] with the decoder's extractor not
+ * touched, or [LOST]. `g` is the last sample at least [WARM_US] before [frame]; a checkpoint is the strong anchor
+ * with the latest time that is not after `g`, at most [DROP_MAX_US] before it, and past the decoder where that
+ * is known. It is within [GOOD_US] of `g` where the search got there, and that is not promised: the nearest
+ * checkpoint a seek can reach may be the run before a silence that covers `g`, which a seek lands on only in a
+ * window of a few samples of seek time, and the other silences of the file can use up the [PROBES_MAX] probes
+ * first. The checkpoint is then further before `g` (up to [DROP_MAX_US]), or [NOT_KNOWN].
  *
  * A run that is in the index once can still be in the file twice: the second copy of a part that is there twice
  * byte for byte, not read yet, is taken for the first. Nothing at the place itself can tell. What follows does:
  * [fed] compares every sample after a checkpoint with what followed it in the read from the start ([astray]),
- * and the caller knows where the file ends ([MrTransport]).
+ * and the caller knows where the file ends ([MrTransport]). One silent sample and then such a copy cannot be told
+ * from a false sync and the first sample of the copy (the same bytes), so it is not taken for a place:
+ * [NOT_KNOWN], and nothing was moved.
  *
  * Belongs to one open decoder (so to the loaded source). [cap] bounds the memory: 12 bytes a sample. [lead]:
  * samples of the file the decoder had fed before the index was there; they are not in it.
@@ -140,10 +154,10 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     }
 
     /**
-     * Puts [main] on a sample that was read before: the last one the index can find at least [WARM_US] before
-     * [frame] (in frames at [rate] of the read from the start), at most [DROP_MAX_US] before the sample that is
-     * [WARM_US] before it. That is shortly before the target when the target was read, and the end of what was
-     * read when it was not. Returns the frame the decoder is to hand out first: at or before [frame], [WARM_US]
+     * Puts [main] on a sample that was read before: the last one the search finds at least [WARM_US] before
+     * [frame] (in frames at [rate] of the read from the start), at most [DROP_MAX_US] before the last sample that
+     * is [WARM_US] before it (see the class doc). That is shortly before the target when the target was read, and
+     * the end of what was read when it was not. Returns the frame the decoder is to hand out first: at or before [frame], [WARM_US]
      * after that sample (the codec restarts cold: an MP3 frame leans on the ones before it).
      *
      * No search at all (no call on either cursor) where the window before the target holds nothing to gain: it

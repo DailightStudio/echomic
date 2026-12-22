@@ -50,7 +50,8 @@ interface MrNative {
  * Such a file is seeked by decoding: the frames up to the target are read and dropped, one chunk per loop pass,
  * so a later seek, load or unload ends it. From where the decoder is, when the target is a little ahead of it;
  * else from a place the decoder has read before and finds again by the bytes of the file ([PcmSource.resumeAt]:
- * its checkpoints), shortly before the target or, for a target it has not read up to, where it stopped reading.
+ * its checkpoints), usually within a second before the target (12 s at most) or, for a target it has not read up
+ * to, near where it stopped reading.
  * So a part of the file is read and dropped once, the first time. Without such a place a target ahead is
  * reached from where the decoder is, and only a target behind it from the start of the file.
  * A checkpoint can be the wrong place in a file that holds the same bytes twice. That shows in what is read after

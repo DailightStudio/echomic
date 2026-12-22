@@ -24,11 +24,13 @@ interface PcmSource : AutoCloseable {
 
     /**
      * For a seek by decoding (see [MrTransport]): puts the decoder on a frame it has read before in order from
-     * the start, a few seconds before [frame] at most, found by the bytes of the file and not by the container's
-     * timeline ([SampleIndex]). Returns that frame, counted from the start of the file: the next [read] starts
-     * there. 0 when it went back to the start instead. -1, and nothing was moved, when it knows no such place:
-     * the decoder goes on from where it is. [from]: the frame it is on now, -1 when that is not known; a place
-     * that is not past it, on the way to a [frame] ahead, is none.
+     * the start, usually within a second before [frame] and 12 s at most ([SampleIndex.DROP_MAX_US]), found by the
+     * bytes of the file and not by the container's timeline ([SampleIndex]). Returns that frame, counted from the
+     * start of the file: the next [read] starts there. 0 when it went back to the start instead (the decoder's
+     * extractor was moved and did not land where the search had). -1, and nothing was moved, when it knows no
+     * such place (also where the seeks of the container do not tell it): the decoder goes on from where it is.
+     * [from]: the frame it is on now, -1 when that is not known; a place that is not past it, on the way to a
+     * [frame] ahead, is none.
      */
     fun resumeAt(frame: Long, from: Long): Long = -1
 
