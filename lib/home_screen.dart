@@ -159,9 +159,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // The last notice that replaced another (a lapsed trial's, a re-offer's, the
   // MR's): what a lost-take notice hidden inside a tap's window waits for.
   ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _notice;
+  // How long [_notice] was meant to stay up ([SnackBar.duration]).
+  Duration _noticeSpan = Duration.zero;
   // The notice a release waits for ([_notice] when a lost-take notice was
-  // hidden inside a tap's window): until it is gone the release is owed.
+  // hidden inside a tap's window): until it is gone, or has been up for as long
+  // as it was meant to, the release is owed. A notice with an action never
+  // times out (it waits to be swiped): the user may never, so it is waited for
+  // by its own span ([_noticeWaitTimer]), not until it is gone.
   ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _noticeWait;
+  Timer? _noticeWaitTimer;
   // The take started entitled (an owner, or a trial running): it is never cut by the free cap, even if the
   // trial ends during it. A purchase during the take lifts the cap too (Premium.entitled is checked live).
   bool _takeEntitled = false;
@@ -248,8 +254,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
     _mr.onMessage = (m) {
       if (!mounted) return;
-      _notice = (ScaffoldMessenger.of(context)..hideCurrentSnackBar())
-          .showSnackBar(SnackBar(content: Text(m)));
+      _showNotice(SnackBar(content: Text(m)));
     };
     _mrInit =
         _mr.init().catchError((Object e) => debugPrint('mr init failed: $e'));
@@ -484,8 +489,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void _onLapsed() {
     _savePrefs();
     if (!mounted) return;
-    _notice = (ScaffoldMessenger.of(context)..hideCurrentSnackBar())
-        .showSnackBar(SnackBar(
+    _showNotice(SnackBar(
       content: const Text('체험이 끝나 기본 스타일로 돌아왔어요'),
       duration: const Duration(seconds: 6),
       action: SnackBarAction(
@@ -495,14 +499,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     ));
   }
 
+  /// A notice that replaces the one on screen. [_notice] is it while it is up.
+  void _showNotice(SnackBar bar) {
+    final shown = (ScaffoldMessenger.of(context)..hideCurrentSnackBar())
+        .showSnackBar(bar);
+    _notice = shown;
+    _noticeSpan = bar.duration;
+    shown.closed.then((_) {
+      if (_notice == shown) _notice = null;
+    });
+  }
+
   // The Premium sheet was closed mid-song without a trial: the session is over, offer the ad once more.
   void _sessionEnded({bool lapsed = false}) {
     if (_running)
       return; // another session started: the offer waits for its end
     final again = takeTrialReoffer();
     if (!again || lapsed || !mounted) return;
-    _notice = (ScaffoldMessenger.of(context)..hideCurrentSnackBar())
-        .showSnackBar(SnackBar(
+    _showNotice(SnackBar(
       content: const Text('노래가 끝났어요. 광고를 보면 15분 동안 프리미엄을 써 볼 수 있어요'),
       duration: const Duration(seconds: 8),
       action: SnackBarAction(
@@ -588,6 +602,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     Premium.active.removeListener(_onPremiumChanged);
     _cancelLatencySample();
     _tapSettleTimer?.cancel();
+    _noticeWaitTimer?.cancel();
     _stopEndTimer?.cancel();
     _eventSub?.cancel();
     _mr.dispose();
@@ -1096,6 +1111,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         return File(path);
       });
     }
+    // This notice replaces whatever the release was waiting for: it hides it
+    // on account of this take end (a tap's own one, or none), and that hide's
+    // close is not a moment to settle at. The hold is this notice's now: its
+    // closing releases it, not the closing of the one it hid.
+    _noticeWait = null;
+    _noticeWaitTimer?.cancel();
+    _noticeWaitTimer = null;
+    _releaseOwed = false;
     final messenger = ScaffoldMessenger.of(context)..hideCurrentSnackBar();
     final bar = messenger.showSnackBar(SnackBar(
       content: MediaQuery.withClampedTextScaling(
@@ -1112,10 +1135,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     // re-offer's notice), it releases, and a release a tap's window refuses is
     // owed ([_releaseStaleHold]). A notice hidden or replaced inside a tap's
     // window is the tap's own snackbar, not a moment of its own: nothing moves
-    // under the tap on account of it, but the release is never dropped: it is
-    // owed, and asked again when the notice that took its place is gone (the
-    // buttons do not move a moment after the tap for it), or at the window's
-    // end when none did.
+    // under the tap on account of it. The release is never dropped: it is owed,
+    // and asked again when the notice that took its place is gone, or has been
+    // up as long as it was meant to (one with an action stays until swiped, the
+    // user may never). Not at the window's end: the buttons do not move a
+    // moment after the tap for it.
     bar.closed.then((reason) {
       if (_lostBar != bar) return;
       _lostBar = null;
@@ -1127,10 +1151,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         final next = _notice;
         if (next != null) {
           _noticeWait = next;
-          next.closed.then((_) {
-            if (_noticeWait == next) _noticeWait = null;
+          // Not if a lost-take notice took it over meanwhile
+          // ([_recordingLost] clears the wait): that hide is no moment.
+          void settled() {
+            if (_noticeWait != next) return;
+            _noticeWait = null;
+            _noticeWaitTimer?.cancel();
+            _noticeWaitTimer = null;
             _settleOwedRelease();
-          });
+          }
+
+          next.closed.then((_) => settled());
+          _noticeWaitTimer?.cancel();
+          _noticeWaitTimer = Timer(_noticeSpan, settled);
         }
         return;
       }
