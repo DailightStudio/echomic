@@ -596,8 +596,15 @@ class SampleIndexPropertyTest {
 
     @Test fun aSessionWithAWitnessDoesNotGoAstrayAtTheSameCopyAgain() = sessionSweep(witness = true)
 
-    private fun sessionSweep(witness: Boolean) {
-        val r = runSession(SESSION_SEEDS, witness)
+    /**
+     * The session with a witness, each landing played on for 300 samples only, as the one without: seeks that follow each
+     * other closely. Playing on to astray reads much more of the file and passes what this one fails (a copy forgotten
+     * as soon as its last run was read again).
+     */
+    @Test fun aSessionWithAWitnessAndShortPlayDoesNotGoAstrayAtTheSameCopyAgain() = sessionSweep(witness = true, playOn = false)
+
+    private fun sessionSweep(witness: Boolean, playOn: Boolean = witness) {
+        val r = runSession(SESSION_SEEDS, witness, playOn)
         val astrays = r.astrays
         val shapes = r.shapes
         val silentShapes = r.silentShapes
@@ -605,9 +612,9 @@ class SampleIndexPropertyTest {
         println("session: wrong place, not astray: ${r.silentWrong} resumes in ${silentShapes.size} of $shapes shapes")
         assertTrue("a shape went astray more than once again: ${r.worst}", r.worst.isEmpty())
         assertTrue("astray again from the same landing: ${r.repeated.take(10)}", r.repeated.isEmpty())
-        val astrayRate = if (witness) SESSION_WITNESS_ASTRAY_RATE else SESSION_ASTRAY_RATE
-        val silentRate = if (witness) SESSION_WITNESS_SILENT_RATE else SESSION_SILENT_RATE
-        assertEquals("wrong place, not astray, at the end of the stream with a witness there", 0, r.silentWitnessed)
+        val astrayRate = if (playOn) SESSION_WITNESS_ASTRAY_RATE else if (witness) SESSION_SHORT_ASTRAY_RATE else SESSION_ASTRAY_RATE
+        val silentRate = if (playOn) SESSION_WITNESS_SILENT_RATE else if (witness) SESSION_SHORT_SILENT_RATE else SESSION_SILENT_RATE
+        if (playOn) assertEquals("wrong place, not astray, at the end of the stream with a witness there", 0, r.silentWitnessed)
         assertTrue("astray $astrays times in $shapes shapes", astrays <= astrayRate * shapes)
         assertTrue("wrong place, not astray, in ${silentShapes.size} of $shapes shapes: ${silentShapes.sorted().take(20)}", silentShapes.size <= silentRate * shapes)
     }
@@ -618,7 +625,7 @@ class SampleIndexPropertyTest {
         val silentWitnessed: Int,
     )
 
-    private fun runSession(seeds: Iterable<Int>, witness: Boolean = false): SessionResult {
+    private fun runSession(seeds: Iterable<Int>, witness: Boolean = false, playOn: Boolean = witness): SessionResult {
         var astrays = 0
         var shapesAstray = 0
         var wrongAstray = 0
@@ -667,9 +674,9 @@ class SampleIndexPropertyTest {
                 val landing = main.at
                 if (got >= 0) {
                     var k = 0
-                    // With a witness a wrong place shows at the first sample that is not the file's, however far on: play
-                    // on to there, or to the end of the stream.
-                    while ((witness || k < 300) && main.timeUs() >= 0) {
+                    // With a witness a wrong place shows at the first sample that is not the file's, however far on: with
+                    // [playOn], play on to there, or to the end of the stream.
+                    while ((playOn || k < 300) && main.timeUs() >= 0) {
                         index.fed(main.hash(), main.timeUs())
                         main.advance()
                         k++
@@ -912,10 +919,16 @@ class SampleIndexPropertyTest {
          * The two rates with a witness, the sim playing on to astray or the end of the stream: 35 astrays and no silent
          * shape in 1809 at the default 2400 sims; 412 and 419 astrays, 2 silent shapes each, in 22461 and 22575 (sims
          * 1-30000 and 30001-60000). The silent ones have no witness (no resume found a place while the extractor was at
-         * the end of the index) and end the stream hundreds of samples early, which MrTransport redoes from 0.
+         * the end of the index) and end the stream hundreds of samples early. Without a witness the wrong part plays until
+         * the end of the file (39 to 60 s in three of the four seeds) and only then does MrTransport, which sees the stream
+         * end short (endsShort), redo it from 0.
          */
         const val SESSION_WITNESS_ASTRAY_RATE = 0.022
         const val SESSION_WITNESS_SILENT_RATE = 0.0002
+
+        /** The two rates with a witness and 300 samples played: 53 astrays and 3 silent shapes in 1809 at the default. */
+        const val SESSION_SHORT_ASTRAY_RATE = 0.032
+        const val SESSION_SHORT_SILENT_RATE = 0.0025
 
         /** Of the two classes of [exemptWhy]: 2 of their 17 closeness checks (of 665 asked) at the time it was written, 1 of each. */
         const val EXEMPT_CEILING = 3

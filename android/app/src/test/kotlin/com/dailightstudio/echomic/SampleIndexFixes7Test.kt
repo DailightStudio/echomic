@@ -233,9 +233,9 @@ class SampleIndexFixes7Test {
         assertAstrayWithNoBar(d, 5_500, usedT)
     }
 
-    // The witness is dropped, and the redo from 0 reads to the end of the index: that extractor stays there and the
-    // dropped one is the next probe. No fourth extractor is opened.
-    @Test fun aDroppedWitnessIsTheNextProbeAndNoFourthExtractorIsOpened() {
+    // The witness failed: it is not the next probe, one new extractor takes its place (see SampleIndexFixes8Test). One
+    // that is dropped without having failed, where the redo from 0 reads to the end of the index, still is.
+    @Test fun aFailedWitnessIsReplacedOnceAndADroppedOneIsTheNextProbe() {
         val n = 8_000
         val d = Decoder(IntArray(n) { music(it) }) { us -> us * n / secondsOf(n) }
         d.fromStartTo(5_000)
@@ -246,11 +246,11 @@ class SampleIndexFixes7Test {
         witness.failHash = true
         while (!d.cp.astray) d.feed()
         assertEquals(null, d.index.witness)
-        witness.failHash = false
-        d.fromStartTo(d.index.size)
-        assertTrue("after the redo", d.cp.resume(3_600L * au, rate, -1) >= 0)
-        assertTrue("with the dropped one as the probe", d.cp.resume(2_000L * au, rate, -1) >= 0)
-        assertEquals("opened", 2, d.opened)
+        for (i in 1..3) {
+            d.fromStartTo(d.index.size)
+            assertTrue("after redo $i", d.cp.resume((if (i == 2) 2_000L else 3_600L) * au, rate, -1) >= 0)
+        }
+        assertEquals("opened", 3, d.opened)
     }
 
     // The witness is at the end of the file: a sample the placed extractor still has is not the file's, even one with

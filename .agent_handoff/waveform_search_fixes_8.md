@@ -27,3 +27,24 @@ Line numbers are at b3de191.
 
 Accept: `:app:testDebugUnitTest` green; the 60000-seed sweeps and longSeeds=15000 in both modes with unsound 0 with a witness and
 exactly the known seeds without one. Astray counts may move by a few; report them. Append a "Results" section here.
+
+## Results
+
+- **F1** Done, not with the margin of the direction. Margin 16, 32, 64 below the lowest landing gave 4 astrays in six
+  rounds for the copy of 700 and 6 for 2500 (over the limit of 3); a margin from 256 gave 2 and 3, and 3 NOT_KNOWN on
+  target 3300. Used instead: the widened bar reaches `DROP_MAX_US` below the lowest landing. 700 and 2500: 2 astrays
+  (committed number unchanged). The four targets (4250, 3900, 3600, 3300): 0 of 230 NOT_KNOWN (HEAD 0, 29, 89, 149).
+- **F2** Done. `aSessionWithAWitnessAndShortPlayDoesNotGoAstrayAtTheSameCopyAgain`; ceilings astray 0.032, silent
+  shapes 0.0025 per shape (53 and 3 of 1809). The `lastrun` mutant fails it (seeds 8363, 12164: 3 astrays).
+- **F3** Done, no bar. The branch is hit 0 times in the witness sessions and oracle sweep at 30000.
+- **F4** Done: `SampleCursor.release()`, `SampleIndex.failed`, released by the next `resume`. A probe that returns -1
+  without throwing is not detected (not in the scope of F4).
+- **F5, COPIES, comment** Done; tests in `SampleIndexFixes8Test.kt`. `xNext` is gone: the entries are kept in order.
+- Mutants, each fails at least one test: again() from `softSize - RUN + 1`, `xFrom = from`, root from `provFrom - RUN`,
+  last-run forget, old doubling, no reach, no end-of-stream check, no release, failed witness kept, failed probe kept,
+  probe not flagged, no reorder.
+- Sweeps (sims 1-30000 / 30001-60000), same as HEAD: astray 594 / 609 at 300 samples, 412 / 419 played on, 482 / 512
+  without a witness; most 2 in one shape; most calls 869 (witness) and 1018 / 1020, probes 32. Unsound without a witness
+  exactly 26098, 39198, 39949, 50371, 52736, 57677; 0 with one. longSeeds=15000: the 29 known without, 0 with.
+  The two oracle sweeps still fail their 1500-shape P5 ceilings at 30000, with the same counts as before.
+- `:app:testDebugUnitTest`: 214 tests, 0 failures.

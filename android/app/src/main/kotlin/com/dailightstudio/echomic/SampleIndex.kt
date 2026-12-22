@@ -13,6 +13,9 @@ internal interface SampleCursor {
     fun hash(): Int
 
     fun advance()
+
+    /** Lets the extractor go: one that failed is not used again. */
+    fun release() {}
 }
 
 /**
@@ -86,8 +89,10 @@ internal interface SampleCursor {
  * is compared with the witness's, which reads the file in order: equal, and it is the file's (appended, not
  * provisional); another, and the extractor was put on a copy ([astray], nothing appended, the copy remembered). With a
  * witness nothing is provisional, so the rules above (provisional samples, [cross]) apply only where there is none.
- * A witness that fails says nothing of what the extractor reads: it goes, and the extractor is astray, with no copy
- * remembered (a redo is better than a wrong sound).
+ * A witness that fails (it throws, or says it is at its end while the extractor has a sample: MediaExtractor most
+ * likely reports a read error so) says nothing of what the extractor reads: it goes, and the extractor is astray, with
+ * no copy remembered (a redo is better than a wrong sound). An extractor that failed, the witness or a probe that
+ * threw, is released, and the next resume that needs one opens another ([failed]).
  *
  * Belongs to one open decoder (so to the loaded source). [cap] bounds the memory: 12 bytes a sample. [lead]:
  * samples of the file the decoder had fed before the index was there; they are not in it.
@@ -119,12 +124,11 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     private var usedP = -1    // the index sample of it
     // Copies, not read (see [copied]): no run that starts in xLo..xEnd - RUN is a checkpoint. The file holds the samples
     // xFrom until xEnd twice (an extractor put on xFrom matched them elsewhere), so once the index does too, the copy
-    // has been read and the entry goes.
+    // has been read and the entry goes. In the order they were made or widened: the first is the next to go when full.
     private val xLo = IntArray(COPIES)
     private val xFrom = IntArray(COPIES)
     private val xEnd = IntArray(COPIES)
     private var xN = 0
-    private var xNext = 0
     // The samples from here on were added after a checkpoint, not in order from the start: they may be what followed
     // another place with the same bytes. No strong anchor leans on them until a read from the start has been over them.
     private var provFrom = INF
@@ -145,9 +149,12 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
      * (appended, not provisional), another means the extractor was put on a copy ([astray], nothing appended). A checked
      * read to the end has been over everything provisional, so nothing is provisional while there is a witness, and the
      * provisional cuts cannot run; only the checked cut can (the file is not what it was), and it drops the witness.
-     * One that fails is dropped too.
+     * One that fails is dropped too (and is [failed]).
      */
     var witness: SampleCursor? = null
+
+    /** The extractor that failed, the witness or a probe: whoever opened it is to release it and forget it. */
+    var failed: SampleCursor? = null
 
     /** The decoder's extractor read in order from the start as far as the end of the index, and is on the sample after it. */
     val readToEnd: Boolean get() = checked && wait == 0 && next == size
@@ -239,12 +246,12 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                 // The witness is on the file's sample after the last of the index: an extractor that reads another one
                 // there was put on a copy.
                 val same = try {
-                    w.timeUs() >= 0 && w.hash() == hash
+                    if (w.timeUs() >= 0) w.hash() == hash else null  // at its end: it failed, see the class doc
                 } catch (e: Exception) {
                     null
                 }
                 if (same != true) {
-                    if (same == null) witness = null  // nothing says it was a copy
+                    if (same == null) dropFailedWitness(w)  // nothing says it was a copy
                     else if (usedP >= 0) copiedAt(next)
                     goAstray()
                     return t
@@ -267,7 +274,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                 try {
                     w.advance()
                 } catch (e: Exception) {
-                    witness = null
+                    dropFailedWitness(w)
                     if (!checked) {  // nothing to compare the next sample with
                         goAstray()
                         return t
@@ -277,6 +284,11 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         }
         next++
         return t
+    }
+
+    private fun dropFailedWitness(w: SampleCursor) {
+        witness = null
+        failed = w
     }
 
     private fun goAstray() {
@@ -318,7 +330,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             try {
                 cross(CountingCursor(probe, meter), meter)
             } catch (e: Exception) {
-                return NOT_KNOWN
+                return probeThrew(probe, meter)
             }
         }
         var pick = best(g, fromUs)
@@ -326,7 +338,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             val agreed = try {
                 search(CountingCursor(probe, meter), meter, g, fromUs)
             } catch (e: Exception) {
-                return NOT_KNOWN  // a probe that fails found nothing, and nothing was moved
+                return probeThrew(probe, meter)
             }
             if (!agreed) {
                 aN = 0
@@ -359,6 +371,12 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         usedT = aT[pick]
         usedP = p
         return minOf(frameOf(times[p], rate) + warmFrames(rate), frame)
+    }
+
+    /** A probe that fails found nothing, and nothing was moved. It failed where it threw and not the budget. */
+    private fun probeThrew(probe: SampleCursor, meter: Meter): Long {
+        if (meter.calls <= CURSOR_BUDGET) failed = probe
+        return NOT_KNOWN
     }
 
     private var crossUsed = 0  // 1 when [cross] made a seek, for [search] to count
@@ -490,7 +508,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             copyEntry(i, k)
             k++
         }
-        if (k < xN) xNext = 0
         xN = k
         softSize = size
     }
@@ -515,24 +532,33 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
      * [from] until [end] are in the file twice, or may be, and where the copy starts is not known (an earlier landing in
      * it gives the same end), so the runs from [lo] on are taken for it. A seek that lands there again, at that time or
      * another, may be on the copy again, and the bytes cannot tell: those runs are no checkpoint, and no anchor on them
-     * is kept. A copy longer than that shows by ending at the same sample again: the bar then reaches twice as far
-     * down, so the number of astrays it takes grows with the logarithm of its length.
+     * is kept. A copy longer than that shows by ending at the same sample again: the bar then reaches [DROP_MAX_US]
+     * below the lowest landing that went astray. That leaves a target there no checkpoint, so it is not met a third
+     * time, and takes none from a target below the copy: the one just under the bar is near enough for it.
      */
     private fun copied(lo: Int, from: Int, end: Int) {
         var i = 0
         while (i < xN && xEnd[i] != end) i++
+        var low = lo
+        var landing = from
         if (i < xN) {
-            xLo[i] = maxOf(0, minOf(lo, 2 * xLo[i] - end))
-            xFrom[i] = minOf(from, xFrom[i])
-        } else {
-            i = if (xN < COPIES) xN++ else xNext.also { xNext = (xNext + 1) % COPIES }
-            xLo[i] = lo
-            xFrom[i] = from
-            xEnd[i] = end
+            landing = minOf(from, xFrom[i])
+            var r = landing
+            while (r > 0 && times[landing] - times[r - 1] <= DROP_MAX_US) r--
+            low = minOf(lo, xLo[i], r)
         }
+        // The entry goes to the end, the newest: the one widened, or the oldest where there is no room for a new one.
+        if (i < xN || xN == COPIES) {
+            for (j in (if (i < xN) i else 0) + 1 until xN) copyEntry(j, j - 1)
+            xN--
+        }
+        xLo[xN] = low
+        xFrom[xN] = landing
+        xEnd[xN] = end
+        xN++
         var k = 0
         for (j in 0 until aN) {
-            if (aStrong[j] && aLo[j] in xLo[i]..end - RUN) continue
+            if (aStrong[j] && aLo[j] in low..end - RUN) continue
             if (k != j) copyAnchor(j, k)
             k++
         }
@@ -1025,7 +1051,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         /** How far before the end of an unread copy a run may be taken for it: copies are not long (a repeated bar). */
         private const val COPY_REACH = 600
 
-        /** Stretches of runs known to be in the file twice that are kept; the oldest goes first. */
+        /** Stretches of runs known to be in the file twice that are kept; the one longest not made or widened goes first. */
         private const val COPIES = 16
 
         /** A probe: the seek, and nine samples of timeUs, hash and advance. */
@@ -1060,7 +1086,8 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
  * [main]: the decoder's own extractor at the start; after a [resume] that found a place it may be the one that was the
  * probe (see [SampleIndex.witness]: the one that read in order to the end of the index stays there). [openProbe]:
  * opens the second one, at the first [resume] that has an index, and a third after the first rotation: from then on the
- * one that stayed before is the next probe. Three extractors at most: the decoder's, the witness, the probe.
+ * one that stayed before is the next probe. Three extractors at most: the decoder's, the witness, the probe. One that
+ * failed ([SampleIndex.failed]) is released by the next [resume], which opens another where it needs one.
  */
 internal class Checkpoints(main: SampleCursor, private val openProbe: () -> SampleCursor) {
     /** The cursor of the extractor the decoder reads: after a [resume] that found a place it may be the one that was the probe. */
@@ -1101,6 +1128,12 @@ internal class Checkpoints(main: SampleCursor, private val openProbe: () -> Samp
     /** [SampleIndex.resume]; [SampleIndex.NOT_KNOWN] with nothing moved when there is no index or no second extractor. */
     fun resume(frame: Long, rate: Int, from: Long): Long {
         val ix = index ?: return SampleIndex.NOT_KNOWN
+        ix.failed?.let {  // not the decoder's: the witness or the probe
+            it.release()
+            if (witness === it) witness = null
+            if (probe === it) probe = null
+            ix.failed = null
+        }
         val p = probe ?: try {
             openProbe().also { probe = it }
         } catch (e: Exception) {
@@ -1112,6 +1145,7 @@ internal class Checkpoints(main: SampleCursor, private val openProbe: () -> Samp
         val at = try {
             ix.resume(p, if (stays) p else main, frame, rate, from)
         } catch (e: Exception) {
+            if (stays) ix.failed = p
             SampleIndex.LOST  // the extractor that was to be put on the place failed on the way
         }
         if (stays && at >= 0) {

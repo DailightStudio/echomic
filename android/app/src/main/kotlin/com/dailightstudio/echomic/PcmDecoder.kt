@@ -114,6 +114,10 @@ class PcmDecoder private constructor(private val attach: (MediaExtractor) -> Uni
             return SampleIndex.hashOf(b, maxOf(ex.readSampleData(b, 0), 0))
         }
         override fun advance() { ex.advance() }
+        override fun release() {
+            // Off the list first: close() releases what is on it, and not twice.
+            if (extractors.remove(ex)) try { ex.release() } catch (e: Exception) { }
+        }
     }
 
     private fun openProbe(): SampleCursor {
