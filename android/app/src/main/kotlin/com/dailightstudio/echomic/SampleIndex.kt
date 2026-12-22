@@ -146,6 +146,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     private val emptyT = LongArray(PROBES_MAX)  // the seek times of the last [resume] that read fewer than [RUN] samples
     private var emptyN = 0
     private var pastT = 0L  // the lowest seek time known to be past what was read before the first of those
+    private var keptT = Long.MAX_VALUE  // the lowest short read [afterEmptyReads] last kept anchors by; MAX: none
     private val meter = Meter()  // the calls of the last [resume]
 
     /**
@@ -397,9 +398,13 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
      * So what was made from such a read goes, and so does every such anchor above the lowest of them that was not
      * there before the first (a probe that said nothing in a silence is settled to one by it, and the good ones above
      * turn into one). Unless a resume that found no place (only there is the probe sure not to be the decoder's
-     * extractor) finds that the lowest reads short a second time and the start does not: then they are past the end,
-     * and are kept for the later resumes. A probe that has no [RUN] samples at the start failed ([failed]). Where
-     * the resume has no [CHECK_CALLS] left of its budget, the start is only asked for its first sample, and they go.
+     * extractor) finds that the lowest reads short a second time and the start does not: then they are taken to be
+     * past the end, and are kept for the later resumes. A probe that has no [RUN] samples at the start failed
+     * ([failed]). Where the resume has no [CHECK_CALLS] left of its budget, the start is only asked for its first
+     * sample, and they go. What is kept is not proven: a probe that cannot read one region for a while answers the
+     * same. So the next [search] that has no checkpoint yet and whose bracket ends at one of them reads the lowest one
+     * again (one seek, counted as a probe), and drops every weak "past what was read" anchor from there up if it reads
+     * [RUN] samples.
      */
     private fun afterEmptyReads(probe: SampleCursor, at: Long) {
         var low = emptyT[0]
@@ -409,7 +414,10 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             val n = if (room) RUN else 1
             // The start on both sides of the second read: bad reads in a row that end with it do not pass for the end.
             val again = room && readable(probe, 0, n) == n && readable(probe, low, n) < n
-            if (readable(probe, 0, n) < n) failed = probe else if (again) return
+            if (readable(probe, 0, n) < n) failed = probe else if (again) {
+                keptT = low
+                return
+            }
         }
         var k = 0
         for (i in 0 until aN) {
@@ -422,17 +430,34 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         aN = k
     }
 
-    /** The samples, [max] at most, that [probe] reads after a seek to [t]; none where it throws. */
-    private fun readable(probe: SampleCursor, t: Long, max: Int): Int = try {
+    /** The samples, [max] at most, that [probe] reads after a seek to [t]. */
+    private fun read(probe: SampleCursor, t: Long, max: Int): Int {
         probe.seekTo(t)
         var n = 0
         while (n < max && probe.timeUs() >= 0) {
             probe.advance()
             n++
         }
-        n
+        return n
+    }
+
+    /** [read]; none where it throws. */
+    private fun readable(probe: SampleCursor, t: Long, max: Int): Int = try {
+        read(probe, t, max)
     } catch (e: Exception) {
         0
+    }
+
+    /** [keptT] reads after all: the anchors that say "past what was read" from there up were not true. */
+    private fun dropKept() {
+        var k = 0
+        for (i in 0 until aN) {
+            if (aLo[i] >= size && !aStrong[i] && aT[i] >= keptT) continue
+            if (k != i) copyAnchor(i, k)
+            k++
+        }
+        aN = k
+        keptT = Long.MAX_VALUE
     }
 
     /** A probe that fails found nothing, and nothing was moved. It failed where it threw and not the budget. */
@@ -689,6 +714,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         var stall = 0  // decisive probes in a row that did not halve the bracket
         var unkRun = 0  // probes in a row that said nothing
         var noBelowAt = -1  // the probe number at which the gap below a weak anchor had no seek time left
+        var recheck = keptT  // see [afterEmptyReads]: once a resume
         while (probes < PROBES_MAX && meter.calls + PROBE_CALLS <= CURSOR_BUDGET - 8) {
             val b = best(g, fromUs)
             if (b >= 0 && times[g] - times[aLo[b]] <= GOOD_US) break
@@ -711,6 +737,12 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                     iB = iS + 1
                     below = true
                 }
+            }
+            if (b < 0 && iB >= 0 && aLo[iB] >= size && aT[iB] >= recheck) {
+                probes++
+                if (read(probe, recheck, RUN) == RUN) dropKept()
+                recheck = Long.MAX_VALUE
+                continue
             }
             val tA = if (iA >= 0) aT[iA] else 0L
             val xA = if (iA >= 0) xOf(iA) else 0L

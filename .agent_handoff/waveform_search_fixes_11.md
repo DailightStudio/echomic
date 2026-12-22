@@ -13,3 +13,25 @@ One low defect, slower seeks only. Repro: `.scratch/rev10/Rev10b.kt`. Line numbe
 
 Accept: `:app:testDebugUnitTest` green; 60000-seed sweeps in both modes, unsound 0 with a witness and exactly the known six seeds
 without one. Smallest change; no new mechanism beyond the recheck. Append a "Results" section here.
+
+## Results
+
+Done. Test `SampleIndexFixes11Test.kt` (both forms); both fail at 63a1532 (35 of 40 NOT_KNOWN) and pass now.
+Numbers are 1fa90cc -> now.
+
+- **I1** `keptT` is the lowest short time the anchors were kept by. A search reads it again (one seek, counted as a
+  probe, once a resume) and drops the weak past-end anchors from it up if it reads RUN samples.
+- Narrower than "relies on them": only while the resume has no checkpoint and its bracket ends at a kept anchor.
+  Rechecking in placed resumes too gave 6143 seeks in the review mix (+5.2%, over the limit).
+- Repro, NOT_KNOWN of 400 (from 3000 / 6000 / 10000): seek form 338 / 237 / 125 -> 0; run-into form 339 / 237 / 125 -> 0.
+- H4: 21 / 20 -> 50 / 49 seeks in 30 resumes (silences 24 / 20 -> 53 / 49). H2: 0 of 728, unchanged.
+- Review mix (end-3, end-7): 5838 -> 6104 seeks (+4.6%); other healthy rows +0 or +1. `.scratch/f10/M.kt` past-end map,
+  100 resumes: 143 -> 192 and 481 -> 530 (one per NOT_KNOWN resume).
+- `:app:testDebugUnitTest`: 233 tests, 0 failures.
+- Sweeps (1-30000 / 30001-60000): astray unchanged (with witness 594/611, play-on 412/419, without 481/514); unsound
+  the same six seeds without a witness, 0 with one; most calls 910; longSeeds=15000 identical; P5 ceilings fail as before.
+- Mutants: no recheck, `keptT` not set, nothing dropped, drop on a short read, drop on any read, recheck every loop,
+  recheck not counted as a probe each fail a test. Two survive, both cost only: recheck in placed resumes too, and
+  drop the past-end anchors below `keptT` as well.
+- Limits (by reasoning, not tested): only a resume with no checkpoint rechecks, so a false anchor stays while
+  every resume finds some checkpoint, however far back; a probe that dies after the keep answers the recheck short.
