@@ -88,6 +88,7 @@ class MrTransportTest {
         @Volatile var pos = 0
         @Volatile var closed = false
         @Volatile var reads = 0L  // frames read so far
+        val inRead = CountDownLatch(1)  // the decode thread has entered read() (and, with a gate, is held there)
 
         // The file as an extractor sees it: samples of [AU] frames, each with bytes of its own.
         private inner class Extractor : SampleCursor {
@@ -114,6 +115,7 @@ class MrTransportTest {
         @Volatile var kept = 0  // times it was asked to keep checkpoints
 
         override fun read(dst: FloatArray): Int {
+            inRead.countDown()
             gate?.await(10, TimeUnit.SECONDS)
             if (failAt in 0..pos) throw java.io.IOException("boom")
             val n = minOf(dst.size / 2, totalFrames - pos).coerceAtLeast(0)
@@ -240,7 +242,7 @@ class MrTransportTest {
         assertEquals(real * 2 * 1000L / 44100, r.durationMs)
         assertTrue("load(44100,${r.durationMs})" in log)
         waitFor("end") { "end" in log }
-        assertFalse(log.toString(), log.any { it.startsWith("seekTo") })  // nothing was probed
+        assertFalse(log.toString(), logged().any { it.startsWith("seekTo") })  // nothing was probed
         assertEquals(real, nat.pushed)
         assertEquals(real * 1000L / 44100, t.durationMs)
         assertEquals(listOf(real * 1000L / 44100), durations.toList())
@@ -275,7 +277,7 @@ class MrTransportTest {
         assertEquals(26_000L, t.durationMs)
         assertEquals(20L * sr, seekLandsAt(t, nat, 20_000))
         assertTrue(log.toString(), "beginSeek(20000)" in log)
-        waitFor("end again") { log.count { it == "end" } == 2 }
+        waitFor("end again") { logged().count { it == "end" } == 2 }
         assertEquals(6 * sr, nat.pushed)  // and plays the 6 s that are left, no more
     }
 
@@ -288,7 +290,7 @@ class MrTransportTest {
         load(t, "a")
         waitFor("end") { "end" in log }
         assertEquals(62L * sr, seekLandsAt(t, nat, 62_000))
-        waitFor("end again") { log.count { it == "end" } == 2 }
+        waitFor("end again") { logged().count { it == "end" } == 2 }
         assertEquals(4 * sr, nat.pushed)
         assertEquals(10L * sr, seekLandsAt(t, nat, 10_000))
         // Both targets were behind the decoder (it was at the end), in a part of the file it had read: from a
@@ -783,7 +785,7 @@ class MrTransportTest {
         assertEquals(20_000L, t.durationMs)
         assertTrue(durations.isEmpty())
         t.seek(0)
-        waitFor("end again") { log.count { it == "end" } == 2 }
+        waitFor("end again") { logged().count { it == "end" } == 2 }
         assertEquals(10_000L, t.durationMs)
         assertEquals(listOf(10_000L), durations.toList())
     }
@@ -815,7 +817,7 @@ class MrTransportTest {
         val iLoadB = log.indexOf("load(22050,${5000 * 1000L / 22050})")
         assertTrue(log.toString(), iClose in 0 until iLoadB)
         assertTrue(a.closed)
-        waitFor("b end") { log.count { it == "end" } >= 1 && b.pos == 5000 }
+        waitFor("b end") { logged().count { it == "end" } >= 1 && b.pos == 5000 }
         assertEquals(5000, nat.pushed)
     }
 
@@ -828,7 +830,7 @@ class MrTransportTest {
         t.seek(2500)
         waitFor("beginSeek") { "beginSeek(2500)" in log }
         assertTrue(log.indexOf("seekTo(2500000)") < log.indexOf("beginSeek(2500)"))
-        waitFor("end again") { log.count { it == "end" } == 2 }
+        waitFor("end again") { logged().count { it == "end" } == 2 }
         // Past the end clamps to the duration.
         t.seek(10_000_000)
         waitFor("clamp") { "beginSeek(10000)" in log }
@@ -974,7 +976,8 @@ class MrTransportTest {
         val gate = CountDownLatch(1)
         val a = FakeSource("a", 100000, gate = gate)
         val tA = make(natA, mapOf("a" to { a }))
-        load(tA, "a")  // A's thread is now stuck inside read()
+        load(tA, "a")
+        assertTrue(a.inRead.await(5, TimeUnit.SECONDS))  // A's thread is now stuck inside read()
         tA.shutdown(joinMs = 50)  // gives up waiting: A is revoked (and unloaded by shutdown itself)
         val b = FakeSource("b", 5000)
         val tB = make(natA, mapOf("b" to { b }))
@@ -985,10 +988,10 @@ class MrTransportTest {
         waitFor("a thread done") { a.closed }
         Thread.sleep(50)
         assertEquals(5000, natA.pushed)
-        assertEquals(1, log.count { it == "end" })
-        assertEquals(log.toString(), 1, log.count { it == "unload" })
-        assertTrue(log.toString(), log.indexOf("unload") < log.indexOfLast { it.startsWith("load") })
-        assertTrue(log.toString(), log.drop(logSize).none { it == "unload" || it == "end" || it.startsWith("load") })
+        assertEquals(1, logged().count { it == "end" })
+        assertEquals(log.toString(), 1, logged().count { it == "unload" })
+        assertTrue(log.toString(), log.indexOf("unload") < logged().indexOfLast { it.startsWith("load") })
+        assertTrue(log.toString(), logged().drop(logSize).none { it == "unload" || it == "end" || it.startsWith("load") })
         assertTrue(errors.isEmpty())
     }
 
@@ -1024,15 +1027,18 @@ class MrTransportTest {
         val gate = CountDownLatch(1)
         val a = FakeSource("a", 100000, gate = gate)
         val t = make(nat, mapOf("a" to { a }))
-        load(t, "a")  // the thread is now stuck inside read()
+        load(t, "a")  // the answer comes before the first read: the thread may not be in read() yet
+        // Not stuck until it is inside read(). Before that it would take the Stop from the queue and
+        // unload itself within the join (log: close(a), unload), which is not the path under test.
+        assertTrue(a.inRead.await(5, TimeUnit.SECONDS))
         t.shutdown(joinMs = 50)
-        assertEquals(log.toString(), listOf("play(false)", "unload"), log.takeLast(2))
+        assertEquals(log.toString(), listOf("play(false)", "unload"), logged().takeLast(2))
         assertEquals(0L, t.durationMs)
         val logSize = log.size
         gate.countDown()
         waitFor("thread done") { a.closed }
         Thread.sleep(50)
-        assertEquals(log.toString(), listOf("close(a)"), log.drop(logSize))
+        assertEquals(log.toString(), listOf("close(a)"), logged().drop(logSize))
         assertEquals(0, nat.pushed)
         assertTrue(errors.isEmpty())
     }
@@ -1104,11 +1110,11 @@ class MrTransportTest {
         waitFor("a end") { "end" in log }
         val tB = make(nat, mapOf("b" to { FakeSource("b", 5000) }))
         assertNull(load(tB, "b").error)
-        waitFor("b end") { log.count { it == "end" } == 2 }
+        waitFor("b end") { logged().count { it == "end" } == 2 }
         val logSize = log.size
         assertEquals("closed", load(tA, "a").error)
         assertEquals("closed", load(tA, "a").error)
         assertEquals(1, opened)
-        assertEquals(log.toString(), listOf("close(a)"), log.drop(logSize))
+        assertEquals(log.toString(), listOf("close(a)"), logged().drop(logSize))
     }
 }
