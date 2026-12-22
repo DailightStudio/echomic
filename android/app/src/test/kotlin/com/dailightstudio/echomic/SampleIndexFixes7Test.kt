@@ -1,0 +1,187 @@
+package com.dailightstudio.echomic
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.nio.ByteBuffer
+
+/** Fixes 7: which copy is remembered and for how long, and a witness that fails. */
+class SampleIndexFixes7Test {
+    private val rate = 44100
+    private val au = 1152
+
+    private fun music(i: Int) = i * -1640531527
+    private fun secondsOf(samples: Int) = samples.toLong() * au * 1_000_000L / rate
+
+    private fun bytesOf(v: Int) = ByteBuffer.allocate(4).putInt(0, v)
+    private fun hashOf(v: Int) = SampleIndex.hashOf(bytesOf(v), 4)
+
+    private inner class Cursor(val file: IntArray, val map: (Long) -> Long) : SampleCursor {
+        var at = 0
+        var failHash = false
+        var failAdvance = false
+        private var basisUs = 0L
+        private var basisAt = 0
+
+        override fun seekTo(us: Long) {
+            at = map(us).coerceIn(0L, file.size.toLong()).toInt()
+            basisUs = us
+            basisAt = at
+        }
+        override fun timeUs(): Long = if (at >= file.size) -1L else basisUs + (at - basisAt) * au * 1_000_000L / rate
+        override fun hash(): Int {
+            check(!failHash) { "hash" }
+            return hashOf(file[at])
+        }
+        override fun advance() {
+            check(!failAdvance) { "advance" }
+            at++
+        }
+    }
+
+    private fun field(o: Any, name: String): Any? = o.javaClass.getDeclaredField(name).also { it.isAccessible = true }.get(o)
+
+    /** What a [PcmDecoder] does with its [Checkpoints], on a file whose samples are the numbers in [file]. */
+    private inner class Decoder(val file: IntArray, map: (Long) -> Long) {
+        val cp = Checkpoints(Cursor(file, map)) { Cursor(file, map) }
+        val main get() = cp.main as Cursor
+        val index get() = field(cp, "index") as SampleIndex
+
+        init {
+            cp.keep()
+        }
+
+        fun feed() {
+            cp.fed(bytesOf(file[main.at]), 4, main.timeUs())
+            main.at++
+        }
+
+        fun fromStartTo(to: Int) {
+            main.seekTo(0)
+            cp.seeked(0)
+            while (main.at < to) feed()
+        }
+    }
+
+    // [len] samples from 3000 are in the file again at 9000, and a seek past sample 3000 lands on the copy. Each resume
+    // that goes astray is followed by the redo from 0, a little further than before.
+    private fun longCopy(len: Int, past: Int): Int {
+        val n = 16_000
+        val file = IntArray(n) { music(if (it in 9_000 until 9_000 + len) it - 6_000 else it) }
+        val t3 = secondsOf(3_000)
+        val map = { us: Long -> if (us < t3) us * n / secondsOf(n) else us * n / secondsOf(n) + 6_000 }
+        val d = Decoder(file, map)
+        var end = 3_000 + len + past
+        d.fromStartTo(end)
+        val target = 3_000 + len / 2
+        var astrays = 0
+        for (round in 1..6) {
+            val got = d.cp.resume(target.toLong() * au, rate, -1)
+            if (got >= 0) {
+                val wrong = d.main.at != field(d.index, "usedP")
+                var k = 0
+                while (k < 4_000 && d.main.timeUs() >= 0 && !d.cp.astray) {
+                    d.feed()
+                    k++
+                }
+                if (d.cp.astray) astrays++ else assertFalse("len $len past $past round $round: on the copy and not astray", wrong)
+            }
+            end += 100
+            d.fromStartTo(end)
+        }
+        return astrays
+    }
+
+    @Test fun aLongCopyIsBarredInAFewAstraysAndNotOneForEveryResume() {
+        for (len in listOf(700, 2_500)) for (past in listOf(400, -100)) {
+            val astrays = longCopy(len, past)
+            println("long copy $len past $past: $astrays astrays in 6 rounds")
+            assertTrue("copy of $len, read $past past it: $astrays astrays in 6 rounds", astrays <= 2)
+        }
+    }
+
+    // A silence of [RUN] samples, where the stretch 1300..1600 that is also at 5000 ends: another silence read later
+    // says nothing about the copy, which was not read.
+    @Test fun aSilenceOfExactlyRunSamplesReadElsewhereDoesNotForgetTheCopy() {
+        val n = 9_000
+        val file = IntArray(n) { music(it) }
+        for (i in 1600 - SampleIndex.RUN until 1600) file[i] = 42
+        for (k in 0 until 300) file[5000 + k] = file[1300 + k]
+        for (i in 5300 until 5340) file[i] = 42
+        for (i in 3500 until 3540) file[i] = 42
+        val map = { us: Long -> val x = us * n / secondsOf(n); if (x in 1300 until 1600) x + 3700 else x }
+        val index = SampleIndex()
+        val main = Cursor(file, map)
+        val probe = Cursor(file, map)
+        fun fromStartTo(to: Int) {
+            main.seekTo(0)
+            index.atStart()
+            while (main.at < to) {
+                index.fed(main.hash(), main.timeUs())
+                main.advance()
+            }
+        }
+        fromStartTo(3_000)
+        var astrays = 0
+        for (round in 1..3) {
+            if (index.resume(probe, main, 1450L * au, rate) >= 0) {
+                var k = 0
+                while (!index.astray && k++ < 400) {
+                    index.fed(main.hash(), main.timeUs())
+                    main.advance()
+                }
+                if (index.astray) astrays++
+            }
+            fromStartTo(4_000)
+        }
+        assertEquals("astrays", 1, astrays)
+        assertEquals("still remembered", 1, field(index, "xN"))
+        fromStartTo(n)  // the copy too
+        index.resume(probe, main, 1450L * au, rate)
+        assertEquals("forgotten once the copy was read", 0, field(index, "xN"))
+    }
+
+    // The stretch 3000..5500 is in the file again at 9000, and the resume is put on the copy: the sample at 5500 is the
+    // first that is not the file's. Returns the decoder, played on until the index has [size] samples, and the witness.
+    private fun onTheCopy(size: Int): Pair<Decoder, Cursor> {
+        val n = 16_000
+        val file = IntArray(n) { music(if (it in 9_000 until 11_500) it - 6_000 else it) }
+        val t3 = secondsOf(3_000)
+        val map = { us: Long -> if (us < t3) us * n / secondsOf(n) else us * n / secondsOf(n) + 6_000 }
+        val d = Decoder(file, map)
+        d.fromStartTo(5_000)
+        assertTrue("found", d.cp.resume(3_600L * au, rate, -1) >= 0)
+        val witness = d.index.witness as Cursor
+        while (d.index.size < size) d.feed()
+        assertFalse(d.cp.astray)
+        return d to witness
+    }
+
+    private fun assertAstrayWithNoBar(d: Decoder, size: Int) {
+        assertTrue("astray", d.cp.astray)
+        assertEquals("index size", size, d.index.size)
+        assertEquals("the witness is dropped", null, d.index.witness)
+        assertEquals("nothing says it was a copy", 0, field(d.index, "xN"))
+        val hashes = field(d.index, "hashes") as IntArray
+        for (i in 0 until d.index.size) assertEquals("index sample $i", hashOf(d.file[i]), hashes[i])
+        // The redo from 0 meets no witness: it reads on without going astray.
+        d.fromStartTo(5_600)
+        assertFalse("the redo", d.cp.astray)
+        assertEquals(5_600, d.index.size)
+    }
+
+    @Test fun aWitnessThatFailsAtTheCompareMakesTheExtractorAstray() {
+        val (d, witness) = onTheCopy(5_500)
+        witness.failHash = true
+        d.feed()  // not the file's sample
+        assertAstrayWithNoBar(d, 5_500)
+    }
+
+    @Test fun aWitnessThatFailsToAdvanceMakesTheExtractorAstray() {
+        val (d, witness) = onTheCopy(5_499)
+        witness.failAdvance = true
+        d.feed()  // the file's sample: equal and appended, and then the witness cannot follow
+        assertAstrayWithNoBar(d, 5_500)
+    }
+}

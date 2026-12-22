@@ -216,10 +216,10 @@ class PcmDecoder private constructor(private val attach: (MediaExtractor) -> Uni
         extractor = (checkpoints.main as ExCursor).ex
         if (at == SampleIndex.NOT_KNOWN) return -1
         if (at < 0) {
-            // LOST: the decoder's extractor was moved and is not where the probe's was, so it is not known where
-            // it is, and nothing is left of what it was reading. A retry would land in the same place (the same
-            // seek on the same file; only an extractor that disagrees with the probe gets here), so no retry:
-            // from 0, for a target ahead of the decoder too.
+            // LOST: the extractor that was to be put on the place (the decoder's, or the probe where the decoder's
+            // stays at the end of the index, see SampleIndex.witness) is not on the sample the probe found, or
+            // failed. The decoder's may have been moved, so from 0, for a target ahead of the decoder too. A retry
+            // would land in the same place (the same seek on the same file), so there is none.
             seekTo(0)
             return 0
         }

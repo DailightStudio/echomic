@@ -61,9 +61,11 @@ internal interface SampleCursor {
  * from a false sync and the first sample of the copy (the same bytes), so it is not taken for a place:
  * [NOT_KNOWN], and nothing was moved.
  *
- * A seek that is found to have landed on a copy (the extractor went [astray]) is remembered: its run, and the
- * [COPY_REACH] samples before it, are no strong anchor again until the index is cut back or the copy is in the index
- * (a run of it is there twice), so the redo from 0 that a caller does does not meet the same copy again ([copied]).
+ * A seek that is found to have landed on a copy (the extractor went [astray]) is remembered: the runs from its
+ * landing, or from [COPY_REACH] before the sample that did not match where that is further back, are no strong anchor
+ * again until the index is cut back or the whole stretch it matched is in the index a second time (the copy was read),
+ * so the redo from 0 that a caller does does not meet the same copy again ([copied]). Where the last run of that
+ * stretch was in the index twice already (a silence, a loop), only a cut back lifts the bar.
  * Every sample a resumed extractor appends to the index is provisional until a read from 0 has been over it: the
  * checkpoint may be a copy of a stretch that runs on to the end of the index, and then what the extractor appends is what
  * follows the copy, not what follows the original. No run in the provisional samples is a strong anchor in the
@@ -85,6 +87,8 @@ internal interface SampleCursor {
  * is compared with the witness's, which reads the file in order: equal, and it is the file's (appended, not
  * provisional); another, and the extractor was put on a copy ([astray], nothing appended, the copy remembered). With a
  * witness nothing is provisional, so the rules above (provisional samples, [cross]) apply only where there is none.
+ * A witness that fails says nothing of what the extractor reads: it goes, and the extractor is astray, with no copy
+ * remembered (a redo is better than a wrong sound).
  *
  * Belongs to one open decoder (so to the loaded source). [cap] bounds the memory: 12 bytes a sample. [lead]:
  * samples of the file the decoder had fed before the index was there; they are not in it.
@@ -114,11 +118,13 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     private var softSize = 0  // the size of the index the anchors were made at (and last checked at)
     private var usedT = -1L   // the seek time of the anchor the last [resume] put the extractor on; -1 = none
     private var usedP = -1    // the index sample of it
-    // Runs known to be in the file twice, the second copy not read: the first and last sample a run may start at (see
-    // [copied]). Kept until the index is cut back; a run that is in the index twice is no checkpoint anyway.
-    // xOnce: the last run was in the index once when the copy was remembered, so seeing it again later is the copy read.
+    // Copies, not read (see [copied]): no run that starts in xLo..xEnd - RUN is a checkpoint. The file holds the samples
+    // xFrom until xEnd twice (an extractor put on xFrom matched them elsewhere), so once the index does too, the copy
+    // has been read and the entry goes. xOnce: the last run was in the index once when the copy was remembered; where it
+    // was not, the entry stays until the index is cut back.
     private val xLo = IntArray(COPIES)
-    private val xHi = IntArray(COPIES)
+    private val xFrom = IntArray(COPIES)
+    private val xEnd = IntArray(COPIES)
     private val xOnce = BooleanArray(COPIES)
     private var xN = 0
     private var xNext = 0
@@ -142,6 +148,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
      * (appended, not provisional), another means the extractor was put on a copy ([astray], nothing appended). A checked
      * read to the end has been over everything provisional, so nothing is provisional while there is a witness, and the
      * provisional cuts cannot run; only the checked cut can (the file is not what it was), and it drops the witness.
+     * One that fails is dropped too.
      */
     var witness: SampleCursor? = null
 
@@ -192,7 +199,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             if (!checked) {
                 astray = true
                 if (next < provFrom) {
-                    if (usedP >= 0) copied(minOf(usedP, maxOf(0, next - COPY_REACH)), next - RUN)
+                    if (usedP >= 0) copiedAt(next)
                 } else {
                     // In the provisional samples what is wrong may be the index, not the place: nothing is barred, and
                     // the samples that nothing confirmed go, with the anchors that may point into them.
@@ -230,22 +237,19 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                 next = -1
                 return t
             }
-            var w = witness
+            val w = witness
             if (w != null && !checked) {
                 // The witness is on the file's sample after the last of the index: an extractor that reads another one
                 // there was put on a copy.
                 val same = try {
                     w.timeUs() >= 0 && w.hash() == hash
                 } catch (e: Exception) {
-                    witness = null
-                    w = null
-                    true
+                    null
                 }
-                if (!same) {
-                    astray = true
-                    if (usedP >= 0) copied(minOf(usedP, maxOf(0, next - COPY_REACH)), next - RUN)
-                    next = -1
-                    dropUsed()
+                if (same != true) {
+                    if (same == null) witness = null  // nothing says it was a copy
+                    else if (usedP >= 0) copiedAt(next)
+                    goAstray()
                     return t
                 }
             }
@@ -267,11 +271,21 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                     w.advance()
                 } catch (e: Exception) {
                     witness = null
+                    if (!checked) {  // nothing to compare the next sample with
+                        goAstray()
+                        return t
+                    }
                 }
             }
         }
         next++
         return t
+    }
+
+    private fun goAstray() {
+        astray = true
+        next = -1
+        dropUsed()
     }
 
     /**
@@ -424,8 +438,10 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
 
     /** The samples from [provFrom] on were appended from a copy: they go, with the anchors, and the copy is remembered. */
     private fun rejectRoot() {
-        // Not from the root: a root far below was matched sample by sample, and nothing says that stretch was a copy.
-        copied(maxOf(0, provFrom - COPY_REACH), provFrom - RUN)
+        // Barred: not from the root, a root far below was matched sample by sample and nothing says all of that was a
+        // copy. What the copy is known to hold, though, is what the extractor matched, from the root: a shorter stretch
+        // can be in the file twice on its own (a silence, a loop), and reading that would forget a copy that was not read.
+        copied(maxOf(0, provFrom - COPY_REACH), rootP, provFrom)
         size = provFrom
         aN = 0
         if (softSize > size) softSize = size
@@ -465,20 +481,18 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         val from = maxOf(0, softSize - RUN + 1)
         var k = 0
         for (i in 0 until aN) {
-            if (!aStrong[i] || again(aLo[i], from)) continue
+            if (!aStrong[i] || again(aLo[i], RUN, from)) continue
             if (k != i) copyAnchor(i, k)
             k++
         }
         aN = k
-        // A remembered copy whose last run the new samples hold again has been read: the index holds the copy, and its
-        // runs are in it twice. What was taken for a part of it before ([COPY_REACH]) is a place again. A last run that
-        // was already in the index more than once (a silence) says nothing by being there again.
+        // A remembered copy whose matched stretch the new samples hold again has been read: its runs are in the index
+        // twice. What was taken for a part of it before ([COPY_REACH]) is a place again.
         k = 0
         for (i in 0 until xN) {
-            if (xOnce[i] && again(xHi[i], from)) continue
-            xLo[k] = xLo[i]
-            xHi[k] = xHi[i]
-            xOnce[k] = xOnce[i]
+            val n = xEnd[i] - xFrom[i]
+            if (xOnce[i] && again(xFrom[i], n, maxOf(0, softSize - n + 1))) continue
+            copyEntry(i, k)
             k++
         }
         if (k < xN) xNext = 0
@@ -486,34 +500,45 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         softSize = size
     }
 
-    /** The run at [p] is in the index at a start from [from] on (and not at [p] itself). */
-    private fun again(p: Int, from: Int): Boolean {
-        for (i in from..size - RUN) {
+    /** The [n] samples at [p] are in the index at a start from [from] on (and not at [p] itself). */
+    private fun again(p: Int, n: Int, from: Int): Boolean {
+        for (i in from..size - n) {
             if (i == p) continue
             var m = 0
-            while (m < RUN && hashes[i + m] == hashes[p + m]) m++
-            if (m == RUN) return true
+            while (m < n && hashes[i + m] == hashes[p + m]) m++
+            if (m == n) return true
         }
         return false
     }
 
+    /** The extractor a resume put on [usedP] matched the index up to [end] and read something else there. */
+    private fun copiedAt(end: Int) =
+        copied(minOf(usedP, maxOf(0, end - COPY_REACH)), usedP, maxOf(end, usedP + RUN))
+
     /**
-     * The extractor put on a place by a resume went on to bytes that are not the ones that follow it: the runs at
-     * [from]..[to] are in the file twice, or may be: the samples up to the one that did not match are the copy, and
-     * where it starts is not known (an earlier landing in it gives the same end), so a stretch before that is taken
-     * for it ([COPY_REACH]). A seek that lands there again, at that time or another, may be on the copy again, and the
-     * bytes cannot tell: those runs are no checkpoint, and no anchor on them is kept.
+     * The extractor put on a place by a resume went on to bytes that are not the ones that follow it: the samples
+     * [from] until [end] are in the file twice, or may be, and where the copy starts is not known (an earlier landing in
+     * it gives the same end), so the runs from [lo] on are taken for it. A seek that lands there again, at that time or
+     * another, may be on the copy again, and the bytes cannot tell: those runs are no checkpoint, and no anchor on them
+     * is kept. A copy longer than that shows by ending at the same sample again: the bar then reaches twice as far
+     * down, so the number of astrays it takes grows with the logarithm of its length.
      */
-    private fun copied(from: Int, to: Int) {
-        if (from < 0) return
-        val hi = maxOf(from, to)
-        val i = if (xN < COPIES) xN++ else xNext.also { xNext = (xNext + 1) % COPIES }
-        xLo[i] = from
-        xHi[i] = hi
-        xOnce[i] = hi + RUN <= size && !again(hi, 0)
+    private fun copied(lo: Int, from: Int, end: Int) {
+        var i = 0
+        while (i < xN && xEnd[i] != end) i++
+        if (i < xN) {
+            xLo[i] = maxOf(0, minOf(lo, 2 * xLo[i] - end))
+            xFrom[i] = minOf(from, xFrom[i])
+        } else {
+            i = if (xN < COPIES) xN++ else xNext.also { xNext = (xNext + 1) % COPIES }
+            xLo[i] = lo
+            xFrom[i] = from
+            xEnd[i] = end
+            xOnce[i] = !again(end - RUN, RUN, 0)
+        }
         var k = 0
         for (j in 0 until aN) {
-            if (aStrong[j] && aLo[j] in from..hi) continue
+            if (aStrong[j] && aLo[j] in xLo[i]..end - RUN) continue
             if (k != j) copyAnchor(j, k)
             k++
         }
@@ -521,8 +546,15 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     }
 
     private fun isCopied(p: Int): Boolean {
-        for (i in 0 until xN) if (p in xLo[i]..xHi[i]) return true
+        for (i in 0 until xN) if (p in xLo[i]..xEnd[i] - RUN) return true
         return false
+    }
+
+    private fun copyEntry(from: Int, to: Int) {
+        xLo[to] = xLo[from]
+        xFrom[to] = xFrom[from]
+        xEnd[to] = xEnd[from]
+        xOnce[to] = xOnce[from]
     }
 
     private fun copyAnchor(from: Int, to: Int) {
