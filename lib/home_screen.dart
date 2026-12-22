@@ -138,6 +138,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _mrCapStop = false;
   // The user's own stop is on its way: it keeps its reason, the cap must not claim it.
   bool _userStopPending = false;
+  // The session's Stop was tapped while a take was recording: native sends the take's end from its 50 ms
+  // poll, which can come after the stop has replied. Cleared by the next 'record' event, or by [_sessionStopTimer]
+  // when native sends none.
+  bool _sessionStopPending = false;
+  Timer? _sessionStopTimer;
+  // The snackbar that tells a take was lost: its closing ends the hold it explained.
+  ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _lostBar;
   // The take started entitled (an owner, or a trial running): it is never cut by the free cap, even if the
   // trial ends during it. A purchase during the take lifts the cap too (Premium.entitled is checked live).
   bool _takeEntitled = false;
@@ -261,7 +268,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             _SavedTake? saved;
             // A take that ends under a finger on the take buttons (Record,
             // or Stop of the session) does not give the captions back.
-            final byTap = _userStopPending || _busy;
+            final byTap = _userStopPending || _sessionStopPending;
             final ended = !rec && _recording;
             if (!rec && _recording) {
               var reason = event['reason'] as String? ?? 'unknown';
@@ -293,6 +300,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             }
             _mrCapStop = false;
             _userStopPending = false;
+            _clearSessionStopPending();
             if (rec && !_recording) {
               _recStart = recordClock();
               _takeEntitled = Premium.entitled;
@@ -305,7 +313,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               if (rec) _saved = null; // a new take replaces the old card
               if (saved != null) _saved = saved;
               // No card to explain the hold, and no tap to move under:
-              // a take lost on its own (error, route) gives them back.
+              // a take lost on its own (a write error) gives them back.
               if (ended && !byTap) _releaseStaleHold();
             });
             _announceCut(saved);
@@ -368,6 +376,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 // Same as a stop from the button: a trial that ended while
                 // singing takes its sound with it.
                 lapsed = _fallBackIfLapsed();
+                // The session ended and no tap of ours did it (unplug, an
+                // interruption, 정지 in the notification): a hold with no card
+                // has no tap to move under. Not while our own Stop is in
+                // flight: that is the tap.
+                if (!_busy) _releaseStaleHold();
               });
               if (lapsed) _onLapsed();
               _sessionEnded(lapsed: lapsed);
@@ -397,7 +410,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final why = _saved?.why;
       if (_cutUnsaid && why != null) _say(why);
       _cutUnsaid = false;
-      if (_cutRow.held && _saved == null) setState(_releaseStaleHold);
+      // Not while a Start is in progress (the permission dialog just closed):
+      // the take buttons are being tapped, the next moment that is no tap
+      // gives the captions back.
+      if (_cutRow.held && _saved == null && !_busy) {
+        setState(_releaseStaleHold);
+      }
       Reminder.cancelIfReturned();
       Purchases.init();
       Premium.refresh(); // the trial's expiry timer does not run in deep sleep
@@ -548,6 +566,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     Premium.active.removeListener(_onPremiumChanged);
     _cancelLatencySample();
+    _sessionStopTimer?.cancel();
     _eventSub?.cancel();
     _mr.dispose();
     _rmsLevel.dispose();
@@ -942,10 +961,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
+  void _clearSessionStopPending() {
+    _sessionStopTimer?.cancel();
+    _sessionStopTimer = null;
+    _sessionStopPending = false;
+  }
+
   /// The captions' hold ([_CutRow.held]) goes at a moment that is not a tap on
-  /// the take buttons (a take lost on its own, back from the list, the app
-  /// resumed) when no card is there to
-  /// explain it. A card that is there keeps it until it is closed.
+  /// the take buttons (a take lost on its own, a session that ended on its own,
+  /// the notice of a lost take gone, back from the list, the app resumed) when
+  /// no card is there to explain it. A card that is there keeps it until it is
+  /// closed.
   void _releaseStaleHold() {
     if (_saved == null) _cutRow.release();
   }
@@ -980,15 +1006,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         return File(path);
       });
     }
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(
-        content: MediaQuery.withClampedTextScaling(
-          maxScaleFactor: kPinnedTextScaleMax,
-          child: Text(recordingLostMessage(reason)),
-        ),
-        duration: const Duration(seconds: 5),
-      ));
+    final messenger = ScaffoldMessenger.of(context)..hideCurrentSnackBar();
+    final bar = messenger.showSnackBar(SnackBar(
+      content: MediaQuery.withClampedTextScaling(
+        maxScaleFactor: kPinnedTextScaleMax,
+        child: Text(recordingLostMessage(reason)),
+      ),
+      duration: const Duration(seconds: 5),
+    ));
+    _lostBar = bar;
+    // A take dropped with no card leaves a hold that only this notice
+    // explains: when it is gone (and no later one has taken its place), so is
+    // the reason to keep it.
+    bar.closed.whenComplete(() {
+      if (_lostBar != bar) return;
+      _lostBar = null;
+      if (mounted) setState(_releaseStaleHold);
+    });
   }
 
   /// Why a take was cut, read out once as its card comes, wherever the line
@@ -1189,6 +1223,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     bool engineStarted = false;
     try {
       if (_running) {
+        // A take is recording: its end is the Stop tap's, wherever native
+        // sends it (before the reply, or from its poll after it).
+        if (_recording) {
+          _sessionStopPending = true;
+          _sessionStopTimer?.cancel();
+          _sessionStopTimer = Timer(const Duration(seconds: 2), () {
+            _sessionStopPending = false;
+            _sessionStopTimer = null;
+          });
+        }
         await _engine.stop();
         _cancelLatencySample();
         WakelockPlus.disable();

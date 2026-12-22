@@ -450,7 +450,10 @@ void main() {
         await step('Start');
         await emit(tester, {'type': 'record', 'recording': true});
         await step('Record');
-        await stop(tester);
+        // The button's Stop: a session that ended on its own would give the
+        // hold back (round 17).
+        await tester.tap(find.byIcon(Icons.stop_rounded).first);
+        await tester.pump(const Duration(milliseconds: 800));
         await step('Stop');
         expect(moves, isEmpty);
         expect(caught(tester), isEmpty);
@@ -548,7 +551,10 @@ void main() {
       window(tester, const Size(360, 350), 1.0);
       await pumpHome(tester);
       await blip(tester, byTap: true);
-      await stop(tester); // the list opens while idle
+      // The list opens while idle: Stop is the button's (a session that ended
+      // on its own gives the hold back, round 17).
+      await tester.tap(find.byIcon(Icons.stop_rounded).first);
+      await tester.pump(const Duration(milliseconds: 800));
       await shown(tester);
       expect(captions(tester), isNot(reference(1.0, 350)));
       await tester.tap(find.byIcon(Icons.queue_music_rounded).first);
