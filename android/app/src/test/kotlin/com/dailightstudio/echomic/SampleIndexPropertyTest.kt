@@ -646,6 +646,18 @@ class SampleIndexPropertyTest {
         assertTrue("soundness, ${failures.size} failures: " + failures.take(5).joinToString(", "), failures.isEmpty())
     }
 
+    /**
+     * Fixes 4, step 4. 26022: weak anchors between the bounds that may be at or before the target are no point of the
+     * gap, so the probes were pushed down toward A. 8618: the silence's candidates straddle the target, and the
+     * search never looked in the largest gap, just above it. Both must end within reach of the nearest checkpoint.
+     */
+    @Test fun theGapProbesLookWhereTheCheckpointsMayBe() {
+        for (seed in listOf(8618, 26022)) runShape(seed)
+        assertTrue("soundness, ${failures.size} failures: " + failures.take(5).joinToString(", "), failures.isEmpty())
+        // 26022 is left with the provisional class (the checkpoint it should find is in appended samples), not unexplained.
+        assertTrue("P5: $p5Failures", p5Failures["unexplained"].isNullOrEmpty())
+    }
+
     /** The shapes of [PINNED]: no failure of any kind, not one of the exempt classes either. */
     @Test fun pinnedShapesFailNowhere() {
         for (seed in PINNED) runShape(seed)

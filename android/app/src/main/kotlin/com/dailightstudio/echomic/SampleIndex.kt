@@ -120,6 +120,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     private var sInMin = -1
     private var sInMax = -1
     private var wMax = INF  // by [settle], when a landing said nothing: the last place it may be on that is in the index
+    private var wMin = -1  // and the first
 
     /**
      * After [resume]: a sample that followed was not the one that follows that place in the read from the start.
@@ -387,6 +388,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         val uH = IntArray(PROBES_MAX * (RUN + 1))
         val uLen = IntArray(PROBES_MAX)
         val uMax = IntArray(PROBES_MAX)  // wMax of each
+        val uMin = IntArray(PROBES_MAX)  // wMin of each
         var uN = 0
         val h = IntArray(RUN + 1)
         val xAim = times[g] - GOOD_US / 2
@@ -433,7 +435,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             // The middle of a gap between what is known and what said nothing: the one on A, the one on B (where
             // the checkpoints are, when the silence is before the target), or the largest.
             fun gap(mode: Int): Long {
-                val pts = LongArray(uN + 2)
+                val pts = LongArray(uN + aN + 2)
                 var k = 0
                 var top = tA
                 pts[k++] = tA
@@ -443,6 +445,13 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                         if (uT[j] > top) top = uT[j]
                     }
                 }
+                // A weak anchor between them that may be at or before g is a place to look next to as well.
+                for (i in 0 until aN) {
+                    if (aT[i] > tA && aT[i] < tB && aLo[i] <= g) {
+                        pts[k++] = aT[i]
+                        if (aT[i] > top) top = aT[i]
+                    }
+                }
                 if (iB >= 0) top = tB else if (top > tA) top = tA + 2 * (top - tA)
                 if (top <= tA) return -1L
                 pts[k++] = top
@@ -450,11 +459,16 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                 var bj = 0
                 if (mode == 1) bj = k - 2
                 if (mode == 2) for (j in 1 until k - 1) if (pts[j + 1] - pts[j] > pts[bj + 1] - pts[bj]) bj = j
+                if (mode == 3) {
+                    var hiT = -1L
+                    for (j in 0 until uN) if (uT[j] > tA && uT[j] < tB && uMin[j] in 0..g && uMax[j] > g && uT[j] > hiT) hiT = uT[j]
+                    for (j in 0 until k - 1) if (pts[j] == hiT) bj = j
+                }
                 return pts[bj] + (pts[bj + 1] - pts[bj]) / 2
             }
 
             // Where the seek has to go for the sample to be at xAim: from the slope of the last anchors.
-            var t = if (lastR == R_UNKNOWN) gap(gapMode(uT, uMax, uN, tA, tB, g, unkRun)) else -1L
+            var t = if (lastR == R_UNKNOWN) gap(gapMode(uT, uMin, uMax, uN, tA, tB, g, unkRun)) else -1L
             if (t < 0 || used(t, uT, uN)) {
                 val bPast = iB >= 0 && aLo[iB] >= size
                 if (iB < 0 || bPast) {
@@ -472,7 +486,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                 if (iB >= 0 && stall >= 1) t = tA + w / 2
                 if (iB >= 0) t = t.coerceIn(tA + 1, tB - 1)
                 // The same seek time as one that said nothing: a gap instead.
-                val first = gapMode(uT, uMax, uN, tA, tB, g, unkRun)
+                val first = gapMode(uT, uMin, uMax, uN, tA, tB, g, unkRun)
                 for (k in 0..2) if (t <= tA || used(t, uT, uN)) t = gap((first + k) % 3)
             }
             if (iB >= 0) t = t.coerceIn(tA + 1, tB - 1)
@@ -502,6 +516,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             if (lastR == R_UNKNOWN) {
                 uT[uN] = t
                 uLen[uN] = n
+                uMin[uN] = wMin
                 uMax[uN] = wMax
                 System.arraycopy(h, 0, uH, uN * (RUN + 1), n)
                 uN++
@@ -520,10 +535,12 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                         uN--
                         uT[j] = uT[uN]
                         uLen[j] = uLen[uN]
+                        uMin[j] = uMin[uN]
                         uMax[j] = uMax[uN]
                         System.arraycopy(uH, uN * (RUN + 1), uH, j * (RUN + 1), RUN + 1)
                         again = true
                     } else {
+                        uMin[j] = wMin
                         uMax[j] = wMax
                         j++
                     }
@@ -536,9 +553,11 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     /**
      * Which gap to look in after a probe said nothing: 0 on A, 1 on B, 2 the largest. Where the first that said
      * nothing may be on a silence that goes past [g], the checkpoints are before it; where the last is on one that
-     * ends before [g], they are after it. Else (and when that has not led anywhere) they take turns.
+     * ends before [g], they are after it. Where it is on both sides of [g] (the candidates are before it and after it),
+     * the gap on A is tried first and the largest after four probes in a row that said nothing. Else (and when that
+     * has not led anywhere) they take turns.
      */
-    private fun gapMode(uT: LongArray, uMax: IntArray, uN: Int, tA: Long, tB: Long, g: Int, run: Int): Int {
+    private fun gapMode(uT: LongArray, uMin: IntArray, uMax: IntArray, uN: Int, tA: Long, tB: Long, g: Int, run: Int): Int {
         if (run > 4) return (run + 2) % 3
         var lo = -1
         var hi = -1
@@ -548,6 +567,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             if (hi < 0 || uT[j] > uT[hi]) hi = j
         }
         return when {
+            lo >= 0 && uMax[lo] > g && uMin[lo] in 0..g && run == 4 -> 2
             lo < 0 || uMax[lo] > g -> 0
             uMax[hi] <= g -> 1
             else -> 2
@@ -599,6 +619,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
      */
     private fun settle(t: Long, h: IntArray, n: Int, g: Int): Int {
         wMax = INF
+        wMin = -1
         for (s in 0..1) {
             if (n < s + RUN) break
             val p = strongAt(h, s)
@@ -637,6 +658,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             !inf && sInMax <= g -> put(t, sInMin, sInMax, 0, false)
             else -> {
                 wMax = sInMax
+                wMin = sInMin
                 return R_UNKNOWN
             }
         }
