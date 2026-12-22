@@ -449,3 +449,40 @@ most 2; wrong place 18 resumes in 3 shapes; most calls 869, probes 32.
 F2 (an extractor seek before the length is known) leaves no witness. Closing it would mean leaving the first
 extractor in place at the first plain seek and seeking a second one, which opens a second extractor for every loaded
 file that is seeked at all (`MrTransport.kt:374` asks every source to keep checkpoints). Not measured, not planned.
+
+## Fixes 6 results
+
+Measured on 29c3195 (steps 1-4), built from the repo files. Outputs: `.scratch/arch-sf6/{a,b,l1,l2,f6}_fin.txt`,
+mutants `mc_m*.txt` / `mp_m*.txt`. "a" is seeds 1-30000, "b" is seeds 30001-60000.
+
+| measure | expected | without a witness | with a witness |
+|---|---|---|---|
+| unsound, 60000 (a / b) | none: KNOWN_UNSOUND; witness: 0 | 26098 / 39198 39949 50371 52736 57677 | 0 / 0 |
+| unsound, 15000 long copies | 29; witness: 0 | 29 (16 + 13) | 0 |
+| P5 unexplained (a / b) | 3 / 14; witness: 0 / 9 | 3 / 14 | 0 / 9 |
+| session wrong place, not astray (a) | 760 in 94; witness: 335 in 37 | 760 in 94 | 335 in 37 |
+| session wrong place, not astray (b) | 820 in 99; witness: 368 in 37 | 820 in 99 | 368 in 37 |
+| session astray (a) | 482; witness: 594 in 587, most 2 | 482 in 474, most 2 | 594 in 587, most 2 |
+| session astray (b) | 511; witness: 608 in 596, most 2 | 511 in 497, most 2 | 608 in 596, most 2 |
+| most calls / probes in a resume (a, b) | witness: 869 / 32 | 1018, 1020 / 32 | 869, 869 / 32 |
+| repros: sweep, stepBack NOT_KNOWN | 0 of 2000, 0 of 500, 0 wrong | not run here | pass |
+
+The only failing tests of the two 60000 runs are the two oracle sweeps in each: without a witness on the KNOWN_UNSOUND
+seeds; with a witness on the ceilings set for 1500 seeds (a: exempt class 27 against 3, b: P5 unexplained 9). Both are
+what the plan expected.
+
+Default sizes (`:app:testDebugUnitTest`, rerun): 198 tests, 0 failures, 0 skipped. With a witness: P5 exempt 1 of 17,
+long copies 0 of 1500, session astray 53 in 52 of 1809 (most 2), wrong place 18 in 3, most calls 869, probes 32.
+
+Mutants (each built from a copy of `SampleIndex.kt`; the repo file was not edited):
+
+| mutant | killed by |
+|---|---|
+| the witness compare always equal (end-of-file check kept) | `aCopyThatRunsOnPastTheEnd...`, `anExtractorPutOnALongCopy...`; long copies with a witness 10 unsound of 1500; `theKnownUnsoundShapesAreSoundWithAWitness` |
+| no `witness = null` at the checked cut | `aReadFromTheStartThatCutsTheIndexDropsTheWitness` |
+| rotation also on NOT_KNOWN | `aResumeThatFindsNoPlaceLeavesTheDecodersExtractorTheDecoders` |
+| no `xOnce` | `aCopyThatEndsInASilence...` (2 astrays), `aSessionWithAWitness...` (8363: 3, 12164: 3) |
+
+Not verified, needs a device: `PcmDecoder` with the rotation (a decode-seek file: seek, play on past the furthest
+point read, seek again; then close and reload), the memory and file-descriptor cost of the third extractor, the cost
+of reading each appended sample on two extractors, and how often F2 happens on real files.
