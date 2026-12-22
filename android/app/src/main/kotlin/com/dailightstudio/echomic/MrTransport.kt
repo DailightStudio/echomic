@@ -49,9 +49,13 @@ interface MrNative {
  * claimed, 26 s held: a seek to 20 s lands on 10 s; 58 s claimed, 66 s held: nothing past 58 s can be reached).
  * Such a file is seeked by decoding: the frames up to the target are read and dropped, one chunk per loop pass,
  * so a later seek, load or unload ends it. From where the decoder is, when the target is a little ahead of it;
- * else from a place shortly before the target that the decoder has read before and finds again by the bytes of
- * the file ([PcmSource.resumeAt]: its checkpoints), so only a part of the file that was never read is read from
- * the start, once.
+ * else from a place the decoder has read before and finds again by the bytes of the file ([PcmSource.resumeAt]:
+ * its checkpoints), shortly before the target or, for a target it has not read up to, where it stopped reading.
+ * So a part of the file is read and dropped once, the first time. Without such a place a target ahead is
+ * reached from where the decoder is, and only a target behind it from the start of the file.
+ * A checkpoint can be the wrong place in a file that holds the same bytes twice. That shows in what is read after
+ * it ([PcmSource.astray]) or in an end of file well short of the length: the seek is then made again, from the
+ * start of the file, the one place no seek map and no copy can get wrong.
  *
  * Callbacks (`done`, [onDuration], [onError]) run on the decode thread; the caller marshals to its own thread.
  *
@@ -200,6 +204,8 @@ class MrTransport(
     // Frames read since the start of the file; -1 after a seek to anywhere else (the decoder's position is
     // then only what the container's seek map says it is, so the count would not be a length).
     private var counted = 0L
+    private var resumed = false   // [counted] goes back to a checkpoint, not to an unbroken read from the start
+    private var wholeFrames = -1L // what such an unbroken read counted to the end of the file, once one got there
     private var endKnown = false  // [durationMs] is a decoded length, no longer the container's
     private var claimedMs = 0L    // what the container says (the timeline of the extractor's seek), 0 = nothing
     private var skipLeft = 0L     // a seek by decoding: frames still to read and drop before the target
@@ -319,6 +325,7 @@ class MrTransport(
                 // nothing to put right, and a seek would take the state back from "ended". (The native state
                 // does not tell: it still reads "ended" after a seek, until an audio block has run.)
                 val pos = n.positionMs()
+                // (An end the player counts after a seek is an end of what the seek started: mr_player.h, endTag_.)
                 if (n.endCount() == endsAtSeek && (pos > cmd.ms || (counted < 0 && seeksByDecoding()))) doSeek(pos)
             }
             Wake -> {}
@@ -363,9 +370,12 @@ class MrTransport(
         }
         armGuard(freeBefore)
         endsAtSeek = n.endCount()
+        src.keepCheckpoints()  // from its first sample: nothing was read yet
         source = src
         path = cmd.path
         counted = 0
+        resumed = false
+        wholeFrames = -1
         endKnown = known
         claimedMs = claimed
         skipLeft = 0
@@ -384,7 +394,8 @@ class MrTransport(
     private fun seeksByDecoding() =
         endKnown && claimedMs > 0 && Math.abs(durationMs - claimedMs) > DECODE_SEEK_MS
 
-    private fun doSeek(ms: Long) {
+    /** [fromStart]: by decoding from the start of the file, whatever checkpoints there are (see [redo]). */
+    private fun doSeek(ms: Long, fromStart: Boolean = false) {
         val src = source ?: return
         val dur = durationMs
         val target = if (dur > 0) ms.coerceIn(0, dur) else maxOf(ms, 0)
@@ -405,31 +416,51 @@ class MrTransport(
         eof = false
         if (!byDecoding) {
             counted = if (target == 0L) 0 else -1
+            resumed = false
             return
         }
         // The player has the position already (above); the decoder gets there in [pump], chunk by chunk.
         // Forward from where it is, when the target is a little ahead. A target behind it (the decoder is ahead
         // of the position by what the ring holds, so that is any step back and most short steps forward), far
-        // ahead, or a decoder an extractor seek left at an unknown frame: from a checkpoint shortly before the
-        // target. Without one, a target ahead is still reached from where the decoder is, the rest from 0, the
-        // one place every seek map agrees on.
+        // ahead, or a decoder an extractor seek left at an unknown frame: from the last checkpoint before the
+        // target that is past the decoder. Without one, a target ahead is still reached from where the decoder
+        // is (the search moved nothing), the rest from 0, the one place every seek map agrees on.
         val want = target * src.sampleRate / 1000
         val behind = counted < 0 || counted > want
-        if (behind || want - counted > RESUME_S * src.sampleRate) {
-            try {
-                val at = src.resumeAt(want)
+        try {
+            if (fromStart) {
+                src.seekTo(0)
+                counted = 0
+                resumed = false
+            } else if (behind || want - counted > RESUME_S * src.sampleRate) {
+                val at = src.resumeAt(want, counted)
                 if (at in 0..want) {
                     counted = at
+                    resumed = at > 0  // 0: the source went back to the start itself
                 } else if (behind || at >= 0) {
                     src.seekTo(0)
                     counted = 0
+                    resumed = false
                 }
-            } catch (e: Exception) {
-                fail()
-                return
             }
+        } catch (e: Exception) {
+            fail()
+            return
         }
         skipLeft = want - counted
+    }
+
+    /**
+     * The checkpoint the decoder was resumed from was not the place it was taken for (the file holds those bytes
+     * twice), so what was pushed since is not the audio of the position. The position again, this time read from
+     * the start of the file: that read is not [resumed], so this cannot come round twice.
+     */
+    private fun redo() = doSeek(n.positionMs(), fromStart = true)
+
+    /** The file ended well before the frame it ends on. */
+    private fun endsShort(src: PcmSource): Boolean {
+        val whole = if (wholeFrames >= 0) wholeFrames else durationMs * src.sampleRate / 1000
+        return endKnown && (whole - counted) * 1000 / src.sampleRate > DECODE_SEEK_MS
     }
 
     /** Sets the player's position. The ends it counted up to here are not ends of what follows. */
@@ -445,7 +476,12 @@ class MrTransport(
         try {
             if (pendFrames == 0) {
                 val got = src.read(chunk)
+                if (resumed && (src.astray || (got <= 0 && endsShort(src)))) {
+                    redo()
+                    return
+                }
                 if (got <= 0) {
+                    if (counted > 0 && !resumed) wholeFrames = counted
                     if (skipLeft > 0) {  // the audio ended before the seek target: the position is where it ended
                         skipLeft = 0
                         beginSeek(counted * 1000 / src.sampleRate)

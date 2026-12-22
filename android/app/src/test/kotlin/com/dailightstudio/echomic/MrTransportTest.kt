@@ -72,6 +72,7 @@ class MrTransportTest {
         val failAt: Int = -1,
         val gate: CountDownLatch? = null,  // read() blocks until released (a stalled decoder)
         val claimedFrames: Int = -1,  // what the container says; the decoder gives [totalFrames]
+        val bytes: (Int) -> Int = { it * -1640531527 },  // what a sample of the file holds
     ) : PcmSource {
         override val channels = 2
         override val durationUs = (if (claimedFrames >= 0) claimedFrames else totalFrames) * 1_000_000L / sampleRate
@@ -79,13 +80,13 @@ class MrTransportTest {
         @Volatile var closed = false
         @Volatile var reads = 0L  // frames read so far
 
-        // The file as its extractor sees it: samples of [AU] frames, each with bytes of its own.
-        private val index = SampleIndex()
-        private var au = 0  // the sample the extractor is on
-        private var basisUs = 0L
-        private var basisAu = 0
-        private fun auTimeUs() = basisUs + (au - basisAu) * AU * 1_000_000L / sampleRate
-        private val cursor = object : SampleCursor {
+        // The file as an extractor sees it: samples of [AU] frames, each with bytes of its own.
+        private inner class Extractor : SampleCursor {
+            var au = 0  // the sample it is on
+            private var basisUs = 0L
+            private var basisAu = 0
+            fun auTimeUs() = basisUs + (au - basisAu) * AU * 1_000_000L / sampleRate
+
             // Like AOSP's MP3 extractor: the time is mapped onto the bytes in a straight line from the length the
             // container claims (so a time below the claim always lands on audio, however little the file holds),
             // and the sample it lands on is given the time that was asked for.
@@ -95,9 +96,13 @@ class MrTransportTest {
                 basisAu = au
             }
             override fun timeUs() = if (au.toLong() * AU >= totalFrames) -1L else auTimeUs()
-            override fun hash() = au * -1640531527
+            override fun hash() = bytes(au)
             override fun advance() { au++ }
         }
+        private val cursor = Extractor()  // the decoder's own
+        private val probe = Extractor()   // the one it looks for a checkpoint with
+        private var index: SampleIndex? = null
+        @Volatile var kept = 0  // times it was asked to keep checkpoints
 
         override fun read(dst: FloatArray): Int {
             gate?.await(10, TimeUnit.SECONDS)
@@ -106,9 +111,9 @@ class MrTransportTest {
             for (i in 0 until n) dst[2 * i] = (pos + i).toFloat()  // the audio is its own frame number
             pos += n
             reads += n
-            while (au.toLong() * AU < pos) {  // the samples that audio came from went to the codec
-                index.fed(cursor.hash(), auTimeUs())
-                au++
+            while (cursor.au.toLong() * AU < pos) {  // the samples that audio came from went to the codec
+                index?.fed(cursor.hash(), cursor.auTimeUs())
+                cursor.au++
             }
             return n
         }
@@ -117,19 +122,26 @@ class MrTransportTest {
             log += "seekTo($us)"
             cursor.seekTo(us)
             pos = (us * totalFrames / durationUs).coerceIn(0L, totalFrames.toLong()).toInt()
-            if (us == 0L) index.atStart() else index.lost()
+            if (us == 0L) index?.atStart() else index?.lost()
         }
+
+        override fun keepCheckpoints() {
+            kept++
+            if (index == null) index = SampleIndex(lead = cursor.au)
+        }
+
+        override val astray: Boolean get() = index?.astray == true
 
         // As PcmDecoder does it. The audio that follows is that of the sample the extractor is on, whatever the
         // index takes that sample for.
-        override fun resumeAt(frame: Long): Long {
-            val at = index.resume(cursor, frame, sampleRate)
+        override fun resumeAt(frame: Long, from: Long): Long {
+            val at = index?.resume(probe, cursor, frame, sampleRate, from) ?: return -1
             if (at == SampleIndex.NOT_KNOWN) return -1
             if (at < 0) {
                 seekTo(0)
                 return 0
             }
-            pos = au * AU + SampleIndex.warmFrames(sampleRate).toInt()
+            pos = cursor.au * AU + SampleIndex.warmFrames(sampleRate).toInt()
             return at
         }
         override fun close() { closed = true; log += "close($name)" }
@@ -328,6 +340,133 @@ class MrTransportTest {
         // Behind the decoder, and too near the start for a checkpoint to save anything: from 0.
         assertEquals(1L * sr, seekLandsAt(t, nat, 1_000))
         assertEquals(listOf("seekTo(0)"), logged().filter { it.startsWith("seekTo") })
+    }
+
+    // Round 8, item 1. Read to 543 s, back to 60 s, then 546 s: 3 s past what was read. The first probe aimed 2 s
+    // before the target, past the last sample the index holds, which was read as "try earlier": eight tries
+    // later the file was read from 0.
+    @Test fun aTargetJustPastWhatWasReadStartsFromTheLastCheckpoint() {
+        val sr = 44100
+        val nat = FakeNative()
+        val src = FakeSource("a", 600 * sr, claimedFrames = 600 * sr + sr / 2)
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a", 600_000, decoded = true)
+        assertEquals(540L * sr, seekLandsAt(t, nat, 540_000))
+        waitFor("a full ring") { full(nat) }
+        assertEquals(60L * sr, seekLandsAt(t, nat, 60_000))
+        waitFor("a full ring") { full(nat) }
+        val before = src.reads
+        assertEquals(546L * sr, seekLandsAt(t, nat, 546_000))
+        waitFor("a full ring") { full(nat) }
+        val dropped = src.reads - before - nat.pushed
+        assertTrue("the seek to 546 s read and dropped $dropped frames", dropped < 8 * sr)
+        assertEquals(emptyList<String>(), logged().filter { it.startsWith("seekTo") })
+    }
+
+    // Item 1, the other half: a target ahead of the decoder with no checkpoint to be found before it (ten seconds
+    // of silence) is reached from where the decoder is. It was read from 0.
+    @Test fun aSeekForwardThatFindsNoCheckpointGoesOnFromWhereTheDecoderIs() {
+        val sr = 44100
+        val nat = FakeNative()
+        val silent = (290L * sr / AU).toInt()..(300L * sr / AU).toInt()
+        val src = FakeSource(
+            "a", 600 * sr, claimedFrames = 600 * sr + sr / 2,
+            bytes = { if (it in silent) 7 else it * -1640531527 },
+        )
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a", 600_000, decoded = true)
+        assertEquals(300L * sr, seekLandsAt(t, nat, 300_000))
+        waitFor("a full ring") { full(nat) }
+        assertEquals(60L * sr, seekLandsAt(t, nat, 60_000))
+        waitFor("a full ring") { full(nat) }
+        val before = src.reads
+        assertEquals(299L * sr, seekLandsAt(t, nat, 299_000))
+        waitFor("a full ring") { full(nat) }
+        // The ring was full at 60 s: 239 s further, none of it twice.
+        assertTrue("${src.reads - before}", Math.abs(src.reads - before - 239L * sr) < MrTransport.CHUNK_FRAMES)
+        assertEquals(emptyList<String>(), logged().filter { it.startsWith("seekTo") })
+    }
+
+    // Item 3. Read to 543 s, back to 60 s, then 550 s: past what was read by more than the window. The 487 s
+    // from 63 s on were read again, though all but the last 7 had been read before.
+    @Test fun aTargetPastWhatWasReadStartsFromTheLastCheckpoint() {
+        val sr = 44100
+        val nat = FakeNative()
+        val src = FakeSource("a", 600 * sr, claimedFrames = 600 * sr + sr / 2)
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a", 600_000, decoded = true)
+        assertEquals(540L * sr, seekLandsAt(t, nat, 540_000))
+        waitFor("a full ring") { full(nat) }
+        assertEquals(60L * sr, seekLandsAt(t, nat, 60_000))
+        waitFor("a full ring") { full(nat) }
+        val before = src.reads
+        assertEquals(550L * sr, seekLandsAt(t, nat, 550_000))
+        waitFor("a full ring") { full(nat) }
+        val dropped = src.reads - before - nat.pushed
+        assertTrue("the seek to 550 s read and dropped $dropped frames", dropped < 12 * sr)
+        assertEquals(emptyList<String>(), logged().filter { it.startsWith("seekTo") })
+    }
+
+    // Item 4. The same 200 s twice, byte for byte; the container says 148 s. Read to 153 s, then back to 120 s:
+    // the probe lands in the second copy, on bytes the index knows from the first, and the checkpoint is taken.
+    // What gives it away is the end of the file, 200 s before the length says so.
+    @Test fun aCheckpointInAByteIdenticalCopyIsFoundOutAtTheEndAndTheSeekIsMadeAgain() {
+        val sr = 44100
+        val copy = 7656  // samples: 200 s
+        val total = 2 * copy * AU
+        val nat = FakeNative()
+        val src = FakeSource("a", total, claimedFrames = 6_533_120, bytes = { (it % copy) * -1640531527 })
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a", total * 1000L / sr, decoded = true)
+        assertEquals(150L * sr, seekLandsAt(t, nat, 150_000))
+        waitFor("a full ring") { full(nat) }
+        seekLandsAt(t, nat, 120_000)  // the audio of 320 s: nothing can tell yet
+        waitFor("a full ring") { full(nat) }
+        nat.capacity = 1 shl 25  // the song plays on
+        t.wake()
+        waitFor("end") { "end" in log }
+        assertEquals(120L * sr, nat.first)
+        assertEquals(total - 120 * sr, nat.pushed)
+        assertEquals(1, logged().count { it == "end" })
+        assertTrue(errors.isEmpty())
+    }
+
+    // Item 4, a copy that something else follows (A B A C, read to 63 s: A and the start of B): the samples after
+    // the copy are not the ones the index has after the original.
+    @Test fun aCheckpointInACopyIsFoundOutByWhatFollowsItAndTheSeekIsMadeAgain() {
+        val sr = 44100
+        val nat = FakeNative()
+        val src = FakeSource(
+            "a", 9000 * AU, claimedFrames = 2016 * AU,
+            bytes = { (if (it in 5000 until 7000) it - 5000 else it) * -1640531527 },
+        )
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a", 9000L * AU * 1000 / sr, decoded = true)
+        assertEquals(60L * sr, seekLandsAt(t, nat, 60_000))
+        waitFor("a full ring") { full(nat) }
+        seekLandsAt(t, nat, 40_000)  // the second A
+        waitFor("a full ring") { full(nat) }
+        nat.capacity = 1 shl 22  // the song plays on, into what follows the copy
+        t.wake()
+        waitFor("the seek again") { logged().count { it == "beginSeek(40000)" } == 2 }
+        waitFor("audio after the seek") { nat.first >= 0 }
+        assertEquals(40L * sr, nat.first)
+        assertTrue(errors.isEmpty())
+    }
+
+    // Item 5. Every decoder kept an index of what it fed its codec. Only a seek by decoding goes by it, and only
+    // the transport seeks that way: it asks for it (the peaks pass and file echo do not: PeaksTest,
+    // FileEchoRenderTest), and a source that was not asked has no checkpoints to give.
+    @Test fun theTransportAsksItsDecoderForTheCheckpoints() {
+        val src = FakeSource("a", 100000)
+        val t = make(FakeNative(), mapOf("a" to { src }))
+        load(t, "a")
+        assertEquals(1, src.kept)
+        val alone = FakeSource("b", 600 * 44100)
+        val buf = FloatArray(MrTransport.CHUNK_FRAMES * 2)
+        while (alone.read(buf) > 0) { }
+        assertEquals(-1L, alone.resumeAt(300L * 44100, 600L * 44100))
+        assertEquals(emptyList<String>(), logged().filter { it.startsWith("seekTo") })
     }
 
     // The frames before the target are dropped one chunk per loop pass: the next command is served in between.

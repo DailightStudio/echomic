@@ -37,6 +37,8 @@ class PeaksTest {
             return n
         }
         override fun seekTo(us: Long) {}
+        var checkpoints = 0
+        override fun keepCheckpoints() { checkpoints++ }
         override fun close() { closed = true }
     }
 
@@ -46,6 +48,16 @@ class PeaksTest {
     private fun unsigned(b: Byte) = b.toInt() and 0xFF
 
     private fun st(f: File) = PeaksCache.stamp(f)!!
+
+    // Waveform round 8, item 5. The decoder of the peaks pass reads the file once, in order, and never seeks: the
+    // index of what it fed its codec (12 bytes a sample, a hash of every byte) is for the transport's decoder,
+    // which asks for it. This one is not asked.
+    @Test fun thePeaksDecoderKeepsNoCheckpoints() {
+        val src = FakeSource(2_000_000)
+        assertNull(run(src).code)
+        assertTrue(src.closed)
+        assertEquals(0, src.checkpoints)
+    }
 
     @Test fun spikeLandsInExpectedBucketAndBlocksStayBounded() {
         val total = 10_600_000

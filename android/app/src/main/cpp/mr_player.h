@@ -26,7 +26,14 @@
 // before that call may still be reading the ring while the producer overwrites it: that one chunk
 // (<= kHistGuard frames) can play garbled old-position samples, the next chunk applies the new state.
 // Likewise such a block that reaches the end of song A cannot clear playing_/ended_ of a newer load
-// (it checks the flush generation), except for the few instructions between that check and its store. The resampler table is double buffered: while the audio thread is running, issue at most
+// (it checks the flush generation), except for the few instructions between that check and its store.
+// Nor is such an end one of what a beginSeek() started: the ends counted and the generation of the
+// last seek are one atomic word (endTag_), and the audio thread counts an end with one compare-exchange
+// that fails once a newer seek is in the word. So an end is counted before the seek (endCount() read
+// after beginSeek() has it, and the seek goes from "ended", paused, as any seek after the end does) or
+// it is not counted and does not touch ended_/playing_: never an end after the seek that the seek's
+// own audio did not reach.
+// The resampler table is double buffered: while the audio thread is running, issue at most
 // one publish that re-plans it (a load/prepare with a new rate pair) per audio block; with the
 // streams stopped any number is fine.
 //
@@ -162,6 +169,11 @@ public:
     void beginSeek(int64_t fileFrame) {
         const int64_t target = fileFrame < 0 ? 0 : fileFrame;
         uint32_t g = gen_.load(std::memory_order_relaxed);
+        // First of all: from here on a block that has not applied this seek counts no end (see endTag_).
+        uint64_t tag = endTag_.load(std::memory_order_relaxed);
+        while (!endTag_.compare_exchange_weak(tag, ((uint64_t)(g + 2) << 32) | (uint32_t)tag,
+                                              std::memory_order_relaxed)) {
+        }
         gen_.store(g + 1, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_release);
         flushAt_.store(head_.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -252,7 +264,9 @@ public:
     uint32_t underruns() const { return underruns_.load(std::memory_order_relaxed); }
     // Counts every time the audio thread reached the end of a song (state() turning kStateEnded);
     // never reset. A reader that saw kStateEnded earlier tells a new end from the old one by it.
-    uint32_t endCount() const { return endCount_.load(std::memory_order_relaxed); }
+    // Read after beginSeek() returned, it holds every end of what that seek left: one counted later is
+    // an end of what the seek started.
+    uint32_t endCount() const { return (uint32_t)endTag_.load(std::memory_order_relaxed); }
     int state() const {
         if (!loaded_.load(std::memory_order_relaxed)) return kStateNone;
         if (unsupp_.load(std::memory_order_relaxed)) return kStateError;
@@ -264,6 +278,7 @@ private:
     static_assert(std::atomic<int64_t>::is_always_lock_free, "int64 atomics must be lock free");
     static_assert(std::atomic<uint32_t>::is_always_lock_free, "uint32 atomics must be lock free");
     static_assert(std::atomic<float>::is_always_lock_free, "float atomics must be lock free");
+    static_assert(std::atomic<uint64_t>::is_always_lock_free, "uint64 atomics must be lock free");
 
     static constexpr int kTailKeep = 40;  // ring history kept for the kernel (>= kMaxTaps / 2)
     enum { kFetchOk = 0, kFetchUnder = 1, kFetchEnd = 2 };
@@ -529,9 +544,16 @@ private:
                         MR_TEST_ON_END(this);
                         // a load() published since this block started owns ended_/playing_ now
                         if (cfFlushGen_.load(std::memory_order_relaxed) == seenFlush_) {
-                            endCount_.fetch_add(1, std::memory_order_relaxed);
-                            ended_.store(true, std::memory_order_relaxed);
-                            playing_.store(false, std::memory_order_relaxed);
+                            // and so does a beginSeek() this block has not applied: the end is counted
+                            // while the seek this block plays is still the last one, or not at all
+                            // (one attempt: it fails only when a seek got in, and then it is not to count)
+                            uint64_t tag = endTag_.load(std::memory_order_relaxed);
+                            if ((uint32_t)(tag >> 32) == seenSeek_ &&
+                                endTag_.compare_exchange_strong(tag, (tag & ~0xFFFFFFFFull) | (uint32_t)((uint32_t)tag + 1),
+                                                                std::memory_order_relaxed)) {
+                                ended_.store(true, std::memory_order_relaxed);
+                                playing_.store(false, std::memory_order_relaxed);
+                            }
                         }
                         startDeclick();
                     }
@@ -597,7 +619,9 @@ private:
     std::atomic<int64_t> posFrames_{0}, posMs_{0}, durationFrames_{0}, durationMs_{0};
     std::atomic<int> fileRate_{0};
     std::atomic<uint32_t> underruns_{0};
-    std::atomic<uint32_t> endCount_{0};
+    // High half: gen_ of the last beginSeek() (set before the seek is published). Low half: the ends
+    // counted. One word, so that counting an end and "no seek since the one this block plays" are one step.
+    std::atomic<uint64_t> endTag_{0};
     std::atomic<int64_t> histLo_{0}, histHi_{0};
 
     // consumer-owned

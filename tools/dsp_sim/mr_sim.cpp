@@ -30,6 +30,10 @@
 //     sample is measured against 0 (silence), not against the old stream's last sample.
 // 19. recording delay D: frozen while recording (no discontinuity), crossfaded outside (max step within the
 //     sine bound); master-gain ramp in mixRecord matches the live scaling.
+// 20. D retargeted while a crossfade is still running: click-free, settles on the last D.
+// 21. a block in flight from before beginSeek() reaches the end of what the seek left: no end is counted
+//     after the seek, the state is not Ended, playback goes on at the new position; the end of what the
+//     seek started is counted, and so is the end of a file loaded after it.
 // Exit code != 0 if any gate fails.
 #include <algorithm>
 #include <atomic>
@@ -46,7 +50,7 @@
 #include <thread>
 #include <vector>
 class MrPlayer;
-static void (*g_endHook)(MrPlayer*) = nullptr;     // gate 17: runs inside render() at the end of track
+static void (*g_endHook)(MrPlayer*) = nullptr;     // gates 17, 21: runs inside render() at the end of track
 #define MR_TEST_ON_END(self) do { if (g_endHook) g_endHook(self); } while (0)
 #include "mr_player.h"
 
@@ -912,9 +916,76 @@ static void gate20() {
          "max step %.5f vs sine %.5f (%.2fx), settled=%d", st, sineMax, st / sineMax, (int)settled);
 }
 
+// ---- gate 21 (waveform round 8, item 6): the end of what a seek left, reached after the seek ----
+// The transports read endCount() right after beginSeek(): an end counted later is an end of what the
+// seek started (the song is over: a new length is not a reason to seek again, "ended" goes to the UI).
+// A block that began before the seek and runs into the end of the old audio after it must not count.
+static uint32_t g_endsAtSeek = 0;
+static void endHookSeek(MrPlayer* p) {
+    g_endHook = nullptr;                                    // one shot: the producer seeks while this block is in flight
+    p->beginSeek(20000);
+    g_endsAtSeek = p->endCount();
+}
+static void gate21() {
+    bool ok = true;
+    const int64_t len = 2 * kHalf;                          // signalF: > 0 in the first half, < 0 in the second
+    Rig r(48000, 48000, signalF, len);
+    r.p->setPlaying(true);
+    std::vector<float> out;
+    for (int i = 0; i < 10; ++i) r.block(out, 192);
+    r.p->beginSeek(len - 6000);                             // the last 6000 frames, then the end
+    r.next = len - 6000;
+    r.fill();
+    r.p->markEnd();
+    g_endsAtSeek = 99;
+    g_endHook = endHookSeek;
+    int guard = 0;
+    while (g_endHook && guard++ < 400) r.block(out, 192);   // they run out inside a block; the hook seeks to 20000
+    if (g_endHook) ok = false;
+    g_endHook = nullptr;
+    const uint32_t counted = r.p->endCount();
+    const int stateAfter = r.p->state();
+    r.next = 20000;                                         // producer: the audio of the new position
+    out.clear();
+    bool endedSeen = false;
+    for (int i = 0; i < 41; ++i) {
+        r.block(out, 192);
+        if (r.p->state() != MrPlayer::kStatePlaying) endedSeen = true;
+    }
+    // the end ramp of the old audio and the declick of the seek take at most 2 fades; then only the new
+    // position (always > 0), and it is playing
+    bool leak = false; float hi = 0;
+    for (size_t k = 480; k < out.size(); ++k) { if (out[k] < -1e-6f) leak = true; hi = std::max(hi, out[k]); }
+    const int64_t pos = r.p->positionFrames();
+    if (g_endsAtSeek != 0 || counted != 0 || r.p->endCount() != 0 || stateAfter == MrPlayer::kStateEnded || endedSeen) ok = false;
+    if (leak || hi < 0.01f || pos < 20000 + 41 * 192 - 600 || pos > 20000 + 41 * 192) ok = false;
+    printf("   in flight: ends at seek %u, after %u, state %d, leak=%d max %.3f pos %lld\n",
+           g_endsAtSeek, r.p->endCount(), stateAfter, (int)leak, hi, (long long)pos);
+    // the end of what a seek started is counted, once
+    r.p->beginSeek(len - 6000);
+    r.next = len - 6000;
+    r.fill();
+    r.p->markEnd();
+    for (int i = 0; i < 60; ++i) r.block(out, 192);
+    const uint32_t afterSeek = r.p->endCount();
+    if (afterSeek != 1 || r.p->state() != MrPlayer::kStateEnded || r.p->positionFrames() != len) ok = false;
+    // and so is the end of a file loaded after the seeks (the load takes the seek generation over)
+    r.p->load(48000, 6000);
+    r.p->setPlaying(true);
+    r.next = 0; r.limit = 6000; r.gen = sigA;
+    r.fill();
+    r.p->markEnd();
+    for (int i = 0; i < 60; ++i) r.block(out, 192);
+    const uint32_t afterLoad = r.p->endCount();
+    if (afterLoad != 2 || r.p->state() != MrPlayer::kStateEnded) ok = false;
+    gate("21", "end of the old audio in flight during beginSeek: not counted, the new position plays", ok,
+         "ends: %u after the seek's own end, %u after a load's", afterSeek, afterLoad);
+}
+
 int main() {
     gate1(); gate2(); gate3(); gate4(); gate5(); gate6(); gate7(); gate8(); gate9();
     gate10_11(); gate12(); gate13(); gate14(); gate15(); gate16(); gate17(); gate18(); gate19(); gate20();
+    gate21();
     printf(g_fail ? "FAILED: %d gate(s)\n" : "ALL PASS\n", g_fail);
     return g_fail ? 1 : 0;
 }

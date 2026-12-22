@@ -44,6 +44,8 @@ class FileEchoRenderTest {
             return n
         }
         override fun seekTo(us: Long) {}
+        var checkpoints = 0
+        override fun keepCheckpoints() { checkpoints++ }
         override fun close() { closed = true }
     }
 
@@ -105,6 +107,13 @@ class FileEchoRenderTest {
             diskFull = diskFull,
             decodedMs = decodedMs,
         )
+
+    // Waveform round 8, item 5: as the peaks pass, a render reads in order and keeps no checkpoints for a seek.
+    @Test fun theRenderDecoderKeepsNoCheckpoints() {
+        val src = FakeSource(20_000)
+        assertEquals("done", run(src).code)
+        assertEquals(0, src.checkpoints)
+    }
 
     @Test fun writeFailuresOnAFullDiskAreNoSpaceNotWriteFailed() {
         assertEquals("no_space", run(FakeSource(20_000), failFeedAt = 1, diskFull = { true }).code)
