@@ -1,5 +1,7 @@
 package com.dailightstudio.echomic
 
+import kotlin.math.abs
+
 /** The extractor as [SampleIndex] needs it (`MediaExtractor` in [PcmDecoder], a fake in tests). */
 internal interface SampleCursor {
     fun seekTo(us: Long)
@@ -14,27 +16,30 @@ internal interface SampleCursor {
 }
 
 /**
- * The checkpoints of a seek by decoding (waveform round 7, item 1): what a decoder fed to its codec while it read
- * the file in order from the start, sample by sample (an MP3 frame, an AAC packet): a hash of the bytes, and the
- * time in the timeline of that read.
+ * The checkpoints of a seek by decoding: what a decoder fed to its codec while it read the file in order from the
+ * start, sample by sample (an MP3 frame, an AAC packet): a hash of the bytes, and the time in the timeline of that
+ * read.
  *
  * The time alone cannot be a checkpoint. For a file whose container is wrong about its length, the extractor's
  * seek maps a time onto the bytes from that wrong length and then labels the sample it lands on with the time it
- * was asked for (AOSP's MP3 extractor), so asking it for the time of a checkpoint and reading the time back proves
- * nothing. The bytes do: [resume] seeks a second extractor on the same file (the probe), reads the hashes of [RUN]
- * samples in a row and looks for that run in what was read before. Each probe says one of three things:
- *  - the run is there exactly once: the sample is that one and its time is known. In the window before the
- *    target, that is the checkpoint; elsewhere, the seek is tried again with the time corrected by how far off
- *    it was;
- *  - the run is not there: the probe landed past what was read, the next one is earlier;
- *  - the run tells nothing (a loop is there twice): the place may well be the right one, so the next probe is a
- *    fraction of a second beside it, inside the window.
- * Silence is never evidence of place (round 10): the same bytes over and over, it matches any silence that was
- * read. A probe that lands in a run of alike samples goes on, to the first sample that differs ([MAX_ALIKE] at
- * most), and the run that starts there is what is looked for; the checkpoint is that sample, never one inside the
- * silence. When the silence outlasts the bound, it is unread unless the index holds as long a silence itself.
- * The decoder's own extractor is moved only once the place is found, so a search that finds nothing leaves the
- * decoder where it was, to go on from there.
+ * was asked for (AOSP's MP3 extractor). The bytes do tell: [resume] seeks a second extractor on the same file (the
+ * probe), reads the hashes of [RUN] samples in a row and looks for that run in what was read before.
+ *
+ * The seek is a function of the time asked for alone (the same file, the same time, the same sample) and in
+ * practice it does not go back as the time grows. So [resume] is a bracket search over the seek time `t`, and what
+ * a probe learns is kept as an anchor for as long as the index lives (see [put]): "a seek to `t` lands on index
+ * sample `p`", or "on some sample in lo..hi". A run that is in the index exactly once, whose [RUN] samples all
+ * differ and whose first is not like the one before it (that is the end of a silence), is a strong landing: of
+ * where the seek landed, or one sample later (AOSP accepts a header at the landing without checking it, so the
+ * first sample may be garbage). Anything else is weak: silence, a loop, or a run that was not read are never
+ * evidence of place. A weak landing only moves the bracket where every sample it may be on agrees on the
+ * direction, and a landing that may be on what was not read counts that as a candidate until an anchor above it
+ * proves it was read. Where anchors contradict each other (the seek does go back) the answer is [NOT_KNOWN] and
+ * the anchors are dropped. A resume makes at most [PROBES_MAX] probes and [CURSOR_BUDGET] calls on both cursors.
+ *
+ * What [resume] returns, from the sample [frame] is on, [WARM_US] before it, at most [DROP_MAX_US] before the last
+ * sample it found at least [WARM_US] before [frame] (a drop of more than [GOOD_US] only when nothing nearer is
+ * reachable): a checkpoint, [NOT_KNOWN] with the decoder's extractor not touched, or [LOST].
  *
  * A run that is in the index once can still be in the file twice: the second copy of a part that is there twice
  * byte for byte, not read yet, is taken for the first. Nothing at the place itself can tell. What follows does:
@@ -53,7 +58,22 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     private var wait = 0       // after [atStart]: samples still to go by before the first indexed one
     private var offsetUs = 0L  // from the extractor's times to the timeline of the read from the start
     private var checked = true // the extractor got where it is in order from the start, not from a checkpoint
-    private val run = IntArray(RUN)
+    // Anchors (see [put]), sorted by the seek time. Strong: lo == hi, a checkpoint. Not strong: the landing is
+    // somewhere in lo..hi (hi == INF: or in what was not read), and no more. lo == size: past what was read.
+    private val aT = LongArray(ANCHORS)
+    private val aLo = IntArray(ANCHORS)
+    private val aHi = IntArray(ANCHORS)
+    private val aSkip = ByteArray(ANCHORS)
+    private val aStrong = BooleanArray(ANCHORS)
+    private var aN = 0
+    private var softSize = 0  // the size of the index the anchors that are not strong were made at
+    // The last [scan]: runs that match (all of them, and those within the bounds), the first, the first and last within.
+    private var sCount = 0
+    private var sFirst = -1
+    private var sInN = 0
+    private var sInMin = -1
+    private var sInMax = -1
+    private var wMax = INF  // by [settle], when a landing said nothing: the last place it may be on that is in the index
 
     /**
      * After [resume]: a sample that followed was not the one that follows that place in the read from the start.
@@ -96,8 +116,10 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                 return t
             }
             // In order from the start, this is the file. What the index holds from here on was added after a
-            // checkpoint that was another place (see the class doc): it goes.
+            // checkpoint that was another place (see the class doc): it goes, and the anchors, which may
+            // point into it.
             size = next
+            aN = 0
         }
         if (next == size) {
             if (size >= cap) {  // past the cap: no longer followed
@@ -119,16 +141,14 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
 
     /**
      * Puts [main] on a sample that was read before: the last one the index can find at least [WARM_US] before
-     * [frame] (in frames at [rate] of the read from the start), within [WINDOW_US]. That is shortly before the
-     * target when the target was read, and the end of what was read when it was not. Returns the frame the
-     * decoder is to hand out first: at or before [frame], [WARM_US] after that sample (the codec restarts cold:
-     * an MP3 frame leans on the ones before it).
+     * [frame] (in frames at [rate] of the read from the start), at most [DROP_MAX_US] before the sample that is
+     * [WARM_US] before it. That is shortly before the target when the target was read, and the end of what was
+     * read when it was not. Returns the frame the decoder is to hand out first: at or before [frame], [WARM_US]
+     * after that sample (the codec restarts cold: an MP3 frame leans on the ones before it).
      *
-     * A window in which the probe finds nothing (silence all over it, a loop) is followed by the one before it, up
-     * to [WINDOWS] of them: the drop is 4 s longer for each, rather than a read from the start.
-     *
-     * [from]: the frame the decoder is on, -1 when that is not known. A checkpoint that may be behind a decoder
-     * that is itself before the target is none.
+     * No search at all (no call on either cursor) where the window before the target holds nothing to gain: it
+     * starts at 0 or before, or before [from], the frame the decoder is on (-1 when that is not known). A
+     * checkpoint that may be behind a decoder that is itself before the target is none.
      *
      * [NOT_KNOWN]: no such place was found, [main] was not moved. Only [probe] is, until the place is known.
      * [LOST]: [main] was moved and is not on the sample [probe] found. Only an extractor that disagrees with the
@@ -137,153 +157,464 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
      */
     fun resume(probe: SampleCursor, main: SampleCursor, frame: Long, rate: Int, from: Long = -1): Long {
         if (size < RUN) return NOT_KNOWN
-        var top = minOf(frame * 1_000_000L / rate - WARM_US, times[size - RUN])
-        var x = -1L
-        for (w in 0 until WINDOWS) {
-            val low = top - WINDOW_US
-            if (low <= 0 || (from in 0..frame && low < from * 1_000_000L / rate)) return NOT_KNOWN
-            x = try {
-                search(probe, low, top)
+        val targetUs = frame * 1_000_000L / rate
+        var g = size - RUN  // the last sample a checkpoint may be
+        while (g >= 0 && times[g] > targetUs - WARM_US) g--
+        if (g < 0) return NOT_KNOWN
+        val forward = from in 0..frame
+        val fromUs = if (forward) from * 1_000_000L / rate else Long.MIN_VALUE
+        val low = times[g] - WINDOW_US
+        if (low <= 0 || (forward && low < fromUs)) return NOT_KNOWN
+        dropSoft()
+        val meter = Meter()
+        var pick = best(g, fromUs)
+        if (pick < 0 || times[g] - times[aLo[pick]] > GOOD_US) {
+            val agreed = try {
+                search(CountingCursor(probe, meter), meter, g, fromUs)
             } catch (e: Exception) {
                 return NOT_KNOWN  // a probe that fails found nothing, and nothing was moved
             }
-            if (x >= 0) break
-            // The window says nothing (silence or a loop covers it): one that ends before it, and a longer drop.
-            top = low
+            if (!agreed) {
+                aN = 0
+                return NOT_KNOWN
+            }
+            pick = best(g, fromUs)
         }
-        if (x < 0) return NOT_KNOWN
-        val j = found
-        // The decoder's extractor, to the same place: on the first sample of the run, past the silence the probe
-        // went by. That sample is checked, and it is not one of a run of alike samples: any silence matches any.
+        if (pick < 0) return NOT_KNOWN
+        val p = aLo[pick]
+        // The decoder's extractor, to the same place, and on the same sample of the run the probe read.
         next = -1
         astray = false
-        main.seekTo(x)
-        repeat(foundSkip) {
-            if (main.timeUs() >= 0) main.advance()
+        val m = CountingCursor(main, meter)
+        m.seekTo(aT[pick])
+        repeat(aSkip[pick].toInt()) {
+            if (m.timeUs() >= 0) m.advance()
         }
-        val t = main.timeUs()
-        if (t < 0 || main.hash() != hashes[j]) return LOST
-        next = j
+        val t = m.timeUs()
+        if (t < 0 || m.hash() != hashes[p]) {
+            aN = 0  // what the anchor said is not what the extractor does
+            return LOST
+        }
+        next = p
         wait = 0
-        offsetUs = times[j] - t
+        offsetUs = times[p] - t
         checked = false
-        return frameOf(times[j], rate) + warmFrames(rate)
+        return minOf(frameOf(times[p], rate) + warmFrames(rate), frame)
     }
 
-    private var found = -1      // by [search]: the indexed sample the run starts at
-    private var foundSkip = 0   // by [search]: the alike samples the probe went by from where the seek landed
+    /** The strong anchor to use: the last sample that is a checkpoint for [g] and [fromUs]; -1 when there is none. */
+    private fun best(g: Int, fromUs: Long): Int {
+        var b = -1
+        for (i in 0 until aN) {
+            if (!aStrong[i] || aLo[i] > g) continue
+            val x = times[aLo[i]]
+            if (times[g] - x > DROP_MAX_US || x < fromUs) continue
+            if (b < 0 || x > times[aLo[b]]) b = i
+        }
+        return b
+    }
 
-    /** The time to seek to for a sample whose time is in [low]..[top]; -1 when [TRIES] probes found none. */
-    private fun search(probe: SampleCursor, low: Long, top: Long): Long {
-        val mid = low + (top - low) / 2
-        var aim = mid
-        var x = aim
-        var slope = 1.0             // seek time by time of the sample it lands on, where a probe last told
-        var before = 0L             // the latest seek time that landed before the window
-        var past = Long.MAX_VALUE   // the earliest that landed after it, or past what was read
-        var steps = 0
-        repeat(TRIES) {
-            probe.seekTo(x)
-            val j = locate(probe)
-            if (j >= 0) {
-                val t = times[j]
-                if (t in low..top) {
-                    found = j
-                    foundSkip = skipped
-                    return x
-                }
-                if (t < low) before = maxOf(before, x) else past = minOf(past, x)
-                if (skipped > 0) {
-                    // The sample after the silence says little of where the seek landed: between the two.
-                    x = if (t < low) before else past
-                } else {
-                    if (t > 0) slope = x.toDouble() / t
-                    x = if (t > 0) (aim * slope).toLong() else x * 2  // exact at once when the map is a straight line
-                }
-            } else if (j == UNREAD) {
-                past = minOf(past, x)
-                x = past
-            } else {
-                // Beside it: later first (less to decode and drop), then earlier, further out each time.
-                steps++
-                val off = STEP_US * ((steps + 1) / 2)
-                if (off >= (top - low) / 2) return -1
-                val a = if (steps % 2 == 1) mid + off else mid - off
-                x += ((a - aim) * slope).toLong()
-                aim = a
+    /** Anchors that are not strong say what the index did not hold yet when they were made: gone once it grew. */
+    private fun dropSoft() {
+        if (softSize == size) return
+        var k = 0
+        for (i in 0 until aN) {
+            if (!aStrong[i]) continue
+            if (k != i) {
+                aT[k] = aT[i]
+                aLo[k] = aLo[i]
+                aHi[k] = aHi[i]
+                aSkip[k] = aSkip[i]
+                aStrong[k] = true
             }
-            // Between a seek that was too early and one that was too late, when the correction leaves that span.
-            if (x <= before || x >= past) {
-                x = if (past == Long.MAX_VALUE) before + STEP_US else before + (past - before) / 2
+            k++
+        }
+        aN = k
+        softSize = size
+    }
+
+    /** Probes the seek times that tell the place, until [best] is within [GOOD_US] of [g]. False: the anchors disagree. */
+    private fun search(probe: SampleCursor, meter: Meter, g: Int, fromUs: Long): Boolean {
+        val uT = LongArray(PROBES_MAX)  // the probes that said nothing yet: their times, and the hashes they read
+        val uH = IntArray(PROBES_MAX * (RUN + 1))
+        val uLen = IntArray(PROBES_MAX)
+        val uMax = IntArray(PROBES_MAX)  // wMax of each
+        var uN = 0
+        val h = IntArray(RUN + 1)
+        val xAim = times[g] - GOOD_US / 2
+        var probes = 0
+        var lastT = -1L
+        var lastR = R_OK
+        var tALast = 0L
+        var wLast = Long.MAX_VALUE
+        var stall = 0  // decisive probes in a row that did not halve the bracket
+        var unkRun = 0  // probes in a row that said nothing
+        while (probes < PROBES_MAX && meter.calls + PROBE_CALLS <= CURSOR_BUDGET - 8) {
+            val b = best(g, fromUs)
+            if (b >= 0 && times[g] - times[aLo[b]] <= GOOD_US) break
+            // The bracket: A is the last anchor that is surely at or before g, B the first that is surely past it.
+            var iA = -1
+            var iB = -1
+            for (i in 0 until aN) {
+                if (aHi[i] <= g) iA = i
+                if (aLo[i] > g && iB < 0) iB = i
+            }
+            val tA = if (iA >= 0) aT[iA] else 0L
+            val xA = if (iA >= 0) xOf(iA) else 0L
+            val tB = if (iB >= 0) aT[iB] else Long.MAX_VALUE
+            if (iB >= 0 && tB <= tA) return false  // the seek went back
+            val w = if (iB >= 0) tB - tA else Long.MAX_VALUE
+            if (iB >= 0 && w <= 1) break
+            if (probes > 0 && w < wLast) stall = if (w > wLast / 2) stall + 1 else 0
+            val below = lastR == R_OK && iA >= 0 && aT[iA] == lastT
+
+            // The middle of a gap between what is known and what said nothing: the one on A, the one on B (where
+            // the checkpoints are, when the silence is before the target), or the largest.
+            fun gap(mode: Int): Long {
+                val pts = LongArray(uN + 2)
+                var k = 0
+                var top = tA
+                pts[k++] = tA
+                for (j in 0 until uN) {
+                    if (uT[j] > tA && uT[j] < tB) {
+                        pts[k++] = uT[j]
+                        if (uT[j] > top) top = uT[j]
+                    }
+                }
+                if (iB >= 0) top = tB else if (top > tA) top = tA + 2 * (top - tA)
+                if (top <= tA) return -1L
+                pts[k++] = top
+                java.util.Arrays.sort(pts, 0, k)
+                var bj = 0
+                if (mode == 1) bj = k - 2
+                if (mode == 2) for (j in 1 until k - 1) if (pts[j + 1] - pts[j] > pts[bj + 1] - pts[bj]) bj = j
+                return pts[bj] + (pts[bj + 1] - pts[bj]) / 2
+            }
+
+            // Where the seek has to go for the sample to be at xAim: from the slope of the last anchors.
+            var t = if (lastR == R_UNKNOWN) gap(gapMode(uT, uMax, uN, tA, tB, g, unkRun)) else -1L
+            if (t < 0 || used(t, uT, uN)) {
+                val bPast = iB >= 0 && aLo[iB] >= size
+                if (iB < 0 || bPast) {
+                    t = tA + maxOf(((xAim - xA) * slope()).toLong(), MIN_STEP_US)
+                    if (iB < 0) {
+                        if (below) t = maxOf(t, tA + 2 * (tA - tALast))
+                    } else {
+                        t = t.coerceIn(tA + w / 8, tB - w / 8)
+                    }
+                } else {
+                    val xB = xOf(iB)
+                    t = if (xB > xA) tA + ((xAim - xA).toDouble() / (xB - xA) * w).toLong() else tA + w / 2
+                    t = t.coerceIn(tA + w / 8, tB - w / 8)
+                }
+                if (iB >= 0 && stall >= 1) t = tA + w / 2
+                if (iB >= 0) t = t.coerceIn(tA + 1, tB - 1)
+                // The same seek time as one that said nothing: a gap instead.
+                for (mode in 0..2) if (t <= tA || used(t, uT, uN)) t = gap(mode)
+            }
+            if (iB >= 0) t = t.coerceIn(tA + 1, tB - 1)
+            if (t <= tA || used(t, uT, uN)) break
+
+            probes++
+            lastT = t
+            tALast = tA
+            wLast = w
+            probe.seekTo(t)
+            var n = 0
+            while (n < RUN && probe.timeUs() >= 0) {
+                h[n++] = probe.hash()
+                probe.advance()
+            }
+            // One sample more, only when the landing is not strong by itself (its first may be a garbage one).
+            if (n == RUN && strongAt(h, 0) < 0 && probe.timeUs() >= 0) h[n++] = probe.hash()
+            lastR = settle(t, h, n, g)
+            unkRun = if (lastR == R_UNKNOWN) unkRun + 1 else 0
+            if (lastR == R_CONFLICT) return false
+            if (lastR == R_UNKNOWN) {
+                uT[uN] = t
+                uLen[uN] = n
+                uMax[uN] = wMax
+                System.arraycopy(h, 0, uH, uN * (RUN + 1), n)
+                uN++
+                continue
+            }
+            // A new anchor may say what the probes that said nothing landed on.
+            var again = true
+            while (again) {
+                again = false
+                var j = 0
+                while (j < uN) {
+                    System.arraycopy(uH, j * (RUN + 1), h, 0, uLen[j])
+                    val r = settle(uT[j], h, uLen[j], g)
+                    if (r == R_CONFLICT) return false
+                    if (r == R_OK) {
+                        uN--
+                        uT[j] = uT[uN]
+                        uLen[j] = uLen[uN]
+                        uMax[j] = uMax[uN]
+                        System.arraycopy(uH, uN * (RUN + 1), uH, j * (RUN + 1), RUN + 1)
+                        again = true
+                    } else {
+                        uMax[j] = wMax
+                        j++
+                    }
+                }
             }
         }
-        return -1
+        return true
     }
-
-    private var skipped = 0  // by [locate]: the alike samples it went by before the run it answers for
 
     /**
-     * Looks for the run that starts at the cursor in the index, always: a run that is not in the index is unread, as
-     * any other. A cursor on samples that are alike (silence) goes on to the first that differs, [skipped] samples
-     * on, and the run is the one that starts there (at most [MAX_ALIKE] of them: past that, silence is unread unless
-     * the index holds a silence as long, which says nothing). [UNREAD]: the file ends here, or the run is not in the
-     * index. [AMBIGUOUS]: the run is there more than once, or two of its samples are alike and it is there: it says
-     * nothing about where it is. Otherwise the index of the run's first sample.
+     * Which gap to look in after a probe said nothing: 0 on A, 1 on B, 2 the largest. Where the first that said
+     * nothing may be on a silence that goes past [g], the checkpoints are before it; where the last is on one that
+     * ends before [g], they are after it. Else (and when that has not led anywhere) they take turns.
      */
-    private fun locate(cursor: SampleCursor): Int {
-        skipped = 0
-        if (cursor.timeUs() < 0) return UNREAD
-        val first = cursor.hash()
-        var n = 0
-        while (n < MAX_ALIKE && cursor.timeUs() >= 0 && cursor.hash() == first) {
-            n++
-            cursor.advance()
+    private fun gapMode(uT: LongArray, uMax: IntArray, uN: Int, tA: Long, tB: Long, g: Int, run: Int): Int {
+        if (run > 4) return (run + 2) % 3
+        var lo = -1
+        var hi = -1
+        for (j in 0 until uN) {
+            if (uT[j] <= tA || uT[j] >= tB) continue
+            if (lo < 0 || uT[j] < uT[lo]) lo = j
+            if (hi < 0 || uT[j] > uT[hi]) hi = j
         }
-        if (cursor.timeUs() < 0) return UNREAD
-        if (n >= MAX_ALIKE) return if (longestStretchOf(first) >= MAX_ALIKE) AMBIGUOUS else UNREAD
-        var k = 0
-        if (n == 1) {  // not alike with the next: the first sample is the run's own
-            run[0] = first
-            k = 1
-        } else {
-            skipped = n
+        return when {
+            lo < 0 || uMax[lo] > g -> 0
+            uMax[hi] <= g -> 1
+            else -> 2
         }
-        var alike = false
-        while (k < RUN) {
-            if (cursor.timeUs() < 0) return UNREAD
-            val h = cursor.hash()
-            for (m in 0 until k) if (run[m] == h) alike = true
-            run[k++] = h
-            cursor.advance()
-        }
-        var at = UNREAD
-        for (i in 0..size - RUN) {
-            var m = 0
-            while (m < RUN && hashes[i + m] == run[m]) m++
-            if (m == RUN) {
-                if (at >= 0) return AMBIGUOUS
-                at = i
-            }
-        }
-        return if (alike && at >= 0) AMBIGUOUS else at
     }
 
-    /** The most samples in a row in the index that have the hash [h]. */
-    private fun longestStretchOf(h: Int): Int {
-        var best = 0
-        var cur = 0
-        for (i in 0 until size) {
-            cur = if (hashes[i] == h) cur + 1 else 0
-            if (cur > best) best = cur
+    /** [t] is the time of an anchor or of a probe that said nothing, or so near it that it is the same sample. */
+    private fun used(t: Long, uT: LongArray, uN: Int): Boolean {
+        for (i in 0 until aN) if (abs(aT[i] - t) < SAME_US) return true
+        for (j in 0 until uN) if (abs(uT[j] - t) < SAME_US) return true
+        return false
+    }
+
+    /** The time of the sample an anchor says the seek lands on (the middle of lo..hi when it is not one). */
+    private fun xOf(i: Int): Long = when {
+        aLo[i] >= size -> times[size - 1]
+        aHi[i] >= size -> times[aLo[i]]
+        else -> times[(aLo[i] + aHi[i]) ushr 1]
+    }
+
+    /** Seek time by time of the sample it lands on, from the last two strong anchors (and the start); 1 when unknown. */
+    private fun slope(): Double {
+        var t2 = 0L
+        var x2 = 0L
+        var t1 = 0L
+        var x1 = 0L
+        var found = 0
+        for (i in aN - 1 downTo 0) {
+            if (!aStrong[i]) continue
+            if (found == 0) {
+                t2 = aT[i]
+                x2 = times[aLo[i]]
+            } else {
+                t1 = aT[i]
+                x1 = times[aLo[i]]
+            }
+            if (++found == 2) break
         }
-        return best
+        if (found == 0 || x2 == x1) return 1.0
+        return ((t2 - t1).toDouble() / (x2 - x1)).coerceIn(1.0 / 16, 16.0)
+    }
+
+    /**
+     * Makes an anchor of what a seek to [t] read: [n] hashes in [h] (the run, and one more where it was read).
+     * Strong: the run is in the index once and its samples differ, from the first sample or the second. Weak: the
+     * run is there, but it says nothing alone: the seek may be on any place it matches that the anchors around it
+     * leave, or on what was not read ([INF]). Not there: past what was read, when an anchor before it says the
+     * seek is in the index at all.
+     */
+    private fun settle(t: Long, h: IntArray, n: Int, g: Int): Int {
+        wMax = INF
+        for (s in 0..1) {
+            if (n < s + RUN) break
+            val p = strongAt(h, s)
+            if (p >= 0) return strong(t, p, s)
+        }
+        val lo = loBound(t)
+        val hi = hiBound(t)
+        for (s in 0..1) {
+            if (n < s + RUN) break
+            scan(h, s, lo, hi)
+            if (sCount > 0) return weak(t, hi == INF, g)
+        }
+        return unmatched(t, h, n)
+    }
+
+    private fun strong(t: Long, p: Int, s: Int): Int {
+        var unread = false
+        for (i in 0 until aN) {
+            if (aT[i] < t && aLo[i] > p + 1) {
+                // An anchor before it is further on in the index: the seek went back, or that one may be on what
+                // was not read, and this is a copy of what was read.
+                if (aHi[i] == INF) unread = true else return R_CONFLICT
+            } else if (aT[i] > t && aHi[i] != INF && aHi[i] + 1 < p) {
+                return R_CONFLICT
+            }
+        }
+        if (unread) return past(t)
+        put(t, p, p, s, true)
+        return R_OK
+    }
+
+    private fun weak(t: Long, inf: Boolean, g: Int): Int {
+        if (sInN == 0) return if (inf) past(t) else R_UNKNOWN
+        when {
+            sInMin > g -> put(t, sInMin, if (inf) INF else sInMax, 0, false)
+            !inf && sInMax <= g -> put(t, sInMin, sInMax, 0, false)
+            else -> {
+                wMax = sInMax
+                return R_UNKNOWN
+            }
+        }
+        return R_OK
+    }
+
+    private fun unmatched(t: Long, h: IntArray, n: Int): Int {
+        var below = false
+        for (i in 0 until aN) {
+            if (aT[i] < t) below = true
+            if (aT[i] > t && aHi[i] < size) return R_UNKNOWN
+        }
+        // With none before it, it may be on the samples the decoder fed before the index was there.
+        return if (below || !inLead(h, n)) past(t) else R_UNKNOWN
+    }
+
+    /** The run [h] may start in the first [lead] samples, which are not in the index: its tail is the index's head. */
+    private fun inLead(h: IntArray, n: Int): Boolean {
+        if (n < RUN) return false
+        for (d in 1..lead) {
+            var m = 0
+            while (d + m < RUN && m < size && h[d + m] == hashes[m]) m++
+            if (d + m >= RUN) return true
+        }
+        return false
+    }
+
+    /** The seek to [t] lands past what was read; so does every seek after it. */
+    private fun past(t: Long): Int {
+        put(t, size, INF, 0, false)
+        for (i in 0 until aN) {
+            if (aT[i] > t && aHi[i] != INF) {
+                aLo[i] = size
+                aHi[i] = INF
+                aSkip[i] = 0
+                aStrong[i] = false
+            }
+        }
+        return R_OK
+    }
+
+    private fun loBound(t: Long): Int {
+        var m = 0
+        for (i in 0 until aN) if (aT[i] <= t && aLo[i] > m) m = aLo[i]
+        return m
+    }
+
+    private fun hiBound(t: Long): Int {
+        var m = INF
+        for (i in 0 until aN) if (aT[i] >= t && aHi[i] < m) m = aHi[i]
+        return m
+    }
+
+    /** The anchor "a seek to [t] lands in [lo]..[hi]", [skip] samples before the one the probe read; replaces one at [t]. */
+    private fun put(t: Long, lo: Int, hi: Int, skip: Int, strong: Boolean) {
+        var i = 0
+        while (i < aN && aT[i] < t) i++
+        if (i == aN || aT[i] != t) {
+            if (aN == ANCHORS) {  // full: they start again
+                aN = 0
+                i = 0
+            }
+            for (k in aN downTo i + 1) {
+                aT[k] = aT[k - 1]
+                aLo[k] = aLo[k - 1]
+                aHi[k] = aHi[k - 1]
+                aSkip[k] = aSkip[k - 1]
+                aStrong[k] = aStrong[k - 1]
+            }
+            aN++
+        }
+        aT[i] = t
+        aLo[i] = lo
+        aHi[i] = hi
+        aSkip[i] = skip.toByte()
+        aStrong[i] = strong
+    }
+
+    /** The place of the run [h] from [s] when it is a strong landing (see the class doc); else -1. */
+    private fun strongAt(h: IntArray, s: Int): Int {
+        for (a in 0 until RUN) for (b in a + 1 until RUN) if (h[s + a] == h[s + b]) return -1
+        scan(h, s, 0, -1)
+        // Not the last sample of a stretch of alike ones: that stretch is silence, and no place in it is a checkpoint.
+        return if (sCount == 1 && !(sFirst > 0 && hashes[sFirst - 1] == hashes[sFirst])) sFirst else -1
+    }
+
+    /** Looks for the run [h] from [s] in the index: every place, and the first and last of those in [lo]..[hi]. */
+    private fun scan(h: IntArray, s: Int, lo: Int, hi: Int) {
+        sCount = 0
+        sFirst = -1
+        sInN = 0
+        sInMin = -1
+        sInMax = -1
+        for (i in 0..size - RUN) {
+            var m = 0
+            while (m < RUN && hashes[i + m] == h[s + m]) m++
+            if (m < RUN) continue
+            if (sCount++ == 0) sFirst = i
+            if (i in lo..hi) {
+                if (sInN++ == 0) sInMin = i
+                sInMax = i
+            }
+        }
+    }
+
+    private class Meter {
+        var calls = 0
+    }
+
+    /** A cursor that counts its calls on a [Meter] both cursors of a resume share, and stops at [CURSOR_BUDGET]. */
+    private class CountingCursor(private val c: SampleCursor, private val m: Meter) : SampleCursor {
+        private fun tick() {
+            if (++m.calls > CURSOR_BUDGET) throw IllegalStateException("cursor budget")
+        }
+
+        override fun seekTo(us: Long) {
+            tick()
+            c.seekTo(us)
+        }
+
+        override fun timeUs(): Long {
+            tick()
+            return c.timeUs()
+        }
+
+        override fun hash(): Int {
+            tick()
+            return c.hash()
+        }
+
+        override fun advance() {
+            tick()
+            c.advance()
+        }
     }
 
     companion object {
         const val NOT_KNOWN = -1L
         const val LOST = -2L
-        private const val UNREAD = -1
-        private const val AMBIGUOUS = -2
+
+        // What a probe that landed on a run said, as [settle] answers it.
+        private const val R_OK = 0        // an anchor was made
+        private const val R_UNKNOWN = 1   // nothing the bracket can use
+        private const val R_CONFLICT = 2  // the anchors disagree
+
+        /** An anchor's upper bound where the seek may be on what was not read. */
+        private const val INF = Int.MAX_VALUE
 
         /** 2^18 samples: 1.9 h of MP3 at 44.1 kHz, 3 MB. Past it the last checkpoint is where the index ends. */
         const val MAX_SAMPLES = 1 shl 18
@@ -291,21 +622,31 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         /** Samples in a row that have to match. */
         const val RUN = 8
 
-        /** Alike samples a probe goes by to the first that differs: 107 s of MP3 at 44.1 kHz. */
-        const val MAX_ALIKE = 4096
-
-        /** How far before the target a checkpoint may be: what is left is decoded and dropped. */
+        /** How far before the target a checkpoint may be to be worth a search at all: what is left is decoded and dropped. */
         const val WINDOW_US = 4_000_000L
         const val WARM_US = 300_000L
 
-        /** Windows tried for one target, each ending where the one before it began. */
-        const val WINDOWS = 3
+        /** A checkpoint this close before the target ends the search. */
+        const val GOOD_US = 1_000_000L
 
-        /** From a probe that told nothing to the next one. */
-        private const val STEP_US = 250_000L
+        /** The farthest before the target a checkpoint may be. */
+        const val DROP_MAX_US = 12_000_000L
 
-        /** Probes for one checkpoint: every step across the window, and a few corrections. */
-        private const val TRIES = 24
+        /** Probes for one resume, and the calls on both cursors it may make. */
+        const val PROBES_MAX = 32
+        const val CURSOR_BUDGET = 1024
+
+        /** Anchors kept; a full table starts again. */
+        const val ANCHORS = 64
+
+        /** A probe: the seek, and nine samples of timeUs, hash and advance. */
+        private const val PROBE_CALLS = 1 + 3 * (RUN + 1)
+
+        /** Seek times this near are the same to a seek: a sample is 26 ms of a file. */
+        private const val SAME_US = 10_000L
+
+        /** The least a seek time moves from an anchor when the sample it aims at is not past it. */
+        private const val MIN_STEP_US = 100_000L
 
         /** The frame a codec's buffer with the time [us] starts at. */
         fun frameOf(us: Long, rate: Int): Long = (us * rate + 500_000L) / 1_000_000L
