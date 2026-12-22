@@ -201,3 +201,5 @@ the comparison or change the aim in this step. `SI_m7.kt` tried both and measure
 - R4 per the D1 option. Session asserts green. Most probes <= 32, most calls <= 1024.
 - Mutants from step 6 killed. `cd android && ./gradlew :app:testDebugUnitTest` green with
   JDK `C:\UnityEditors\6000.3.25f1\Editor\Data\PlaybackEngines\AndroidPlayer\OpenJDK`.
+
+## D1 decision (owner, 12-22 18:43 KST): option A, the crossing confirmation (7A). Pin the remaining wrong-audio seeds as KNOWN_UNSOUND.
