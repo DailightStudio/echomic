@@ -31,6 +31,9 @@ class SampleIndexPropertyTest {
         var at = start
         var calls = 0
         var seeks = 0
+        var lastSeekUs = -1L
+        /** Every seek: the time asked and the sample it landed on (cleared by the test before a resume). */
+        val log = ArrayList<LongArray>()
         private var junk = false
         private var basisUs = 0L
         private var basisAt = 0
@@ -41,6 +44,8 @@ class SampleIndexPropertyTest {
             at = map(us).coerceIn(0L, file.size.toLong()).toInt()
             basisUs = us
             basisAt = at
+            lastSeekUs = us
+            log += longArrayOf(us, at.toLong())
             junk = garbage(us)
         }
 
@@ -251,6 +256,10 @@ class SampleIndexPropertyTest {
      * the other silences of the file make most probes say nothing, so [SampleIndex.PROBES_MAX] runs out (it ends on
      * a run a few samples before it, which is a safe checkpoint, or on none).
      *
+     * (A probe that lands on what an anchor or an earlier probe read is the same landing, and the search no longer
+     * spends its probes on it: P5 unexplained went from 14 to 3 of 30000 shapes. What is left of these classes is the borderline: a checkpoint a sample or two outside
+     * [SampleIndex.WINDOW_US], and a map of steps that has one landing for the checkpoint.)
+     *
      * Steps over a silence: a map of segments (VBRI) lands on one sample per segment, and a silence lies between
      * the nearest checkpoint and [g]. The landing before the silence reads a run that has a few silent samples
      * at its end: it is in the index once, but it is no checkpoint (a weak anchor, at or before [g]). The search
@@ -284,6 +293,22 @@ class SampleIndexPropertyTest {
             if (m == r) count++
         }
         return count == 1
+    }
+
+    /**
+     * The run of [SampleIndex.RUN] hashes the file has at [at] is somewhere in [idx]. (A probe is read from its first or
+     * its second sample: AOSP takes a header at the landing unchecked, so the first may be a false sync. A landing one
+     * sample before a copy is that, and the search cannot tell.)
+     */
+    private fun inIndex(s: Shape, idx: IntArray, at: Int): Boolean {
+        val r = SampleIndex.RUN
+        if (at + r > s.n) return false
+        for (i in 0..idx.size - r) {
+            var m = 0
+            while (m < r && idx[i + m] == s.file[at + m]) m++
+            if (m == r) return true
+        }
+        return false
     }
 
     private val failures = ArrayList<String>()
@@ -342,6 +367,7 @@ class SampleIndexPropertyTest {
             val p0 = probe.calls
             val ps0 = probe.seeks
             val at0 = main.at
+            probe.log.clear()
             val got = try {
                 index.resume(probe, main, frame, rate, from)
             } catch (e: Throwable) {
@@ -405,6 +431,16 @@ class SampleIndexPropertyTest {
                             fail(s, round, "$where: the extractor is on ${main.at}, in the index, the frame says ${p + s.lead}")
                         } else {
                             stats.aliased++
+                            // A probe at an earlier time that landed past what was read, on a run the index does not hold, says
+                            // the later seek lands past it too (the map does not go back): the search has a past anchor below
+                            // it, and does not answer with a place in the index.
+                            if (s.mapKind != "back" && s.garbageKind == "none") for (l in probe.log) {
+                                if (l[0] < main.lastSeekUs && l[1] >= s.lead + size && !inIndex(s, idx, l[1].toInt()) && !inIndex(s, idx, l[1].toInt() + 1)) {
+                                    fail(s, round, "$where: the extractor is on the unread ${main.at}, and a probe at ${l[0]} us, " +
+                                        "before the seek at ${main.lastSeekUs} us, landed on the unread ${l[1]}")
+                                    break
+                                }
+                            }
                             checkAstray(s, round, index, idx, p, main.at - s.lead)
                         }
                     }
@@ -473,6 +509,67 @@ class SampleIndexPropertyTest {
         else stats.aliasedAstray++
     }
 
+    /**
+     * The session: the index grows as the decoder plays, and a seek that ended astray is redone from 0 as far as the
+     * target (what MrTransport does), over and over. A seek that landed on an unread copy lands there again: what was
+     * learned of it is kept, and a shape does not go astray at the same copy again and again (2342 did it 6 times,
+     * 682 8 times, before). Played on from the landing, a landing that is not what the frame says is astray at the
+     * first sample that is not what follows the checkpoint.
+     */
+    @Test fun aSessionDoesNotGoAstrayAtTheSameCopyAgain() {
+        var astrays = 0
+        var shapesAstray = 0
+        var most = 0
+        val worst = ArrayList<String>()
+        for (seed in SESSION_SEEDS) {
+            val rnd = Random(seed.toLong())
+            val s = shapeOf(seed, rnd)
+            if (s.mapKind == "back") continue
+            val sim = Random(seed * 31L + 7)
+            val index = SampleIndex(lead = s.lead)
+            for (i in s.lead until s.read) index.fed(s.file[i], timeOf(i))
+            val main = Fake(s.file, s.map, s.garbage, s.read)
+            val probe = Fake(s.file, s.map, s.garbage, 0)
+            val span = s.n.toLong() * au
+            var frame = 0L
+            var mine = 0
+            for (round in 1..SESSION_ROUNDS) {
+                frame = if (round == 1 || sim.nextInt(3) > 0) (sim.nextDouble() * span).toLong() else minOf(span - 1, frame + sim.nextInt(20 * au))
+                val target = (frame / au).toInt()
+                val got = index.resume(probe, main, frame, rate, -1)
+                var astray = false
+                if (got >= 0) {
+                    var k = 0
+                    while (k < 300 && main.timeUs() >= 0) {
+                        index.fed(main.hash(), main.timeUs())
+                        main.advance()
+                        k++
+                        if (index.astray) {
+                            astray = true
+                            break
+                        }
+                    }
+                }
+                if (astray) {
+                    mine++
+                    astrays++
+                }
+                if (got < 0 || astray) {  // the decoder redoes the seek from 0, as far as the target and a little past it
+                    index.atStart()
+                    val end = minOf(s.n, target + 200)
+                    for (i in 0 until end) index.fed(s.file[i], timeOf(i))
+                    main.at = end
+                }
+            }
+            if (mine > 0) shapesAstray++
+            most = maxOf(most, mine)
+            if (mine > 2) worst += "seed $seed: $mine"
+        }
+        println("session: astray $astrays in $shapesAstray shapes, most $most in one")
+        assertTrue("a shape went astray more than once again: $worst", worst.isEmpty())
+        assertTrue("astray $astrays times", astrays <= SESSION_ASTRAY_CEILING)
+    }
+
     @Test fun searchAgainstABruteForceOracle() {
         val t0 = System.nanoTime()
         for (seed in 1..SEEDS) runShape(seed)
@@ -499,7 +596,12 @@ class SampleIndexPropertyTest {
     }
 
     private companion object {
-        const val SEEDS = 1500
+        val SEEDS = Integer.getInteger("seeds", 1500)
+        val SESSION_SEEDS = 1..Integer.getInteger("simSeeds", 2400)
+        const val SESSION_ROUNDS = 20
+
+        /** Astrays of the session sim over 2400 shapes of 20 rounds: 37 at the time it was written (81 at 3000 shapes of 30 before). */
+        const val SESSION_ASTRAY_CEILING = 60
 
         /** Of the two classes of [exemptWhy]: 2 of their 17 closeness checks (of 665 asked) at the time it was written, 1 of each. */
         const val EXEMPT_CEILING = 3

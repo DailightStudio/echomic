@@ -863,5 +863,141 @@ class SampleIndexTest {
         assertOnTheFrameItSays(c, got, target)
     }
 
+    // Fixes 2, item 1. The anchor that ended astray is dropped, and the seek that made it, at that time or another,
+    // lands on the copy again (the same file, the same seek map): the run it reads is in the index once and is a
+    // strong landing again, every resume, every one astray, for as long as the copy is not read. A run that was on a
+    // copy is no checkpoint: the resumes after it are on the sample they say, or none.
+    @Test fun aSeekThatEndedAstrayOnACopyIsNotTakenForAPlaceAgain() {
+        val (c, index) = anAnchorInTheUnreadCopy()
+        var astrays = 0
+        for (round in 1..4) {
+            while (!index.astray && c.at < count) {  // read on, in the copy and past it
+                index.fed(c.hash(), c.timeUs())
+                c.advance()
+            }
+            if (round == 1) assertTrue("the copy did not end astray", index.astray)
+            if (index.astray) astrays++
+            c.seekTo(0)  // the decoder redoes the seek from 0, as far as the target, and not as far as the copy
+            index.atStart()
+            c.feed(index, copyTo - 1)
+            for (sample in listOf(600, 604, 612, 628, 640, 700)) {
+                val got = index.resume(c.probe, c, sample.toLong() * au, rate)
+                if (got < 0) continue
+                assertEquals("round $round, sample $sample: the frame says", c.at.toLong() * au + SampleIndex.warmFrames(rate), got)
+                assertTrue("round $round, sample $sample: on the copy at ${c.at}", c.at < copyTo)
+            }
+        }
+        assertEquals("the same copy ended astray again", 1, astrays)
+    }
+
+    // Fixes 2, item 2. The anchors after the index grew are the ones a scan of the whole index keeps.
+    @Test fun refreshKeepsTheStrongAnchorsAFullScanKeeps() {
+        fun field(name: String) = SampleIndex::class.java.getDeclaredField(name).also { it.isAccessible = true }
+        val aT = field("aT")
+        val aLo = field("aLo")
+        val aHi = field("aHi")
+        val aStrong = field("aStrong")
+        val aN = field("aN")
+        val softSize = field("softSize")
+        val refresh = SampleIndex::class.java.getDeclaredMethod("refresh").also { it.isAccessible = true }
+        val run = SampleIndex.RUN
+        var kept = 0
+        var dropped = 0
+        for (seed in 1..300) {
+            val rnd = java.util.Random(seed.toLong())
+            val n = 300 + rnd.nextInt(1200)
+            val file = IntArray(n) { music(it) }
+            repeat(1 + rnd.nextInt(4)) {  // parts that are there twice, so that the index growing makes a run a copy
+                val len = run + rnd.nextInt(40)
+                val dst = len + rnd.nextInt(n - 2 * len)
+                val src = rnd.nextInt(dst - len + 1)
+                for (i in 0 until len) file[dst + i] = file[src + i]
+            }
+            val index = SampleIndex()
+            var size = 20 + rnd.nextInt(n / 2)
+            for (i in 0 until size) index.fed(file[i], i * 26_122L)
+            fun count(p: Int, upTo: Int): Int {
+                var c = 0
+                for (i in 0..upTo - run) {
+                    var m = 0
+                    while (m < run && file[i + m] == file[p + m]) m++
+                    if (m == run) c++
+                }
+                return c
+            }
+            var anchors = (0..size - run).filter { count(it, size) == 1 }.shuffled(rnd).take(SampleIndex.ANCHORS).sorted()
+            aN.setInt(index, anchors.size)
+            softSize.setInt(index, size)
+            for ((k, p) in anchors.withIndex()) {
+                (aT.get(index) as LongArray)[k] = k * 1_000L
+                (aLo.get(index) as IntArray)[k] = p
+                (aHi.get(index) as IntArray)[k] = p
+                (aStrong.get(index) as BooleanArray)[k] = true
+            }
+            while (size < n) {  // it grows in steps, and refresh looks at each
+                val to = minOf(n, size + 1 + rnd.nextInt(n / 3))
+                for (i in size until to) index.fed(file[i], i * 26_122L)
+                size = to
+                refresh.invoke(index)
+                val left = (0 until aN.getInt(index)).map { (aLo.get(index) as IntArray)[it] }
+                val expected = anchors.filter { count(it, size) == 1 }
+                assertEquals("seed $seed, size $size", expected, left)
+                kept += expected.size
+                dropped += anchors.size - expected.size
+                anchors = expected
+            }
+        }
+        assertTrue("the anchors that were dropped: $dropped, kept: $kept", dropped > 20 && kept > 1000)
+    }
+
+    // Fixes 2, item 4 (seed 65 of the property test). A part of 100 samples at 1000 is there twice, the copy at 3000, and
+    // the index ends where the original does. A resume lands in the copy (the bytes cannot tell it from the original)
+    // and the decoder reads on: past the end of the original, which is the end of the index, so nothing is compared and
+    // the samples of the copy's end are appended to the index as if they followed the original. They are not what
+    // follows it, and nothing can say so: until a read from 0 has been over them no run in them is a place.
+    private val provCopy = { i: Int -> music(if (i in 3000 until 3100) i - 2000 else i) }
+
+    @Test fun samplesAppendedAfterACopyAreNoCheckpointUntilAReadFromTheStart() {
+        val c = Cursor(4_000, scripted(3_030, 3_130, rest = 6_000), provCopy)
+        val index = SampleIndex()
+        c.feed(index, 1_100)
+        val first = index.resume(c.probe, c, 1_050L * au, rate)
+        assertTrue("first: $first", first >= 0)
+        assertEquals(3_030, c.at)  // the copy: the extractor is on 3030, the frame says 1030
+        for (i in 0 until 130) {  // read on: past the copy's end, the index grows by what follows the copy
+            index.fed(c.hash(), c.timeUs())
+            c.advance()
+        }
+        assertEquals(1_160, index.size)
+        assertFalse(index.astray)
+        // The probe lands at 3130, which the index holds once now, at 1130: not a place the frame can be taken from.
+        // (The first landing is still the anchor at 1030, a copy that the index alone cannot tell from the original.)
+        val got = index.resume(c.probe, c, 1_150L * au, rate)
+        if (got >= 0) {
+            val p = ((got - SampleIndex.warmFrames(rate)) / au).toInt()
+            assertTrue("the frame says $p, the extractor is on ${c.at}", p == 1_030 || p == c.at)
+        }
+    }
+
+    @Test fun samplesAppendedAfterACheckpointAreAPlaceOnceAReadFromTheStartHasBeenOverThem() {
+        val count = 4_000
+        val c = Cursor(count, linear(secondsOf(count), count))
+        val index = SampleIndex()
+        c.feed(index, 1_000)
+        val first = index.resume(c.probe, c, 900L * au, rate)
+        assertTrue("first: $first", first >= 0)
+        for (i in 0 until 400) {  // read on from the checkpoint, past the end of the index
+            index.fed(c.hash(), c.timeUs())
+            c.advance()
+        }
+        c.seekTo(0)
+        index.atStart()
+        c.feed(index, index.size)  // the read from the start
+        val got = index.resume(c.probe, c, 1_300L * au, rate)
+        assertTrue("$got", got >= 0)
+        assertOnTheFrameItSays(c, got, 1_300L * au)
+        assertTrue("a sample past the old end of the index is the checkpoint", c.at > 1_000)
+    }
+
     private fun sampleBytes(i: Int): ByteBuffer = ByteBuffer.allocate(4).putInt(0, i * -1640531527)
 }

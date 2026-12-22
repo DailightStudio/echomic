@@ -43,7 +43,9 @@ internal interface SampleCursor {
  * the ones that said nothing, in turns the gap on the lower bound, the one on the upper bound (where the
  * checkpoints are when the silence is before the target) and the largest, see [gapMode]. A resume makes at most
  * [PROBES_MAX] probes and [CURSOR_BUDGET] calls on both cursors, and stops at a checkpoint within [GOOD_US] of
- * the target.
+ * the target. A probe that reads what an anchor or an earlier probe read (the seek times differ, the landing does
+ * not: a map of steps) is the same landing, and the next seek time is aimed at the target, not at a gap. Late in a
+ * resume every other probe looks below a weak anchor, where the checkpoints may be, for a gap that holds one.
  *
  * What [resume] returns: the frame [WARM_US] after a checkpoint, or [NOT_KNOWN] with the decoder's extractor not
  * touched, or [LOST]. `g` is the last sample at least [WARM_US] before [frame]; a checkpoint is the strong anchor
@@ -59,6 +61,14 @@ internal interface SampleCursor {
  * and the caller knows where the file ends ([MrTransport]). One silent sample and then such a copy cannot be told
  * from a false sync and the first sample of the copy (the same bytes), so it is not taken for a place:
  * [NOT_KNOWN], and nothing was moved.
+ *
+ * A seek that is found to have landed on a copy (the extractor went [astray]) is remembered: its run, and the 600
+ * samples before it, are no strong anchor again until the index is cut back, so the redo from 0 that a caller does
+ * does not meet the same copy again ([copied]). Samples appended after a checkpoint (checked == false) are
+ * provisional until a read from 0 has been over them: the original of the copy the extractor is on may end where
+ * the index does, and what follows the copy is then appended as if it followed the original. No run in them is a
+ * strong anchor in the meantime. The anchors are looked at again when the index grows, but only for the runs that
+ * end in the new samples ([refresh]).
  *
  * Belongs to one open decoder (so to the loaded source). [cap] bounds the memory: 12 bytes a sample. [lead]:
  * samples of the file the decoder had fed before the index was there; they are not in it.
@@ -79,9 +89,21 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     private val aHi = IntArray(ANCHORS)
     private val aSkip = ByteArray(ANCHORS)
     private val aStrong = BooleanArray(ANCHORS)
+    private val aKey = IntArray(ANCHORS)  // what the probe read at the seek time: its first [RUN] hashes, folded
+    private var landKey = 0
     private var aN = 0
     private var softSize = 0  // the size of the index the anchors were made at (and last checked at)
     private var usedT = -1L   // the seek time of the anchor the last [resume] put the extractor on; -1 = none
+    private var usedP = -1    // the index sample of it
+    // Runs known to be in the file twice, the second copy not read: the first and last sample a run may start at (see
+    // [copied]). Kept until the index is cut back; a run that is in the index twice is no checkpoint anyway.
+    private val xLo = IntArray(COPIES)
+    private val xHi = IntArray(COPIES)
+    private var xN = 0
+    private var xNext = 0
+    // The samples from here on were added after a checkpoint, not in order from the start: they may be what followed
+    // another place with the same bytes. No strong anchor leans on them until a read from the start has been over them.
+    private var provFrom = INF
     // The last [scan]: runs that match (all of them, and those within the bounds), the first, the first and last within.
     private var sCount = 0
     private var sFirst = -1
@@ -105,6 +127,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         checked = true
         astray = false
         usedT = -1
+        usedP = -1
     }
 
     /** The extractor was moved by a seek nothing checked. */
@@ -113,6 +136,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         offsetUs = 0
         astray = false
         usedT = -1
+        usedP = -1
     }
 
     /**
@@ -129,6 +153,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         if (next < size && hashes[next] != hash) {
             if (!checked) {
                 astray = true
+                if (usedP >= 0) copied(minOf(usedP, maxOf(0, next - COPY_REACH)), next - RUN)
                 next = -1
                 dropUsed()  // the place it was put on was not the one its bytes say
                 return t
@@ -138,6 +163,11 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             // point into it.
             size = next
             aN = 0
+            xN = 0
+            provFrom = INF
+            if (softSize > size) softSize = size
+        } else if (checked && next >= provFrom) {
+            provFrom = if (next + 1 >= size) INF else next + 1  // a read from the start has been over it
         }
         if (next == size) {
             if (size >= cap) {  // past the cap: no longer followed
@@ -151,6 +181,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             }
             hashes[size] = hash
             times[size] = t
+            if (!checked && provFrom == INF) provFrom = size
             size++
         }
         next++
@@ -218,6 +249,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         offsetUs = times[p] - t
         checked = false
         usedT = aT[pick]
+        usedP = p
         return minOf(frameOf(times[p], rate) + warmFrames(rate), frame)
     }
 
@@ -237,42 +269,78 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
      * The index grew since the anchors were made. Those that are not strong said what it did not hold yet: gone. A
      * strong one said its run is in the index once, which the new samples may have made untrue (the run was in a
      * part that was a copy of one not read yet): it is gone too, and a seek that lands on one of two places is not
-     * a place.
+     * a place. Only the runs that end in the new samples are looked at: the others were counted when the anchor was
+     * made (or last looked at), and the index before [softSize] has not changed since (a cut back drops the anchors).
      */
     private fun refresh() {
         if (softSize == size) return
+        val from = maxOf(0, softSize - RUN + 1)
         var k = 0
         for (i in 0 until aN) {
-            if (!aStrong[i]) continue
-            scan(hashes, aLo[i], 0, -1)
-            if (sCount != 1) continue
-            if (k != i) {
-                aT[k] = aT[i]
-                aLo[k] = aLo[i]
-                aHi[k] = aHi[i]
-                aSkip[k] = aSkip[i]
-                aStrong[k] = true
-            }
+            if (!aStrong[i] || again(aLo[i], from)) continue
+            if (k != i) copyAnchor(i, k)
             k++
         }
         aN = k
         softSize = size
     }
 
+    /** The run at [p] is in the index at a start from [from] on (and not at [p] itself). */
+    private fun again(p: Int, from: Int): Boolean {
+        for (i in from..size - RUN) {
+            if (i == p) continue
+            var m = 0
+            while (m < RUN && hashes[i + m] == hashes[p + m]) m++
+            if (m == RUN) return true
+        }
+        return false
+    }
+
+    /**
+     * The extractor put on a place by a resume went on to bytes that are not the ones that follow it: the runs at
+     * [from]..[to] are in the file twice, or may be: the samples up to the one that did not match are the copy, and
+     * where it starts is not known (an earlier landing in it gives the same end), so a stretch before that is taken
+     * for it ([COPY_REACH]). A seek that lands there again, at that time or another, may be on the copy again, and the
+     * bytes cannot tell: those runs are no checkpoint, and no anchor on them is kept.
+     */
+    private fun copied(from: Int, to: Int) {
+        if (from < 0) return
+        val hi = maxOf(from, to)
+        val i = if (xN < COPIES) xN++ else xNext.also { xNext = (xNext + 1) % COPIES }
+        xLo[i] = from
+        xHi[i] = hi
+        var k = 0
+        for (j in 0 until aN) {
+            if (aStrong[j] && aLo[j] in from..hi) continue
+            if (k != j) copyAnchor(j, k)
+            k++
+        }
+        aN = k
+    }
+
+    private fun isCopied(p: Int): Boolean {
+        for (i in 0 until xN) if (p in xLo[i]..xHi[i]) return true
+        return false
+    }
+
+    private fun copyAnchor(from: Int, to: Int) {
+        aT[to] = aT[from]
+        aLo[to] = aLo[from]
+        aHi[to] = aHi[from]
+        aSkip[to] = aSkip[from]
+        aStrong[to] = aStrong[from]
+        aKey[to] = aKey[from]
+    }
+
     /** The anchor the extractor was put on is not to be used again. */
     private fun dropUsed() {
         val t = usedT
         usedT = -1
+        usedP = -1
         var k = 0
         for (i in 0 until aN) {
             if (aT[i] == t) continue
-            if (k != i) {
-                aT[k] = aT[i]
-                aLo[k] = aLo[i]
-                aHi[k] = aHi[i]
-                aSkip[k] = aSkip[i]
-                aStrong[k] = aStrong[i]
-            }
+            if (k != i) copyAnchor(i, k)
             k++
         }
         aN = k
@@ -283,6 +351,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         val uT = LongArray(PROBES_MAX)  // the probes that said nothing yet: their times, and the hashes they read
         val uH = IntArray(PROBES_MAX * (RUN + 1))
         val uLen = IntArray(PROBES_MAX)
+        val uKey = IntArray(PROBES_MAX)
         val uMax = IntArray(PROBES_MAX)  // wMax of each
         var uN = 0
         val h = IntArray(RUN + 1)
@@ -294,6 +363,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         var wLast = Long.MAX_VALUE
         var stall = 0  // decisive probes in a row that did not halve the bracket
         var unkRun = 0  // probes in a row that said nothing
+        var same = false  // the last probe read what an anchor or an earlier probe read
         while (probes < PROBES_MAX && meter.calls + PROBE_CALLS <= CURSOR_BUDGET - 8) {
             val b = best(g, fromUs)
             if (b >= 0 && times[g] - times[aLo[b]] <= GOOD_US) break
@@ -303,6 +373,17 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             for (i in 0 until aN) {
                 if (aHi[i] <= g) iA = i
                 if (aLo[i] > g && iB < 0) iB = i
+            }
+            // After half of the probes, every other one looks below a weak anchor: between the last checkpoint before it
+            // (or the start) and the anchor after that. The landing before a silence is weak and the checkpoint
+            // nearest to g may be before it, which the bracket above it never looks at.
+            if (probes >= PROBES_MAX / 2 && probes % 2 == 1 && iA >= 0 && !aStrong[iA]) {
+                var iS = -1
+                for (i in 0 until iA) if (aStrong[i] && aHi[i] <= g) iS = i
+                if (aT[iS + 1] - (if (iS >= 0) aT[iS] else 0L) > 1) {
+                    iA = iS
+                    iB = iS + 1
+                }
             }
             val tA = if (iA >= 0) aT[iA] else 0L
             val xA = if (iA >= 0) xOf(iA) else 0L
@@ -337,7 +418,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             }
 
             // Where the seek has to go for the sample to be at xAim: from the slope of the last anchors.
-            var t = if (lastR == R_UNKNOWN) gap(gapMode(uT, uMax, uN, tA, tB, g, unkRun)) else -1L
+            var t = if (lastR == R_UNKNOWN && !same) gap(gapMode(uT, uMax, uN, tA, tB, g, unkRun)) else -1L
             if (t < 0 || used(t, uT, uN)) {
                 val bPast = iB >= 0 && aLo[iB] >= size
                 if (iB < 0 || bPast) {
@@ -355,7 +436,8 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                 if (iB >= 0 && stall >= 1) t = tA + w / 2
                 if (iB >= 0) t = t.coerceIn(tA + 1, tB - 1)
                 // The same seek time as one that said nothing: a gap instead.
-                for (mode in 0..2) if (t <= tA || used(t, uT, uN)) t = gap(mode)
+                val first = gapMode(uT, uMax, uN, tA, tB, g, unkRun)
+                for (k in 0..2) if (t <= tA || used(t, uT, uN)) t = gap((first + k) % 3)
             }
             if (iB >= 0) t = t.coerceIn(tA + 1, tB - 1)
             if (t <= tA || used(t, uT, uN)) break
@@ -373,11 +455,15 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             // One sample more, only when the landing is not strong by itself (its first may be a garbage one).
             if (n == RUN && strongAt(h, 0) < 0 && probe.timeUs() >= 0) h[n++] = probe.hash()
             lastR = settle(t, h, n, g)
+            same = false
+            for (i in 0 until aN) if (aKey[i] == landKey && aT[i] != t) same = true
+            for (j in 0 until uN) if (uKey[j] == landKey) same = true
             unkRun = if (lastR == R_UNKNOWN) unkRun + 1 else 0
             if (lastR == R_CONFLICT) return false
             if (lastR == R_UNKNOWN) {
                 uT[uN] = t
                 uLen[uN] = n
+                uKey[uN] = landKey
                 uMax[uN] = wMax
                 System.arraycopy(h, 0, uH, uN * (RUN + 1), n)
                 uN++
@@ -396,6 +482,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                         uN--
                         uT[j] = uT[uN]
                         uLen[j] = uLen[uN]
+                        uKey[j] = uKey[uN]
                         uMax[j] = uMax[uN]
                         System.arraycopy(uH, uN * (RUN + 1), uH, j * (RUN + 1), RUN + 1)
                         again = true
@@ -475,6 +562,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
      */
     private fun settle(t: Long, h: IntArray, n: Int, g: Int): Int {
         wMax = INF
+        landKey = keyOf(h, n)
         for (s in 0..1) {
             if (n < s + RUN) break
             val p = strongAt(h, s)
@@ -581,6 +669,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                 aHi[k] = aHi[k - 1]
                 aSkip[k] = aSkip[k - 1]
                 aStrong[k] = aStrong[k - 1]
+                aKey[k] = aKey[k - 1]
             }
             aN++
         }
@@ -589,6 +678,14 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         aHi[i] = hi
         aSkip[i] = skip.toByte()
         aStrong[i] = strong
+        aKey[i] = landKey
+    }
+
+    /** What a landing read, folded: two seeks that read the same hashes are on the same sample, or on alike ones. */
+    private fun keyOf(h: IntArray, n: Int): Int {
+        var k = 17
+        for (i in 0 until minOf(n, RUN)) k = k * 31 + h[i]
+        return k
     }
 
     /** The place of the run [h] from [s] when it is a strong landing (see the class doc); else -1. */
@@ -596,7 +693,9 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         for (a in 0 until RUN) for (b in a + 1 until RUN) if (h[s + a] == h[s + b]) return -1
         scan(h, s, 0, -1)
         // Not the last sample of a stretch of alike ones: that stretch is silence, and no place in it is a checkpoint.
-        return if (sCount == 1 && !(sFirst > 0 && hashes[sFirst - 1] == hashes[sFirst])) sFirst else -1
+        if (sCount != 1 || (sFirst > 0 && hashes[sFirst - 1] == hashes[sFirst])) return -1
+        // Not a run that is in the file twice (see [copied]), nor one that ends in samples a read from the start has not confirmed.
+        return if (isCopied(sFirst) || sFirst + RUN > provFrom) -1 else sFirst
     }
 
     /** Looks for the run [h] from [s] in the index: every place, and the first and last of those in [lo]..[hi]. */
@@ -683,6 +782,12 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
 
         /** Anchors kept; a full table starts again. */
         const val ANCHORS = 64
+
+        /** How far before the end of an unread copy a run may be taken for it: copies are not long (a repeated bar). */
+        private const val COPY_REACH = 600
+
+        /** Stretches of runs known to be in the file twice that are kept; the oldest goes first. */
+        private const val COPIES = 16
 
         /** A probe: the seek, and nine samples of timeUs, hash and advance. */
         private const val PROBE_CALLS = 1 + 3 * (RUN + 1)
