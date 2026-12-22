@@ -43,3 +43,11 @@ a witness stays 0 / 0; without one exactly KNOWN_UNSOUND and KNOWN_UNSOUND_LONG,
   if it is really dead (prove it with the sweeps), else a test.
 - **C6** The session sim plays 300 samples after a resume, too short for a witness astray, and allows two astrays a shape.
   In witness mode play on to astray or end of stream, and count astrays per landing. Set the ceilings from the measured run.
+
+## Decision on C3 (12-23): take it
+
+Step 1 (8cd6cc4) left C3 out because session astray rose by one in half b (608 to 609 with a witness, 511 to 512 without,
+seed 41590 only). Accepted: the extra astray is on another, unread copy that the bar had hidden by accident, and an astray
+is a redo from 0, not a wrong sound. The gain is every back-seek near a copy that has been read (45 to 18 of 141).
+Expected numbers from here on: astray b 609 / 512, everything else as in fixes 6, unsound with a witness 0.
+Source: `.scratch/coder7/SI_with_c3.kt`, `.scratch/coder7/Fixes7Test_with_c3.kt`. Its own commit, before step 2.
