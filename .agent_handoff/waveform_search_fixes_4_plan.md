@@ -203,3 +203,63 @@ the comparison or change the aim in this step. `SI_m7.kt` tried both and measure
   JDK `C:\UnityEditors\6000.3.25f1\Editor\Data\PlaybackEngines\AndroidPlayer\OpenJDK`.
 
 ## D1 decision (owner, 12-22 18:43 KST): option A, the crossing confirmation (7A). Pin the remaining wrong-audio seeds as KNOWN_UNSOUND.
+
+## Step 8 results (test only, no source change)
+
+Sweeps with the PT of HEAD 5f40b3d, `-DseedFrom=1 -Dseeds=30000 -DsimSeeds=30000` and `-DseedFrom=30001 -Dseeds=60000`.
+Scratch: `.scratch/s8/` (variants `SI_*.kt`, logs `a_*.txt` = 1-30000, `b_*.txt` = 30001-60000, mutants `mut_*.txt`).
+
+| check | target | measured |
+|---|---|---|
+| soundness failures 1-60000 | exactly KNOWN_UNSOUND (26098 39198 39949 50371 52736 57677) | exactly those 6 (26098 in 1-30000; the other 5 in 30001-60000) |
+| R4 skipPastAfterRewind | 0 of 288 NOT_KNOWN | 0 of 288, 0 wrong place |
+| armingThenRewind | found, both cases | NOT_KNOWN 0 and 0 |
+| residue | no WRONG PLACE | green |
+| most probes / most calls | <= 32 / <= 1024 | 32 / 1018 (30000 sims), 1020 (30001-60000), 1012 (default) |
+| P5 unexplained, 1-30000 / 30001-60000 | no rise (2 / 9) | **3 / 14: met in the default run, not in the sweep** |
+| session wrong place, not astray, default 2400 sims | <= 0.5% of shapes | 8 of 1809 shapes (65 resumes); the ceiling allows 9 |
+| session wrong place, 30000 sims | HEAD before step 7: 83 shapes | 93 of 22461 shapes (759 resumes); 20000 and 29168 still wrong place (26 resumes) |
+| session astray, 30000 sims | <= 3% | 474 shapes of 22461 (2.1%) |
+
+Default suite run three times: the SampleIndex prints are identical in all three (the sims are seeded, so the 8 of 9 margin
+does not flake; it is one shape, and any change that adds two shapes fails it). One of the three runs failed
+`MrTransportTest.shutdownThatGivesUpWaitingUnloadsTheNativeSide` (a timing test, not SampleIndex).
+
+### A/B of the P5 and session rises (30000-sim half / 30001-60000 half)
+
+| variant | P5 unexplained | session wrong place, 30000 sims | soundness failures |
+|---|---|---|---|
+| HEAD (extrapolate when the aim is at or above the root, root skip) | 3 / 14 | 93 shapes, 759 resumes | the 6 |
+| no root skip in `best()` | 3 / 13 | 91, 848 | the 6 |
+| no extrapolation, plan's formula and `c > rootP + 1` always | 150 / 188 | 95, 738 | the 6 |
+| neither | 150 / 188 | 92, 835 | the 6 |
+| no extrapolation, aim clamped to the root | 0 / 9 | 91, 739 | the 6 |
+| extrapolation, but no reject on "run nowhere in the index" when the aim is above the root | 0 / 9 | 93, 771 | the 6 and **6852** |
+
+- P5: the rise is the extrapolation, not the root skip (the root skip adds 47568 only, and only together with the extrapolation).
+  The 6 shapes are 9232, 13645, 35426, 38218, 44721 and 47568. In each, the root is far below the first provisional sample, the seek time
+  extrapolated past the root lands just past the index end on a run that is nowhere in the index, and `cross` rejects the root
+  and drops everything appended. In a clean file that is wrong (35426: no copy at all), but the same landing in 6852 (a copy
+  at 1826 to 2452, root on the copy, landing on the unread 2415) is the right reject. The index cannot tell them apart.
+  Not rejecting when the aim is above the root clears the P5 rise and makes 6852 a seventh unsound shape (wrong audio),
+  which D1 does not allow. Clamping the aim to the root (no extrapolation) clears it too, but then `cross` cannot reach the first
+  provisional sample when the root is far below it, and `whatWasPlayedOnAfterAForwardSeekIsFoundAgain` fails (the
+  plan's formula, which extrapolates the same way unconditionally, is the 150 / 188 row).
+  So the 6 NOT_KNOWN shapes are the price of the one unsound shape; kept. 6852 is pinned in `PINNED`, which kills that variant.
+- Session: the rise from HEAD's 83 (84 with steps 3 and 4) is 7A itself (the plan measured 91 for `SI_m2`, 81 for 7B). The root
+  skip and the extrapolation move it by 2 shapes each (the root skip cuts the resumes by 89). Nothing there is a regression
+  of the step 7 code.
+- `gapMode`'s `run == 4` (step 4) is still required: without it `pinnedShapesFailNowhere`, the sweep and two UT cases fail.
+
+### Mutants (`mut_*.txt`, `./gradlew :app:testDebugUnitTest --tests '*SampleIndex*'`)
+
+| mutant | killed by |
+|---|---|
+| no cross | knownUnsound..., searchAgainstABruteForceOracle, whatWasPlayedOn..., skipPastAfterRewind, armingThenRewind |
+| cross always confirms | pinnedShapesFailNowhere, aSessionDoesNotGoAstray..., residue, samplesAppendedAfterACopy... |
+| no `run == 4` in `gapMode` | pinnedShapesFailNowhere, searchAgainstABruteForceOracle, readSilenceOf12s..., aCopyThatWentAstray... |
+| no root skip in `best()` | residue |
+| plan's formula, no extrapolation | whatWasPlayedOn..., pinnedShapesFailNowhere, theGapProbesLook..., searchAgainstABruteForceOracle |
+| no reject when the aim is above the root | passed every default test before 6852 was pinned; now `pinnedShapesFailNowhere` |
+
+The step 6 mutants r16, r24, reach48 and refreshAll changed `PROV_REACH`, which step 7 deleted, so they have nothing to change.

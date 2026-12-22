@@ -732,8 +732,15 @@ class SampleIndexPropertyTest {
          * time left, instead of going on with the bracket above it (13688); 2833, 3232 and 15280, where a probe that
          * landed past what was read is not taken for a place in it; and the others, where the search without a look below
          * a weak anchor does not find the nearest checkpoint (before a silence, or in a map of steps).
+         *
+         * 6852 guards the other side of the crossing confirmation. When the first provisional sample is far above the
+         * root, [SampleIndex.cross] aims past the root and extrapolates the seek time, and a landing on a run that is
+         * nowhere in the index rejects the root. That also rejects where the landing is just past the index end in a clean
+         * file (P5 unexplained, 6 shapes of 60000: 9232, 13645, 35426, 38218, 44721, 47568), but it cannot be told apart
+         * from 6852, where the landing is on an unread copy and the root was a copy. Not rejecting (mutant: no reject when
+         * the aim is above the root) passes every default test and makes 6852 the seventh unsound shape.
          */
-        val PINNED = listOf(13688, 14991, 2833, 3232, 15280, 370, 1662, 2280, 10868, 12672, 19304, 21987, 24685, 16774, 25431, 46709, 8618, 43400, 45950)
+        val PINNED = listOf(13688, 14991, 2833, 3232, 15280, 370, 1662, 2280, 10868, 12672, 19304, 21987, 24685, 16774, 25431, 46709, 8618, 43400, 45950, 6852)
 
         /**
          * A copy appended at the index end, see D1: a resume landed on an unread copy near the end of the index and
@@ -748,7 +755,7 @@ class SampleIndexPropertyTest {
         /** Astrays of the session sim per shape (of 20 rounds, not the "back" shapes): 37 of 2400 at the time it was written (81 of 3000 shapes of 30 before). */
         const val SESSION_ASTRAY_RATE = 0.03
 
-        /** Shapes of the session sim with a resume on the wrong place that nothing shows (not astray), as a share of the shapes: 6 of 1807 shapes (56 resumes) at the default 2400 sims when it was written, 83 of 30000 shapes at HEAD. */
+        /** Shapes of the session sim with a resume on the wrong place that nothing shows (not astray), as a share of the shapes: 6 of 1807 shapes (56 resumes) at the default 2400 sims when it was written, 83 of 30000 shapes at HEAD. With the crossing confirmation: 8 of 1809 shapes (65 resumes, the same in three runs: the sim is seeded) at the default, so 9 is allowed and 1 shape is the margin; 93 of 22461 shapes (759 resumes) at 30000 sims, where 7A alone adds 8 to 10 shapes (7B: 81) and the root skip and the extrapolation of the seek 2 each. */
         const val SESSION_SILENT_RATE = 0.005
 
         /** Of the two classes of [exemptWhy]: 2 of their 17 closeness checks (of 665 asked) at the time it was written, 1 of each. */
