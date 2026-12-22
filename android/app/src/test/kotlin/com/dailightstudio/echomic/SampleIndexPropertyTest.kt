@@ -631,10 +631,14 @@ class SampleIndexPropertyTest {
         return SessionResult(astrays, shapesAstray, wrongAstray, shapes, silentWrong, silentShapes, most, worst)
     }
 
-    /** The session sim on two shapes that are wrong in place and silent (step 7 sets what is asserted of them). */
+    /**
+     * The session sim on two shapes that are wrong in place and silent, and still are after the crossing confirmation
+     * (26 resumes): landings on unread copies that no probe tells apart. Not in [SESSION_PINNED] until they are 0.
+     */
     @Test fun sessionWrongPlaceSeeds() {
         val r = runSession(listOf(20000, 29168))
         println("sessionWrongPlaceSeeds: ${r.silentWrong} resumes in ${r.silentShapes.size} shapes ${r.silentShapes.sorted()}")
+        assertTrue("more than the 26 resumes known: ${r.silentWrong}", r.silentWrong <= 26)
     }
 
     /**
@@ -729,15 +733,17 @@ class SampleIndexPropertyTest {
          * landed past what was read is not taken for a place in it; and the others, where the search without a look below
          * a weak anchor does not find the nearest checkpoint (before a silence, or in a map of steps).
          */
-        val PINNED = listOf(13688, 14991, 2833, 3232, 15280, 370, 1662, 2280, 10868, 12672, 13793, 19304, 21987, 24685, 16774, 25431, 46709, 8618)
+        val PINNED = listOf(13688, 14991, 2833, 3232, 15280, 370, 1662, 2280, 10868, 12672, 19304, 21987, 24685, 16774, 25431, 46709, 8618, 43400, 45950)
 
         /**
          * A copy appended at the index end, see D1: a resume landed on an unread copy near the end of the index and
          * appended its continuation, and a later landing on the copy agrees with those samples. No probe tells the two
          * apart (only a read from 0 does), so the extractor is left on the copy's sample. The rest of the 60000 are
-         * [PINNED] or in the exempt classes. Seeds from the sweep after steps 3 and 4 (the list is set again after step 7).
+         * [PINNED] or in the exempt classes. The soundness failures of the sweep of 1-60000 with the crossing confirmation:
+         * exactly these (the cross landing is on the same copy: 26098; or the copy runs on identically past the index end
+         * for more than a run: 39949, 57677).
          */
-        val KNOWN_UNSOUND = listOf(39198, 39949, 43400, 45950, 50371, 52736, 57677)
+        val KNOWN_UNSOUND = listOf(26098, 39198, 39949, 50371, 52736, 57677)
 
         /** Astrays of the session sim per shape (of 20 rounds, not the "back" shapes): 37 of 2400 at the time it was written (81 of 3000 shapes of 30 before). */
         const val SESSION_ASTRAY_RATE = 0.03
@@ -750,8 +756,8 @@ class SampleIndexPropertyTest {
 
         const val PROVISIONAL = "the nearest checkpoint is in what was appended after a checkpoint near the end of the index (provisional)"
 
-        /** Of the closeness checks asked, the count the search may fail because the nearest checkpoint is provisional, of 1500 shapes: 36 at the time it was written (step 5, before the crossing confirmation), plus 2. An absolute count, so that every unchecked append taken for provisional (6.5% of the asked) fails it. */
-        const val PROVISIONAL_CEILING = 38
+        /** Of the closeness checks asked, the count the search may fail because the nearest checkpoint is provisional, of 1500 shapes: 21 with the crossing confirmation (38 before it, with the 32-sample reach), plus 2. An absolute count, so that every unchecked append taken for provisional (6.5% of the asked) fails it. */
+        const val PROVISIONAL_CEILING = 23
 
         /** Resumes that left the extractor on an unread copy of the checkpoint, of 1500 shapes: 31 at the time it was written. */
         const val ALIASED_CEILING = 40

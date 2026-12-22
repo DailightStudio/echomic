@@ -1034,10 +1034,9 @@ class SampleIndexTest {
     }
 
     // Fixes 3, item 1. A forward seek far from the end of the index, 500 samples before it, and the decoder plays on from
-    // 1468 to 25000: that is not what follows a copy (no copy of 500 samples ends at the end of the index and is within
-    // the reach of provisional), and a seek back finds the checkpoints in what was played on. (All of it was provisional:
-    // every resume had made the samples after it no place until a read from the start, and each seek back was NOT_KNOWN,
-    // and the decoder redid it from 0.)
+    // 1468 to 25000: the samples played on are provisional (the root is 500 samples below the end of the index), and the first
+    // seek back makes the crossing confirmation from where the root's line of seek times says the original is, and the
+    // checkpoints are found in what was played on. (Without it every seek back was NOT_KNOWN, and the decoder redid it from 0.)
     @Test fun whatWasPlayedOnAfterAForwardSeekIsFoundAgain() {
         val n = 30_000
         val c = Cursor(n, linear(secondsOf(n), n))
@@ -1134,8 +1133,8 @@ class SampleIndexTest {
      * Fixes 3, item 1, as the review measured it (R4). The decoder is at the end of the index, the user goes back
      * about 10 s and plays a second, then skips past what was read; the decoder plays on 4000 samples, and seeks
      * back 200, 1000, 2500 and 3800 samples. A skip past what was read is not a copy that ends where the index does,
-     * so the samples played on after it are places: 7A (the target): 0 of 288 seeks back are NOT_KNOWN. HEAD's
-     * provisional mark stays on after such a skip: [SKIP_PAST_NOT_KNOWN_NOW].
+     * so the samples played on after it are places: 0 of 288 seeks back are NOT_KNOWN (the crossing confirmation
+     * confirms them; HEAD, whose provisional mark stayed on after such a skip: 72).
      */
     @Test fun skipPastAfterRewind() {
         val n = 30_000
@@ -1164,13 +1163,13 @@ class SampleIndexTest {
         println("skipPastAfterRewind: $notKnown of $total seeks back NOT_KNOWN, $wrong wrong place")
         assertEquals("seeks back", 288, total)
         assertEquals("a place that is not where the extractor is", 0, wrong)
-        assertTrue("$notKnown of $total NOT_KNOWN (HEAD: $SKIP_PAST_NOT_KNOWN_NOW, step 7 with 7A: 0)", notKnown <= SKIP_PAST_NOT_KNOWN_NOW)
+        assertEquals("seeks back that are NOT_KNOWN (HEAD: 72)", 0, notKnown)
     }
 
     /**
      * Fixes 3, item 1. Decoder at the end of the index (2000), then either a step back inside the ring, or a rewind
      * to 1500 and a skip to 2400, then play on to 25000. Seeks back to 24800, 24000, 22000, 15000 and 5000 are each
-     * found within 1 s (7A, both cases; a39d6d9 and HEAD find case 0). HEAD, case 1: [ARMING_NOT_KNOWN_NOW] of them are not.
+     * found within 1 s (both cases; a39d6d9 and HEAD find case 0; HEAD, case 1: 5 of them are not).
      */
     @Test fun armingThenRewind() {
         val n = 30_000
@@ -1200,14 +1199,14 @@ class SampleIndexTest {
         }
         println("armingThenRewind: NOT_KNOWN case 0 ${notKnown[0]}, case 1 ${notKnown[1]}")
         assertEquals("case 0", 0, notKnown[0])
-        assertTrue("case 1: ${notKnown[1]} NOT_KNOWN (HEAD: $ARMING_NOT_KNOWN_NOW, step 7 with 7A: 0)", notKnown[1] <= ARMING_NOT_KNOWN_NOW)
+        assertEquals("case 1 (HEAD: 5)", 0, notKnown[1])
     }
 
     /**
      * Fixes 3, residue. The provisional test's file (a copy of 1000..1100 at 3000..3100), the index end moved from 1100
      * to 1099, 1095 and 1090. The first seek lands on the copy, the decoder plays on, a second seek goes by what was
-     * played. Whatever it says must be where the extractor is: no WRONG PLACE (HEAD: [RESIDUE_WRONG_NOW] of 4; 7A:
-     * NOT_KNOWN for those, the root is no anchor while it is unconfirmed).
+     * played. Whatever it says must be where the extractor is: no WRONG PLACE (HEAD: 4 of 4; now NOT_KNOWN for
+     * those: the root is no anchor while it is unconfirmed).
      */
     @Test fun residue() {
         val provCopy = { i: Int -> music(if (i in 3000 until 3100) i - 2000 else i) }
@@ -1223,7 +1222,7 @@ class SampleIndexTest {
             println("residue end $end: second -> p ${placeOf(got)} on ${c.at}${if (isWrong) " WRONG PLACE" else ""}")
             if (isWrong) wrong++
         }
-        assertTrue("$wrong WRONG PLACE of 4 (HEAD: $RESIDUE_WRONG_NOW, step 7 with 7A: 0)", wrong <= RESIDUE_WRONG_NOW)
+        assertEquals("WRONG PLACE of 4 (HEAD: 4)", 0, wrong)
     }
 
     /** A map that lands the first seeks (each time asked for once) on [landings], and every later one on [rest]. */
@@ -1233,11 +1232,4 @@ class SampleIndexTest {
     }
 
     private fun sampleBytes(i: Int): ByteBuffer = ByteBuffer.allocate(4).putInt(0, i * -1640531527)
-
-    private companion object {
-        /** What HEAD does; step 7 (7A) sets each to 0. */
-        const val SKIP_PAST_NOT_KNOWN_NOW = 72
-        const val ARMING_NOT_KNOWN_NOW = 5
-        const val RESIDUE_WRONG_NOW = 4
-    }
 }

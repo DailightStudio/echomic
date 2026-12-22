@@ -64,16 +64,21 @@ internal interface SampleCursor {
  * A seek that is found to have landed on a copy (the extractor went [astray]) is remembered: its run, and the
  * [COPY_REACH] samples before it, are no strong anchor again until the index is cut back or the copy is in the index
  * (a run of it is there twice), so the redo from 0 that a caller does does not meet the same copy again ([copied]).
- * A checkpoint within [PROV_REACH] samples of the end of the index may be a copy of a stretch that ends where the
- * index does: the samples the extractor then appends are what follows the copy, not what follows the original. They
- * are provisional until a read from 0 has been over them, and no run in them is a strong anchor in the meantime. A
- * checkpoint further from the end is compared with what the index holds on the way to its end, and a copy that ends
- * before the index's end shows there ([astray]). What is left, a copy that goes on to the index's end from more
- * than [PROV_REACH] samples before it, is not covered: the bytes of the copy and the original are the same, and
- * nothing at the checkpoint tells them apart. (Taking every checkpoint for provisional costs every seek after a
- * resume its anchors.) A seek that is put on the right place and meets the provisional samples is astray too (the
- * index is what is wrong there): they are dropped, and the place is not remembered as a copy. The anchors are looked
- * at again when the index grows, but only for the runs that end in the new samples ([refresh]).
+ * Every sample a resumed extractor appends to the index is provisional until a read from 0 has been over it: the
+ * checkpoint may be a copy of a stretch that runs on to the end of the index, and then what the extractor appends is what
+ * follows the copy, not what follows the original. No run in the provisional samples is a strong anchor in the
+ * meantime. Probes alone cannot settle it: put the extractor on an unread copy of a stretch that runs to the end of the
+ * index, and every probe at a seek time above the start of the copy reads the same in the copy and in the original,
+ * however far below the end the copy starts. Only a read from 0, or a read of the original across the end of the index,
+ * proves the appended samples. So nothing inside this class makes it sound for every file and also lets ordinary seeks
+ * find checkpoints in the appended samples (a few unsound shapes in 60000 remain, pinned in the tests). The next
+ * [resume] that needs them makes a crossing confirmation ([cross]): one seek, aimed at the original a little before the
+ * first provisional sample, that reads on across it and compares the bytes with the index. A match confirms them; a
+ * mismatch or a landing that cannot be in the original drops them ([rejectRoot]). The anchor the appending resume was
+ * put on (the root) is not used while they are unconfirmed: it may be the copy. A seek that is put on the right place
+ * and meets the provisional samples is astray too (the index is what is wrong there): they are dropped, and the place
+ * is not remembered as a copy. The anchors are looked at again when the index grows, but only for the runs that end in
+ * the new samples ([refresh]).
  *
  * Belongs to one open decoder (so to the loaded source). [cap] bounds the memory: 12 bytes a sample. [lead]:
  * samples of the file the decoder had fed before the index was there; they are not in it.
@@ -112,7 +117,8 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     // The samples from here on were added after a checkpoint, not in order from the start: they may be what followed
     // another place with the same bytes. No strong anchor leans on them until a read from the start has been over them.
     private var provFrom = INF
-    private var provArmed = false  // the last [resume] put the extractor within [PROV_REACH] samples of the end of the index
+    private var rootT = -1L  // the seek time and index sample of the checkpoint the first provisional sample was appended from
+    private var rootP = -1
     // The last [scan]: runs that match (all of them, and those within the bounds), the first, the first and last within.
     private var sCount = 0
     private var sFirst = -1
@@ -173,6 +179,8 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                     size = provFrom
                     aN = 0
                     provFrom = INF
+                    rootT = -1
+                    rootP = -1
                     if (softSize > size) softSize = size
                 }
                 next = -1
@@ -186,9 +194,15 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             aN = 0
             xN = 0
             provFrom = INF
+            rootT = -1
+            rootP = -1
             if (softSize > size) softSize = size
         } else if (checked && next >= provFrom) {
             provFrom = if (next + 1 >= size) INF else next + 1  // a read from the start has been over it
+            if (provFrom == INF) {
+                rootT = -1
+                rootP = -1
+            }
         }
         if (next == size) {
             if (size >= cap) {  // past the cap: no longer followed
@@ -202,7 +216,11 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             }
             hashes[size] = hash
             times[size] = t
-            if (provArmed && !checked && provFrom == INF) provFrom = size
+            if (!checked && provFrom == INF) {
+                provFrom = size
+                rootT = usedT
+                rootP = usedP
+            }
             size++
         }
         next++
@@ -237,6 +255,14 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         if (low <= 0 || (forward && low < fromUs)) return NOT_KNOWN
         refresh()
         val meter = Meter()
+        crossUsed = 0
+        if (provFrom < size && provFrom <= g + RUN) {
+            try {
+                cross(CountingCursor(probe, meter), meter)
+            } catch (e: Exception) {
+                return NOT_KNOWN
+            }
+        }
         var pick = best(g, fromUs)
         if (pick < 0 || times[g] - times[aLo[pick]] > GOOD_US) {
             val agreed = try {
@@ -255,7 +281,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         // The decoder's extractor, to the same place, and on the same sample of the run the probe read.
         next = -1
         astray = false
-        provArmed = false
         val m = CountingCursor(main, meter)
         m.seekTo(aT[pick])
         repeat(aSkip[pick].toInt()) {
@@ -273,10 +298,93 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         baseFrame = frameOf(times[p], rate)
         baseExt = t
         checked = false
-        provArmed = size - p <= PROV_REACH
         usedT = aT[pick]
         usedP = p
         return minOf(frameOf(times[p], rate) + warmFrames(rate), frame)
+    }
+
+    private var crossUsed = 0  // 1 when [cross] made a seek, for [search] to count
+
+    /**
+     * The crossing confirmation (see the class doc). Seeks the probe to where the original should be a little before
+     * [provFrom] (interpolated between the strong anchor below the root and the root), and reads across the first
+     * provisional sample. A read that proves nothing changes nothing.
+     */
+    private fun cross(probe: SampleCursor, meter: Meter) {
+        if (rootT < 0 || rootP < 0) return
+        var lo = -1
+        for (i in 0 until aN) if (aStrong[i] && aT[i] < rootT && aLo[i] + RUN <= provFrom && aLo[i] < rootP) { lo = i; break }
+        val tL = if (lo >= 0) aT[lo] else 0L
+        val xL = if (lo >= 0) aLo[lo] else 0
+        val maxRead = (CURSOR_BUDGET / 2) / 3 - RUN - 2
+        val aim = maxOf(xL, provFrom - maxRead)
+        if (rootP <= xL) return
+        val tc = if (aim < rootP) tL + ((aim - xL).toDouble() / (rootP - xL) * (rootT - tL)).toLong()
+            else rootT + ((times[aim] - times[rootP]) * slope()).toLong()  // the root is nearer the end than the reach of the read
+        if (tc <= tL && lo >= 0) return
+        probe.seekTo(tc)
+        crossUsed = 1
+        val h = IntArray(RUN + 1)
+        var n = 0
+        while (n < RUN + 1 && probe.timeUs() >= 0) {
+            h[n++] = probe.hash()
+            probe.advance()
+        }
+        if (n < RUN + 1) return
+        var c = -1
+        var s = 0
+        for (k in 0..1) {
+            val q = strongAt(h, k)
+            if (q >= 0) {
+                c = q
+                s = k
+                break
+            }
+        }
+        if (c < 0) {
+            // A run that is nowhere in the index (and not in the lead) is no place the root could have been a copy of.
+            var any = false
+            for (k in 0..1) {
+                scan(h, k, 0, -1)
+                if (sCount > 0) any = true
+            }
+            if (!any && !inLead(h, n)) rejectRoot()
+            return
+        }
+        if (aim < rootP && c > rootP + 1) {
+            rejectRoot()
+            return
+        }
+        var i = c + (n - s)
+        val end = minOf(size, provFrom + RUN)
+        while (i < end) {
+            if (meter.calls + 3 > CURSOR_BUDGET / 2 + 40) return
+            if (probe.timeUs() < 0) {
+                if (i >= provFrom) rejectRoot()
+                return
+            }
+            if (probe.hash() != hashes[i]) {
+                if (i >= provFrom) rejectRoot()
+                return
+            }
+            probe.advance()
+            i++
+        }
+        provFrom = INF
+        rootT = -1
+        rootP = -1
+    }
+
+    /** The samples from [provFrom] on were appended from a copy: they go, with the anchors, and the copy is remembered. */
+    private fun rejectRoot() {
+        copied(minOf(rootP, maxOf(0, provFrom - COPY_REACH)), provFrom - RUN)
+        size = provFrom
+        aN = 0
+        if (softSize > size) softSize = size
+        if (next > size) next = -1
+        provFrom = INF
+        rootT = -1
+        rootP = -1
     }
 
     /** The strong anchor to use: the last sample that is a checkpoint for [g] and [fromUs]; -1 when there is none. */
@@ -284,6 +392,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         var b = -1
         for (i in 0 until aN) {
             if (!aStrong[i] || aLo[i] > g) continue
+            if (provFrom < size && rootT >= 0 && aT[i] == rootT) continue  // the root of what is not confirmed may be a copy
             val x = times[aLo[i]]
             if (times[g] - x > DROP_MAX_US || x < fromUs) continue
             if (b < 0 || x > times[aLo[b]]) b = i
@@ -392,7 +501,8 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         var uN = 0
         val h = IntArray(RUN + 1)
         val xAim = times[g] - GOOD_US / 2
-        var probes = 0
+        var probes = crossUsed  // the seek of the crossing confirmation is one of them
+        crossUsed = 0
         var lastT = -1L
         var lastR = R_OK
         var tALast = 0L
@@ -846,9 +956,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
 
         /** How far before the end of an unread copy a run may be taken for it: copies are not long (a repeated bar). */
         private const val COPY_REACH = 600
-
-        /** A checkpoint this near the end of the index may be a copy that ends where the index does: what is appended is provisional. */
-        private const val PROV_REACH = 32
 
         /** Stretches of runs known to be in the file twice that are kept; the oldest goes first. */
         private const val COPIES = 16
