@@ -1,0 +1,501 @@
+import 'dart:async';
+
+import 'package:echomic/ads.dart';
+import 'package:echomic/home_screen.dart';
+import 'package:echomic/main.dart';
+import 'package:echomic/mr.dart';
+import 'package:echomic/premium.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:google_mobile_ads/google_mobile_ads.dart';
+import 'package:google_mobile_ads/src/ad_instance_manager.dart';
+import 'package:google_mobile_ads/src/ump/user_messaging_codec.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+const _audio = MethodChannel('com.dailightstudio.echomic/audio');
+const _events = EventChannel('com.dailightstudio.echomic/events');
+const _peaks = MethodChannel('com.dailightstudio.echomic/peaks');
+const _import = MethodChannel('com.dailightstudio.echomic/mr_import');
+const _importEvents =
+    EventChannel('com.dailightstudio.echomic/mr_import_events');
+const _permissions = MethodChannel('flutter.baseflow.com/permissions/methods');
+const _wakelock =
+    'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle';
+
+const _players = [
+  MethodChannel('xyz.luan/audioplayers'),
+  MethodChannel('xyz.luan/audioplayers.global'),
+];
+const _playerEvents = EventChannel('xyz.luan/audioplayers.global/events');
+
+const _deck = Key('controlDeck');
+const _pill = Key('micLivePill');
+
+/// Regression tests for `.agent_handoff/ui_fixes_109_round20.md` (the
+/// reviewer's attack tests of round 19: A1, A2, A3, A5 failed at b2d2738).
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  MockStreamHandlerEventSink? sink;
+  var route = <String, Object?>{};
+  final adCalls = <String>[];
+  var mono = Duration.zero;
+  // Holds back the ad SDK, and with it the banner slot, until completed.
+  Completer<void>? adsGate;
+  // Holds back the engine's answer to Start until completed.
+  Completer<void>? startGate;
+  final audioCalls = <String>[];
+  Future<void> Function()? onStop;
+  // What was announced to the screen reader (SemanticsService).
+  final said = <String>[];
+
+  final ump = MethodChannel('plugins.flutter.io/google_mobile_ads/ump',
+      StandardMethodCodec(UserMessagingCodec()));
+  final ads = MethodChannel('plugins.flutter.io/google_mobile_ads',
+      StandardMethodCodec(AdMessageCodec()));
+
+  setUp(() {
+    Ads.resetForTesting();
+    route = {};
+    adCalls.clear();
+    mono = Duration.zero;
+    adsGate = null;
+    startGate = null;
+    audioCalls.clear();
+    onStop = null;
+    said.clear();
+    recordClock = () => mono;
+    SharedPreferences.setMockInitialValues({'guideShown': true});
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_audio, (call) async {
+      audioCalls.add(call.method);
+      switch (call.method) {
+        case 'stop':
+          await onStop?.call();
+          return null;
+        case 'routeInfo':
+          return route;
+        case 'start':
+          await startGate?.future;
+          return true;
+        case 'startRecording':
+        case 'mrSupported':
+        case 'mrPlay':
+        case 'mrUnload':
+          return true;
+        case 'mrLoad':
+          return {'durationMs': 90000};
+        case 'mrState':
+          return {'state': 0, 'positionMs': 0, 'durationMs': 0};
+      }
+      return null;
+    });
+    messenger.setMockMethodCallHandler(
+        _import, (call) async => call.method == 'list' ? <Object?>[] : null);
+    messenger.setMockMethodCallHandler(
+        _peaks, (call) async => {'error': 'unreadable'});
+    messenger.setMockMethodCallHandler(_permissions, (call) async {
+      if (call.method == 'requestPermissions') {
+        return {for (final id in call.arguments as List) id: 1};
+      }
+      return null;
+    });
+    messenger.setMockMessageHandler(_wakelock,
+        (_) async => const StandardMessageCodec().encodeMessage(<Object?>[]));
+    messenger.setMockDecodedMessageHandler<dynamic>(
+        SystemChannels.accessibility, (message) async {
+      final m = message as Map;
+      if (m['type'] == 'announce') {
+        said.add((m['data'] as Map)['message'] as String);
+      }
+      return null;
+    });
+    messenger.setMockStreamHandler(_events,
+        MockStreamHandler.inline(onListen: (args, events) {
+      sink = events;
+    }));
+    messenger.setMockStreamHandler(
+        _importEvents, MockStreamHandler.inline(onListen: (args, events) {}));
+    // The recordings list owns an audioplayers player.
+    for (final c in _players) {
+      messenger.setMockMethodCallHandler(c, (_) async => null);
+    }
+    messenger.setMockStreamHandler(
+        _playerEvents, MockStreamHandler.inline(onListen: (_, __) {}));
+    // A real banner slot: consent allows ads and the plugin sizes the banner
+    // (112 dp large anchored on a tall screen, 50 dp otherwise).
+    messenger.setMockMethodCallHandler(ump, (call) async {
+      return call.method == 'ConsentInformation#canRequestAds' ? true : null;
+    });
+    messenger.setMockMethodCallHandler(ads, (call) async {
+      adCalls.add(call.method);
+      switch (call.method) {
+        case 'MobileAds#initialize':
+          await adsGate?.future;
+          return InitializationStatus({});
+        case 'AdSize#getLargeAnchoredAdaptiveBannerAdSize':
+          return 112;
+        case 'AdSize#getAnchoredAdaptiveBannerAdSize':
+          return 50;
+        default:
+          return null;
+      }
+    });
+  });
+
+  tearDown(() {
+    final watch = Stopwatch()..start();
+    recordClock = () => watch.elapsed;
+    MrController.available = false;
+    Premium.reset();
+    Ads.removed.value = false;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    for (final channel in [_audio, _import, _peaks, _permissions, ump, ads]) {
+      messenger.setMockMethodCallHandler(channel, null);
+    }
+    messenger.setMockMessageHandler(_wakelock, null);
+    messenger.setMockDecodedMessageHandler<dynamic>(
+        SystemChannels.accessibility, null);
+    messenger.setMockStreamHandler(_events, null);
+    messenger.setMockStreamHandler(_importEvents, null);
+    for (final c in _players) {
+      messenger.setMockMethodCallHandler(c, null);
+    }
+    messenger.setMockStreamHandler(_playerEvents, null);
+  });
+
+  /// A window: logical [size], text scale, and system bars (status, nav).
+  void window(WidgetTester tester, Size size, double textScale,
+      {double top = 24, double bottom = 48}) {
+    tester.view.physicalSize = size;
+    tester.view.devicePixelRatio = 1;
+    tester.view.padding = FakeViewPadding(top: top, bottom: bottom);
+    tester.view.viewPadding = FakeViewPadding(top: top, bottom: bottom);
+    tester.platformDispatcher.textScaleFactorTestValue = textScale;
+    addTearDown(tester.view.reset);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+  }
+
+  Future<void> settle(WidgetTester tester) async {
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pump();
+  }
+
+  Future<void> emit(WidgetTester tester, Map<String, Object?> e) async {
+    sink!.success(e);
+    await settle(tester);
+  }
+
+  /// A take that ends. No card is expected: in the background there are no
+  /// frames to draw it.
+  Future<void> endTake(WidgetTester tester, {String reason = 'user'}) async {
+    await emit(tester, {'type': 'record', 'recording': true});
+    await emit(tester, {
+      'type': 'record',
+      'recording': false,
+      'reason': reason,
+      'path': '/tmp/a.wav',
+      'durationMs': 83000
+    });
+  }
+
+  Future<void> saveTake(WidgetTester tester, {String reason = 'user'}) async {
+    await endTake(tester, reason: reason);
+    expect(find.byKey(const Key('savedCard')), findsOneWidget);
+  }
+
+  Finder inDeck(Finder what) =>
+      find.descendant(of: find.byKey(_deck), matching: what);
+
+  Future<void> frames(WidgetTester tester) async {
+    for (var i = 0; i < 20; i++) {
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+  }
+
+  double adSlot(WidgetTester tester) =>
+      tester.getSize(find.byType(AdBanner)).height;
+
+  /// The home screen, idle, with the ad slot sized (not while [adsGate] is
+  /// closed).
+  Future<void> pumpHome(WidgetTester tester) async {
+    await tester.pumpWidget(const EchomicApp());
+    await tester.pump(const Duration(milliseconds: 50));
+    await frames(tester);
+    if (adsGate == null) {
+      expect(adSlot(tester), greaterThan(0), reason: 'the ad slot is present');
+    } else {
+      expect(adSlot(tester), 0);
+    }
+  }
+
+  Future<void> start(WidgetTester tester) async {
+    await emit(tester, {'type': 'state', 'running': true});
+    await tester.pump(const Duration(milliseconds: 800));
+    expect(find.byKey(_pill), findsOneWidget);
+  }
+
+  List<Object> caught(WidgetTester tester) {
+    final all = <Object>[];
+    Object? e;
+    while ((e = tester.takeException()) != null) {
+      all.add(e!);
+    }
+    return all;
+  }
+
+  double textScale(WidgetTester tester, Finder of) =>
+      MediaQuery.textScalerOf(tester.element(of)).scale(100) / 100;
+
+  Finder deckIcon(IconData a, IconData b) => inDeck(
+      find.byWidgetPredicate((w) => w is Icon && (w.icon == a || w.icon == b)));
+  Finder startStop() => deckIcon(Icons.play_arrow_rounded, Icons.stop_rounded);
+
+  const card = Key('savedCard');
+
+  /// The frames a notice takes to come: the card is laid out, the frame is
+  /// done, and the row is given to the notice in the next one.
+  Future<void> shown(WidgetTester tester) async {
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 300));
+  }
+
+  String captions(WidgetTester tester) {
+    final name = inDeck(find.text('끝내기'));
+    final any = name.evaluate().isNotEmpty ? name : inDeck(find.text('시작'));
+    if (any.evaluate().isEmpty) return 'none';
+    final subs = inDeck(find.text('누르는 동안')).evaluate().isNotEmpty;
+    return '${subs ? 'both' : 'names'} at ${textScale(tester, any)}x';
+  }
+
+  /// The deck's Record circle.
+  Finder recordIcon() =>
+      deckIcon(Icons.fiber_manual_record, Icons.check_rounded);
+
+  Offset recordAt(WidgetTester tester) => tester.getCenter(recordIcon());
+
+  Offset stopAt(WidgetTester tester) => tester.getCenter(startStop());
+
+  /// The captions of a window with no take, from round 13 (4e50180).
+  String reference(double scale, int h) {
+    final steps = scale == 1.0
+        ? const [(300, 'none'), (336, 'names at 1.0x'), (348, 'both at 1.0x')]
+        : const [
+            (300, 'none'),
+            (342, 'names at 1.0x'),
+            (354, 'both at 1.0x'),
+            (384, 'both at 1.3x'),
+          ];
+    return steps.lastWhere((s) => s.$1 <= h).$2;
+  }
+
+  /// The deck's two buttons, as they are now.
+  (Offset, Offset) buttons(WidgetTester tester) =>
+      (recordAt(tester), stopAt(tester));
+
+  Map<String, Object?> blipEnd([String path = '/tmp/x.m4a', int ms = 0]) => {
+        'type': 'record',
+        'recording': false,
+        'reason': 'error',
+        'path': path,
+        'durationMs': ms
+      };
+
+  /// A cut take with its card, then Record: the hold with no card, a take
+  /// recording, in a session.
+  Future<void> holdAndRecording(WidgetTester tester) async {
+    await start(tester);
+    await saveTake(tester, reason: kMrFreeCapReason);
+    await shown(tester);
+    await emit(tester, {'type': 'record', 'recording': true});
+    await shown(tester);
+    expect(find.byKey(card), findsNothing);
+  }
+
+  // A1: a non-tap lapse (trial timer) hides the lost bar INSIDE a Stop tap's
+  // window: filtered, not owed -> the hold leaks.
+  testWidgets('A1 non-tap lapse inside a Stop window', (tester) async {
+    final t0 = DateTime(2026, 12, 21, 12);
+    var clock = t0;
+    Premium.now = () => clock;
+    SharedPreferences.setMockInitialValues(
+        {'guideShown': true, 'echoTone': 0.5});
+    await Premium.grantTrial(Premium.trialLength);
+    window(tester, const Size(360, 350), 1.0);
+    await pumpHome(tester);
+    await holdAndRecording(tester);
+    await tester.tap(recordIcon());
+    await tester.pump();
+    await emit(tester, blipEnd('/tmp/c.wav', 300));
+    await shown(tester);
+    expect(captions(tester), isNot(reference(1.0, 350)), reason: 'held');
+    await tester.tap(startStop()); // session Stop, trial still on
+    await settle(tester);
+    await tester.pump(const Duration(milliseconds: 100)); // inside window
+    expect(find.text(recordingLostMessage('error')), findsOneWidget);
+    clock = t0.add(const Duration(minutes: 16));
+    Premium.refresh(); // the trial runs out by its timer: no tap
+    await settle(tester);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text(recordingLostMessage('error')), findsNothing);
+    for (var i = 0; i < 30; i++) {
+      await settle(tester);
+      await tester.pump(const Duration(seconds: 1));
+    }
+    await shown(tester);
+    // ignore: avoid_print
+    print('A1 captions=${captions(tester)} snack=${find.descendant(of: find.byType(SnackBar), matching: find.byType(Text)).evaluate().map((e) => (e.widget as Text).data).toList()}');
+    // The user swipes the lapse notice away: nothing is left on screen.
+    tester.state<ScaffoldMessengerState>(find.byType(ScaffoldMessenger))
+        .hideCurrentSnackBar(reason: SnackBarClosedReason.swipe);
+    for (var i = 0; i < 20; i++) {
+      await settle(tester);
+      await tester.pump(const Duration(seconds: 1));
+    }
+    await shown(tester);
+    // ignore: avoid_print
+    print('A1b captions=${captions(tester)} snack=${find.byType(SnackBar).evaluate().length}');
+    expect(captions(tester), reference(1.0, 350),
+        reason: 'hold leaked: nothing on screen explains it');
+    caught(tester);
+    Premium.reset();
+    Premium.now = DateTime.now;
+  });
+
+  // A2: session stopped, lost bar up. A finger rests on the (disabled) Record
+  // as the bar times out: owed. Lifting it (a tap of Record) releases at once.
+  testWidgets('A2 lift from disabled Record moves the buttons at once',
+      (tester) async {
+    window(tester, const Size(360, 350), 1.0);
+    await pumpHome(tester);
+    await holdAndRecording(tester);
+    await tester.tap(startStop()); // session Stop; take end comes after
+    await settle(tester);
+    await emit(tester, blipEnd('/tmp/c.wav', 300));
+    await shown(tester);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text(recordingLostMessage('error')), findsOneWidget);
+    expect(captions(tester), isNot(reference(1.0, 350)), reason: 'held');
+    final at = buttons(tester);
+    final finger = await tester.startGesture(recordAt(tester));
+    await tester.pump(const Duration(seconds: 5)); // bar times out under it
+    await shown(tester);
+    expect(find.text(recordingLostMessage('error')), findsNothing);
+    expect(buttons(tester), at, reason: 'held under the finger');
+    await finger.up(); // a tap on Record (disabled)
+    await tester.pump();
+    await tester.pump();
+    final after = buttons(tester);
+    // ignore: avoid_print
+    print('A2 before=$at after=$after captions=${captions(tester)}');
+    expect(after, at, reason: 'Record moved on a tap of itself');
+    await tester.pump(const Duration(seconds: 12));
+    caught(tester);
+  });
+
+  // A3: owed (lost bar timed out under a Record stop's pending flag), then
+  // the Record stop's own late end (blip, inside the 4 s bound) arrives:
+  // the owed release is settled at that end -> buttons move at the tap's end.
+  testWidgets('A3 owed release settled at a tap-owned late end', (tester) async {
+    window(tester, const Size(360, 350), 1.0);
+    await pumpHome(tester);
+    await holdAndRecording(tester);
+    await tester.tap(recordIcon()); // stop take 1
+    await tester.pump();
+    await emit(tester, blipEnd('/tmp/c.wav', 300)); // lost bar A
+    await shown(tester);
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.tap(recordIcon()); // start take 2
+    await tester.pump();
+    await emit(tester, {'type': 'record', 'recording': true});
+    await tester.pump(const Duration(seconds: 2)); // ~3.4s into bar A
+    final at = buttons(tester);
+    await tester.tap(recordIcon()); // stop take 2: end comes late
+    await settle(tester);
+    for (var i = 0; i < 25; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    } // bar A times out under _userStopPending, window over
+    expect(find.text(recordingLostMessage('error')), findsNothing);
+    expect(buttons(tester), at, reason: 'still held before the end');
+    await emit(tester, blipEnd('/tmp/d.wav', 300)); // the tap's own end, ~2.5 s
+    await shown(tester);
+    final after = buttons(tester);
+    // ignore: avoid_print
+    print('A3 before=$at after=$after');
+    expect(after, at, reason: 'moved at the Record stop tap\'s own end');
+    await tester.pump(const Duration(seconds: 12));
+    caught(tester);
+  });
+
+  // A4: P with a real tap (up) on an enabled Record: the pointer-up settle must
+  // not beat the tap's _markTap.
+  testWidgets('A4 lift is a Record tap: nothing moves at the lift',
+      (tester) async {
+    window(tester, const Size(360, 350), 1.0);
+    await pumpHome(tester);
+    await holdAndRecording(tester);
+    await tester.tap(recordIcon());
+    await tester.pump();
+    await emit(tester, blipEnd('/tmp/c.wav', 300));
+    await shown(tester);
+    final at = buttons(tester);
+    final finger = await tester.startGesture(recordAt(tester));
+    await tester.pump(const Duration(seconds: 6));
+    await shown(tester);
+    expect(buttons(tester), at);
+    await finger.up();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    // ignore: avoid_print
+    print('A4 lift: ${buttons(tester)} vs $at');
+    expect(buttons(tester), at, reason: 'moved at the lift of a Record tap');
+    await emit(tester, {'type': 'record', 'recording': true});
+    await tester.pump(const Duration(seconds: 1));
+    // ignore: avoid_print
+    print('A4 1s later: ${buttons(tester)} captions=${captions(tester)}');
+    await tester.pump(const Duration(seconds: 12));
+    caught(tester);
+  });
+
+  // A5: the Stop tap's own lapse notice replaces the lost bar (filtered as the
+  // tap's). The lapse notice is then swiped away: nothing left on screen.
+  testWidgets('A5 tap-owned lapse replaces lost bar, then swiped', (tester) async {
+    final t0 = DateTime(2026, 12, 21, 12);
+    var clock = t0;
+    Premium.now = () => clock;
+    SharedPreferences.setMockInitialValues(
+        {'guideShown': true, 'echoTone': 0.5});
+    await Premium.grantTrial(Premium.trialLength);
+    window(tester, const Size(360, 350), 1.0);
+    await pumpHome(tester);
+    await holdAndRecording(tester);
+    await tester.tap(recordIcon());
+    await tester.pump();
+    await emit(tester, blipEnd('/tmp/c.wav', 300));
+    await shown(tester);
+    clock = t0.add(const Duration(minutes: 16)); // expired, not yet noticed
+    await tester.tap(startStop()); // the Stop tap finds the lapse
+    await settle(tester);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text(recordingLostMessage('error')), findsNothing);
+    expect(find.text('체험이 끝나 기본 스타일로 돌아왔어요'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 2));
+    tester.state<ScaffoldMessengerState>(find.byType(ScaffoldMessenger))
+        .hideCurrentSnackBar(reason: SnackBarClosedReason.swipe);
+    for (var i = 0; i < 20; i++) {
+      await settle(tester);
+      await tester.pump(const Duration(seconds: 1));
+    }
+    await shown(tester);
+    // ignore: avoid_print
+    print('A5 captions=${captions(tester)} snack=${find.byType(SnackBar).evaluate().length}');
+    expect(captions(tester), reference(1.0, 350),
+        reason: 'hold leaked: nothing on screen explains it');
+    caught(tester);
+    Premium.reset();
+    Premium.now = DateTime.now;
+  });
+}

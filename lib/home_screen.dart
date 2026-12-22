@@ -156,6 +156,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Timer? _stopEndTimer;
   // The snackbar that tells a take was lost: its closing ends the hold it explained.
   ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _lostBar;
+  // The last notice that replaced another (a lapsed trial's, a re-offer's, the
+  // MR's): what a lost-take notice hidden inside a tap's window waits for.
+  ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _notice;
+  // The notice a release waits for ([_notice] when a lost-take notice was
+  // hidden inside a tap's window): until it is gone the release is owed.
+  ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _noticeWait;
   // The take started entitled (an owner, or a trial running): it is never cut by the free cap, even if the
   // trial ends during it. A purchase during the take lifts the cap too (Premium.entitled is checked live).
   bool _takeEntitled = false;
@@ -242,9 +248,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
     _mr.onMessage = (m) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text(m)));
+      _notice = (ScaffoldMessenger.of(context)..hideCurrentSnackBar())
+          .showSnackBar(SnackBar(content: Text(m)));
     };
     _mrInit =
         _mr.init().catchError((Object e) => debugPrint('mr init failed: $e'));
@@ -326,13 +331,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               if (saved != null) {
                 _saved = saved;
                 _releaseOwed = false; // the card keeps the hold now
+                _noticeWait = null;
               }
               // No card to explain the hold, and no tap to move under:
               // a take lost on its own (a write error) gives them back.
               if (ended && !byTap) _releaseStaleHold();
             });
-            // The tap's own take end came after its window: what waited for it.
-            _settleOwedRelease();
+            // What waited for a moment that is no tap: not the tap's own take
+            // end (a tap's moment too); a debt left then is settled by the
+            // next moment that is none ([_settleOwedRelease] callers).
+            if (!byTap) _settleOwedRelease();
             _announceCut(saved);
           } else if (type == 'route') {
             _routeEvents++;
@@ -476,16 +484,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void _onLapsed() {
     _savePrefs();
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(
-        content: const Text('체험이 끝나 기본 스타일로 돌아왔어요'),
-        duration: const Duration(seconds: 6),
-        action: SnackBarAction(
-          label: '프리미엄',
-          onPressed: () => showPremiumSheet(context, feature: 'trial_end'),
-        ),
-      ));
+    _notice = (ScaffoldMessenger.of(context)..hideCurrentSnackBar())
+        .showSnackBar(SnackBar(
+      content: const Text('체험이 끝나 기본 스타일로 돌아왔어요'),
+      duration: const Duration(seconds: 6),
+      action: SnackBarAction(
+        label: '프리미엄',
+        onPressed: () => showPremiumSheet(context, feature: 'trial_end'),
+      ),
+    ));
   }
 
   // The Premium sheet was closed mid-song without a trial: the session is over, offer the ad once more.
@@ -494,16 +501,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       return; // another session started: the offer waits for its end
     final again = takeTrialReoffer();
     if (!again || lapsed || !mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(
-        content: const Text('노래가 끝났어요. 광고를 보면 15분 동안 프리미엄을 써 볼 수 있어요'),
-        duration: const Duration(seconds: 8),
-        action: SnackBarAction(
-          label: '광고 보고 15분',
-          onPressed: () => showPremiumSheet(context, feature: 'trial_reoffer'),
-        ),
-      ));
+    _notice = (ScaffoldMessenger.of(context)..hideCurrentSnackBar())
+        .showSnackBar(SnackBar(
+      content: const Text('노래가 끝났어요. 광고를 보면 15분 동안 프리미엄을 써 볼 수 있어요'),
+      duration: const Duration(seconds: 8),
+      action: SnackBarAction(
+        label: '광고 보고 15분',
+        onPressed: () => showPremiumSheet(context, feature: 'trial_reoffer'),
+      ),
+    ));
   }
 
   // iOS status-bar tap. The Scaffold sends the primary scroll view (the
@@ -1044,9 +1050,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void _releaseStaleHold() {
     if (_saved != null) {
       _releaseOwed = false;
+      _noticeWait = null;
       return;
     }
-    if (_busy ||
+    if (_noticeWait != null ||
+        _busy ||
         _userStopPending ||
         _sessionStopPending ||
         _tapSettling ||
@@ -1102,9 +1110,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     // the reason to keep it.
     // However it went (ran out, dismissed, replaced by a lapsed trial's or a
     // re-offer's notice), it releases, and a release a tap's window refuses is
-    // owed ([_releaseStaleHold]). Except a notice hidden or replaced inside a
-    // tap's window: that is the tap's own snackbar, not a moment of its own,
-    // and nothing may move under the next tap on account of it.
+    // owed ([_releaseStaleHold]). A notice hidden or replaced inside a tap's
+    // window is the tap's own snackbar, not a moment of its own: nothing moves
+    // under the tap on account of it, but the release is never dropped: it is
+    // owed, and asked again when the notice that took its place is gone (the
+    // buttons do not move a moment after the tap for it), or at the window's
+    // end when none did.
     bar.closed.then((reason) {
       if (_lostBar != bar) return;
       _lostBar = null;
@@ -1112,6 +1123,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (_tapSettling &&
           (reason == SnackBarClosedReason.hide ||
               reason == SnackBarClosedReason.remove)) {
+        _releaseOwed = true;
+        final next = _notice;
+        if (next != null) {
+          _noticeWait = next;
+          next.closed.then((_) {
+            if (_noticeWait == next) _noticeWait = null;
+            _settleOwedRelease();
+          });
+        }
         return;
       }
       setState(_releaseStaleHold);
@@ -1990,6 +2010,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                   tuneLatched: _tuneLatched,
                                   onToggle: _toggle,
                                   onRecord: _toggleRecording,
+                                  onTakeLift: _markTap,
                                   onTunePressed: (down) =>
                                       _setTune(pressed: down),
                                   onTuneLatchChanged: (on) =>
@@ -2728,6 +2749,7 @@ class _ControlDeck extends StatelessWidget {
     required this.tuneLatched,
     required this.onToggle,
     required this.onRecord,
+    required this.onTakeLift,
     required this.onTunePressed,
     required this.onTuneLatchChanged,
   });
@@ -2753,6 +2775,9 @@ class _ControlDeck extends StatelessWidget {
   final bool tuneLatched;
   final VoidCallback onToggle;
   final VoidCallback onRecord;
+  // A finger lifted off Record or Start/Stop, whether the button is enabled
+  // (so its onPressed runs) or not: a tap of the take buttons either way.
+  final VoidCallback onTakeLift;
   final ValueChanged<bool> onTunePressed;
   final ValueChanged<bool> onTuneLatchChanged;
 
@@ -2940,15 +2965,25 @@ class _ControlDeck extends StatelessWidget {
                 Row(
                   children: [
                     for (final control in [
-                      _RecordButton(
-                        enabled: running,
-                        recording: recording,
-                        seconds: recSeconds,
-                        freeCapped: freeCapped,
-                        onPressed: onRecord,
+                      Listener(
+                        behavior: HitTestBehavior.translucent,
+                        onPointerUp: (_) => onTakeLift(),
+                        child: _RecordButton(
+                          enabled: running,
+                          recording: recording,
+                          seconds: recSeconds,
+                          freeCapped: freeCapped,
+                          onPressed: onRecord,
+                        ),
                       ),
-                      _StartButton(
-                          running: running, busy: busy, onPressed: onToggle),
+                      Listener(
+                        behavior: HitTestBehavior.translucent,
+                        onPointerUp: (_) => onTakeLift(),
+                        child: _StartButton(
+                            running: running,
+                            busy: busy,
+                            onPressed: onToggle),
+                      ),
                       _TunePad(
                         enabled: running,
                         active: tuneOn,

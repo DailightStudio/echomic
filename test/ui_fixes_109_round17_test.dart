@@ -48,6 +48,8 @@ void main() {
   Completer<void>? startGate;
   final audioCalls = <String>[];
   var shares = 0;
+  // The platform refuses the share: its notice comes (round 20).
+  var shareFails = false;
   Future<void> Function()? onStop;
   // What was announced to the screen reader (SemanticsService).
   final said = <String>[];
@@ -66,6 +68,7 @@ void main() {
     startGate = null;
     audioCalls.clear();
     shares = 0;
+    shareFails = false;
     onStop = null;
     said.clear();
     recordClock = () => mono;
@@ -106,7 +109,10 @@ void main() {
       return null;
     });
     messenger.setMockMethodCallHandler(_share, (call) async {
-      if (call.method == 'share') shares++;
+      if (call.method == 'share') {
+        shares++;
+        if (shareFails) throw PlatformException(code: 'share_failed');
+      }
       return null;
     });
     messenger.setMockMessageHandler(_wakelock,
@@ -535,10 +541,17 @@ void main() {
 
   // The sweep of round 16, with every Stop and Start a tap of the real button
   // and the end of a take that Stop ends sent after the stop has replied.
-  for (final second in ['user', 'cut', 'blip']) {
+  // The last one with a share the platform refuses: its notice is waited for.
+  for (final (second, failing) in [
+    ('user', false),
+    ('cut', false),
+    ('blip', false),
+    ('blip', true),
+  ]) {
     testWidgets(
-        'sweep (taps): the take buttons never move, second take $second',
-        (tester) async {
+        'sweep (taps): the take buttons never move, second take $second'
+        '${failing ? ', share fails' : ''}', (tester) async {
+      shareFails = failing;
       final moves = <String>[];
       var most = 0.0;
       var rows = 0;
@@ -567,6 +580,22 @@ void main() {
               if (d != 0) moves.add('${w}x$h@$scale $what: $d');
             }
 
+            /// Notices queue (a failed share has one): wait them all out, and
+            /// any route (the list) that is still on its way off.
+            Future<void> noSnackBar() async {
+              for (var i = 0; i < 20; i++) {
+                await tester.pump(const Duration(seconds: 2));
+                await frames(tester);
+                if (find.byType(SnackBar).evaluate().isEmpty &&
+                    !tester
+                        .state<NavigatorState>(find.byType(Navigator).first)
+                        .canPop()) {
+                  return;
+                }
+              }
+              fail('notices never went');
+            }
+
             Future<void> shareAndList(String after) async {
               if (find.byKey(card).evaluate().isEmpty) return;
               final d = await moved(tester, () async {
@@ -584,6 +613,17 @@ void main() {
                   expect(shares, before + 1,
                       reason: 'the share reached the platform');
                   await settle(tester);
+                  if (failing) {
+                    // Its notice queues behind the one on screen: wait for it
+                    // to be shown, so it never comes over a later tap.
+                    final notice = find.text('공유할 수 없습니다.');
+                    for (var i = 0; i < 40 && notice.evaluate().isEmpty; i++) {
+                      await settle(tester);
+                      await tester.pump(const Duration(milliseconds: 500));
+                    }
+                    expect(notice, findsOneWidget,
+                        reason: 'the failed share said so');
+                  }
                 }
                 await shown(tester);
                 if (cardButton(Icons.queue_music_rounded)
@@ -591,6 +631,9 @@ void main() {
                     .isNotEmpty) {
                   await listAndBack(tester);
                 }
+                // The notice lies over Stop at large text: out of the way
+                // of the next tap.
+                if (failing) await noSnackBar();
               });
               most = max(most, d);
               if (d != 0) {
@@ -622,22 +665,6 @@ void main() {
               await settle(tester);
               await tester.pump(const Duration(milliseconds: 10));
               await emit(tester, end);
-            }
-
-            /// Notices queue (a failed share has one): wait them all out, and
-            /// any route (the list) that is still on its way off.
-            Future<void> noSnackBar() async {
-              for (var i = 0; i < 20; i++) {
-                await tester.pump(const Duration(seconds: 2));
-                await frames(tester);
-                if (find.byType(SnackBar).evaluate().isEmpty &&
-                    !tester
-                        .state<NavigatorState>(find.byType(Navigator).first)
-                        .canPop()) {
-                  return;
-                }
-              }
-              fail('notices never went');
             }
 
             /// The real Start button. A lost-take notice lies over it at large
@@ -702,7 +729,7 @@ void main() {
       }
       // ignore: avoid_print
       print(
-          'second=$second: rows=$rows taps=$taps skipped=$skipped max move=$most\n'
+          'second=$second failing=$failing: rows=$rows taps=$taps skipped=$skipped max move=$most\n'
           '${moves.take(40).join('\n')}');
       expect(rows, greaterThan(10));
       expect(moves, isEmpty);
