@@ -637,6 +637,15 @@ class SampleIndexPropertyTest {
         println("sessionWrongPlaceSeeds: ${r.silentWrong} resumes in ${r.silentShapes.size} shapes ${r.silentShapes.sorted()}")
     }
 
+    /**
+     * Fixes 4, step 3. In this shape a probe lands on an unread full run that is nowhere in the index, with an anchor
+     * above it on a copy; it must still be taken for past what was read, or a later seek on another copy is taken.
+     */
+    @Test fun aProbePastWhatWasReadIsPastWithAnAnchorAboveIt() {
+        runShape(46709)
+        assertTrue("soundness, ${failures.size} failures: " + failures.take(5).joinToString(", "), failures.isEmpty())
+    }
+
     /** The shapes of [PINNED]: no failure of any kind, not one of the exempt classes either. */
     @Test fun pinnedShapesFailNowhere() {
         for (seed in PINNED) runShape(seed)

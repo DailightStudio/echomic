@@ -645,10 +645,22 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
 
     private fun unmatched(t: Long, h: IntArray, n: Int): Int {
         var below = false
+        var above = false
         for (i in 0 until aN) {
             if (aT[i] < t) below = true
-            if (aT[i] > t && aHi[i] < size) return R_UNKNOWN
+            if (aT[i] > t && aHi[i] < size) above = true
         }
+        // A full run that is nowhere in the index and not in the lead is past what was read, whatever is above it.
+        if (above && n >= RUN && !inLead(h, n)) {
+            var nowhere = true
+            for (s in 0..1) {
+                if (n < s + RUN) break
+                scan(h, s, 0, -1)
+                if (sCount > 0) nowhere = false
+            }
+            if (nowhere) return past(t)
+        }
+        if (above) return R_UNKNOWN
         // With none before it, it may be on the samples the decoder fed before the index was there.
         return if (below || !inLead(h, n)) past(t) else R_UNKNOWN
     }
