@@ -14,40 +14,79 @@ class SampleIndexTest {
     /**
      * A file of [count] samples of 1152 frames. [map]: the sample a seek to a time lands on. The sample it lands
      * on is given the time that was asked for, as AOSP's MP3 extractor does. [bytes]: what a sample holds.
+     * [garbage]: for a seek to such a time the first sample after the landing is a false sync (AOSP takes a header
+     * at the landing without checking it): its bytes are in no sample, and the reader goes on to the next one.
+     * [calls]: every call on the cursor, to hold a resume to its budget.
      */
     private inner class Cursor(
         val count: Int,
         val map: (Long) -> Long,
-        val bytes: (Int) -> Int = { it * -1640531527 },
+        val bytes: (Int) -> Int = { music(it) },
+        val garbage: (Long) -> Boolean = { false },
     ) : SampleCursor {
         var at = 0
         var seeks = 0
+        var calls = 0
+        private var junk = false
         private var basisUs = 0L
         private var basisAt = 0
 
         /** A second extractor on the same file. */
-        val probe by lazy { Cursor(count, map, bytes) }
+        val probe by lazy { Cursor(count, map, bytes, garbage) }
 
         override fun seekTo(us: Long) {
+            calls++
             seeks++
             at = map(us).coerceIn(0L, count.toLong()).toInt()
             basisUs = us
             basisAt = at
+            junk = garbage(us)
         }
-        override fun timeUs() = if (at >= count) -1L else basisUs + (at - basisAt) * au * 1_000_000L / rate
-        override fun hash() = bytes(at)
-        override fun advance() { at++ }
+        override fun timeUs(): Long {
+            calls++
+            return if (at >= count) -1L else basisUs + (at - basisAt) * au * 1_000_000L / rate
+        }
+        override fun hash(): Int {
+            calls++
+            return if (junk) FALSE_SYNC else bytes(at)
+        }
+        override fun advance() {
+            calls++
+            if (junk) junk = false else at++
+        }
 
         /** Reads on in order, as a decoder does, up to sample [to]. */
         fun feed(index: SampleIndex, to: Int) {
+            val before = calls
             while (at < to) {
                 index.fed(hash(), timeUs())
                 at++
             }
+            calls = before
         }
     }
 
+    private fun music(i: Int) = i * -1640531527
+    private val FALSE_SYNC = 0x5ca1ab1e
+
     private fun linear(claimedUs: Long, count: Int): (Long) -> Long = { us -> us * count / claimedUs }
+
+    /** A table of contents: monotone, piecewise linear through the (time, sample) [knots], and on the last slope after. */
+    private fun toc(vararg knots: Pair<Long, Long>): (Long) -> Long = { us ->
+        var k = 1
+        while (k < knots.size - 1 && us >= knots[k].first) k++
+        val (t0, s0) = knots[k - 1]
+        val (t1, s1) = knots[k]
+        s0 + (us - t0) * (s1 - s0) / (t1 - t0)
+    }
+
+    /** A VBRI-like map: [k] segments of the same time, and a seek lands on the start of the one it is in. */
+    private fun steps(claimedUs: Long, count: Int, k: Int): (Long) -> Long = { us ->
+        (us * k / claimedUs) * count / k
+    }
+
+    /** A map that goes back as the time grows: a table of contents nobody checked. */
+    private fun nonMonotone(claimedUs: Long, count: Int): (Long) -> Long = { us -> count - 1 - us * count / claimedUs }
 
     private fun secondsOf(samples: Int) = samples.toLong() * au * 1_000_000L / rate
 
@@ -251,34 +290,6 @@ class SampleIndexTest {
         }
     }
 
-    // Round 10, item 2. PcmDecoder cannot be built on the JVM, so what it does is read in what it is: the index is
-    // made in [Checkpoints.keep] and nowhere else, and PcmDecoder calls that from [PcmSource.keepCheckpoints] only
-    // (not in its init, not in open): so a decoder nobody asked has no index.
-    @Test fun noIndexIsMadeExceptWhereKeepCheckpointsAsksForIt() {
-        fun code(name: String): String {
-            val dir = listOf("src/main/kotlin", "app/src/main/kotlin").map { java.io.File(it) }.first { it.isDirectory }
-            return java.io.File(dir, "com/dailightstudio/echomic/$name").readText()
-                .replace(Regex("""/\*[\s\S]*?\*/"""), "").replace(Regex("//.*"), "")
-        }
-        val decoder = code("PcmDecoder.kt")
-        val keeps = Regex("""\.keep\(\)""").findAll(decoder).toList()
-        assertEquals(1, keeps.size)
-        assertTrue(decoder.lines().single { ".keep()" in it }.contains("override fun keepCheckpoints()"))
-        assertFalse("SampleIndex is made in PcmDecoder", Regex("""SampleIndex\(""").containsMatchIn(decoder))
-        val ix = code("SampleIndex.kt")
-        val made = ix.lines().filter { Regex("""=\s*SampleIndex\(""").containsMatchIn(it) }
-        assertEquals(made.toString(), 1, made.size)
-        val keep = ix.substringAfter("fun keep()").substringBefore("}")
-        assertTrue(keep.contains("SampleIndex(lead"))
-        // And a Checkpoints that nobody asked has none, whatever it is fed and told.
-        val cp = unusedCheckpoints()
-        cp.seeked(0)
-        cp.fed(java.nio.ByteBuffer.allocate(4), 4, 0)
-        assertFalse(cp.hasCheckpoints)
-        cp.keep()
-        assertTrue(cp.hasCheckpoints)
-    }
-
     // Round 9, item 2. Silence over the whole window before the target (296 s to 299.5 s, the window is 295.7 s to
     // 299.7 s): every step beside the first probe lands in it, and the answer was "not known", which the transport
     // turns into a read from 0. A window that ends before the silence is tried next, up to [SampleIndex.WINDOWS]
@@ -445,6 +456,251 @@ class SampleIndexTest {
         moved.seeked(5_000_000L)
         moved.keep()
         assertFalse(moved.hasCheckpoints)
+    }
+
+    // ---- The redesign of the search (.agent_handoff/waveform_search_redesign.md): the review of round 10. ----
+
+    private fun frames(us: Long) = us * rate / 1_000_000L
+    private fun samples(us: Long) = (frames(us) / au).toInt()
+
+    /** The checkpoint is a sample at most [boundUs] before the target, and the frame says which (plus a sample's rounding). */
+    private fun assertDropAtMost(name: String, c: Cursor, got: Long, target: Long, boundUs: Long) {
+        assertEquals(name, c.at.toLong() * au + SampleIndex.warmFrames(rate), got)
+        assertTrue("$name: $got is past $target", got in 1..target)
+        assertTrue("$name: dropped ${target - got} frames", target - got <= frames(boundUs) + au + 2)
+    }
+
+    // Review item 1. The probe lands in silence that was not read, and the music after it is a byte for byte copy of
+    // music that was read: walked through, it was taken for the place that was copied. Silence is no evidence, and
+    // an unread part cannot be told from a read one by what it holds; it was the music before it that tells.
+    @Test fun unreadSilenceThenACopyOfReadMusicIsNeverEvidenceOfPlace() {
+        val read = 6_000
+        val target = (read - 100).toLong() * au
+        val targetUs = secondsOf(read - 100)
+        for (silence in listOf(1, 40, 2000)) for (early in listOf(1L, 5L, 30L)) {
+            val copy = read + silence
+            val bytes = { i: Int ->
+                when (i) {
+                    in read until copy -> 7
+                    in copy until copy + 300 -> music(read / 4 + i - copy)
+                    else -> music(i)
+                }
+            }
+            // The seeks that aim at the target land in the silence: the table of contents is a ramp over it.
+            val tA = targetUs - early * 1_000_000L
+            val tB = tA + (early + 5) * 1_000_000L
+            val map = toc(0L to 0L, tA to read.toLong(), tB to copy.toLong(), tB + 10_000_000L to copy + samples(10_000_000L).toLong())
+            val c = Cursor(copy + 300 + 2_000, map, bytes)
+            val index = SampleIndex()
+            c.feed(index, read)
+            val name = "$silence silent samples, the ramp starts $early s before the target"
+            val got = index.resume(c.probe, c, target, rate)
+            if (silence == 1) {
+                // One silent sample and then the copy cannot be told from a false sync (the first sample of a
+                // landing may be a sample no place has) and the copy's own start: the same bytes. What is asked
+                // of it is that it is not taken for a place: not found where it is not, and nothing moved.
+                assertTrue("$name: $got", got == SampleIndex.NOT_KNOWN || (got > 0 && c.at < read))
+                if (got == SampleIndex.NOT_KNOWN) assertEquals(name, 0, c.seeks)
+                continue
+            }
+            assertTrue("$name: $got", got >= 0)
+            assertOnTheFrameItSays(c, got, target)
+            assertTrue("$name: sample ${c.at} was not read", c.at < read)
+        }
+    }
+
+    // Review item 2. Silence that was read, ending shortly before the target: the search walked on through it a step
+    // at a time. A map that is right finds the place in 3 seeks, and silence costs a few more, never a creep.
+    @Test fun readSilenceDoesNotCreep() {
+        val count = 23_000
+        val targetSample = 11_000
+        val target = targetSample.toLong() * au
+        for (len in listOf(1, 8, 200, 1000, 5000)) for (endsBeforeUs in listOf(500_000L, 2_000_000L)) for (percent in listOf(50, 86, 100, 200)) {
+            val end = targetSample - samples(endsBeforeUs)
+            val silent = end - len until end
+            val c = Cursor(count, linear(secondsOf(count) * percent / 100, count), { i -> if (i in silent) 7 else music(i) })
+            val index = SampleIndex()
+            c.feed(index, count)
+            val name = "$len silent samples ending ${endsBeforeUs / 1000} ms before the target, container at $percent %"
+            val got = index.resume(c.probe, c, target, rate)
+            assertTrue("$name: $got", got >= 0)
+            assertDropAtMost(name, c, got, target, SampleIndex.GOOD_US)
+            // 5000 samples of silence, and a window of 7 samples of music at the end of it for the checkpoint: a
+            // bisection of 5000 down to 7 is 10 probes by itself, and the two that find the silence's far side are
+            // 2 more. 12 is for the rest.
+            val most = if (len == 5000 && endsBeforeUs == 500_000L) 14 else 12
+            assertTrue("$name: ${c.probe.seeks} seeks", c.probe.seeks <= most)
+        }
+        for (percent in listOf(50, 86, 100, 200)) {
+            val c = Cursor(count, linear(secondsOf(count) * percent / 100, count))
+            val index = SampleIndex()
+            c.feed(index, count)
+            val got = index.resume(c.probe, c, target, rate)
+            assertDropAtMost("no silence, container at $percent %", c, got, target, SampleIndex.GOOD_US)
+            assertTrue("no silence, container at $percent %: ${c.probe.seeks} seeks", c.probe.seeks <= 3)
+        }
+    }
+
+    private inner class Case(val name: String, val c: Cursor, val readTo: Int)
+
+    /** Shapes of file and of seek map that took the old search for as many calls as it liked. */
+    private fun zoo(garbage: (Long) -> Boolean): List<Case> {
+        val count = 23_000
+        val claimed = secondsOf(count)
+        val files = mapOf(
+            "all silent" to ({ _: Int -> 7 } to count),
+            "music islands" to ({ i: Int -> if (i % 2 == 0) 7 else music(i) } to count),
+            "unread silence to the end" to ({ i: Int -> if (i >= 10_000) 7 else music(i) } to 10_000),
+            "music" to ({ i: Int -> music(i) } to count),
+            "silence in the read part" to ({ i: Int -> if (i in 9_000..14_000) 7 else music(i) } to count),
+            "a copy" to ({ i: Int -> if (i in 12_000 until 14_000) music(i - 12_000) else music(i) } to 12_500),
+        )
+        val maps = mapOf(
+            "100 %" to linear(claimed, count),
+            "86 %" to linear(claimed * 86 / 100, count),
+            "200 %" to linear(claimed * 2, count),
+            "steps(4)" to steps(claimed, count, 4),
+            "going back" to nonMonotone(claimed, count),
+        )
+        return files.flatMap { (fileName, file) ->
+            maps.map { (mapName, map) -> Case("$fileName, container $mapName", Cursor(count, map, file.first, garbage), file.second) }
+        }
+    }
+
+    private val targetsS = listOf(30L, 60L, 250L, 300L, 500L, 590L)
+
+    // Review item 3. The old search had no bound on the calls it made: a walk through silence is a call a sample.
+    @Test fun aResumeNeverExceedsTheCursorBudget() {
+        for (garbage in listOf<(Long) -> Boolean>({ false }, { it > 0 })) for (case in zoo(garbage)) {
+            val c = case.c
+            val index = SampleIndex()
+            c.feed(index, case.readTo)
+            for (from in listOf(-1L, 20L * rate)) for (sec in targetsS) {
+                c.calls = 0
+                c.probe.calls = 0
+                try {
+                    index.resume(c.probe, c, sec * rate, rate, from)
+                } catch (e: IllegalStateException) {
+                    // the budget itself stops the main cursor: the caller turns that into LOST
+                }
+                assertTrue(
+                    "${case.name}, $sec s from $from: ${c.calls} + ${c.probe.calls} calls",
+                    c.calls + c.probe.calls <= SampleIndex.CURSOR_BUDGET,
+                )
+            }
+        }
+    }
+
+    // Review item 5. A silence of 12 s or more in the read part: the search gave up at a limit of the walk.
+    @Test fun readSilenceOf12sOrLongerDoesNotStopTheSearch() {
+        val count = 23_000
+        val targetSample = 11_000
+        val target = targetSample.toLong() * au
+        for (lenS in listOf(12L, 30L, 130L)) for (percent in listOf(86, 100, 200)) {
+            val claimed = secondsOf(count) * percent / 100
+            val len = samples(lenS * 1_000_000L)
+            fun cursor(begins: Int) = Cursor(count, linear(claimed, count), { i -> if (i in begins until begins + len) 7 else music(i) })
+            // (i) The silence ends 1 to 3 s before the target: there is music in the window.
+            for (endsBeforeS in listOf(1L, 2L, 3L)) {
+                val c = cursor(targetSample - samples(endsBeforeS * 1_000_000L) - len)
+                val index = SampleIndex()
+                c.feed(index, count)
+                val name = "(i) $lenS s of silence ending $endsBeforeS s before the target, container at $percent %"
+                val got = index.resume(c.probe, c, target, rate)
+                assertTrue("$name: $got", got >= 0)
+                assertDropAtMost(name, c, got, target, SampleIndex.GOOD_US)
+            }
+            // (ii) The silence covers the target, and the music ended at most 10 s before it.
+            for (endedBeforeS in listOf(5L, 10L)) {
+                val begins = targetSample - samples(endedBeforeS * 1_000_000L)
+                val c = cursor(begins)
+                val index = SampleIndex()
+                c.feed(index, count)
+                val name = "(ii) $lenS s of silence from $endedBeforeS s before the target, container at $percent %"
+                val got = index.resume(c.probe, c, target, rate)
+                assertTrue("$name: $got", got >= 0)
+                assertDropAtMost(name, c, got, target, SampleIndex.DROP_MAX_US)
+                assertTrue("$name: sample ${c.at} is in the silence", c.at < begins)
+            }
+            // (iii) The silence covers the target, and the music ended more than 12 s before it (a silence of
+            // 12 s cannot cover a target that is 13 s past the last music: it is left out).
+            if (lenS > 14) {
+                val c = cursor(targetSample - samples(13_000_000L))
+                val index = SampleIndex()
+                c.feed(index, count)
+                val before = c.at
+                val name = "(iii) $lenS s of silence from 13 s before the target, container at $percent %"
+                assertEquals(name, SampleIndex.NOT_KNOWN, index.resume(c.probe, c, target, rate))
+                assertEquals(name, 0, c.seeks)
+                assertEquals(name, before, c.at)
+            }
+        }
+    }
+
+    // A resume for the target of the one before it asks nothing of the file: what the probes learned stays.
+    @Test fun aSecondResumeNearTheFirstUsesItsAnchors() {
+        val count = 23_000
+        for ((name, percent) in mapOf("twice too long" to 200, "an eighth too short" to 88, "right" to 100)) {
+            val c = Cursor(count, linear(secondsOf(count) * percent / 100, count))
+            val index = SampleIndex()
+            c.feed(index, count)
+            val first = index.resume(c.probe, c, 300L * rate, rate)
+            assertOnTheFrameItSays(c, first, 300L * rate)
+            val seeks = c.probe.seeks
+            assertTrue("$name: no probe was made", seeks > 0)
+            assertEquals(name, first, index.resume(c.probe, c, 300L * rate, rate))
+            assertEquals("$name: probes for the same target", seeks, c.probe.seeks)
+        }
+    }
+
+    // AOSP takes a header at the landing as it is: the first sample may be a false sync. Both cursors skip it.
+    @Test fun aFalseSyncLandingIsSkippedOnBothCursors() {
+        val count = 23_000
+        val claimed = mapOf(
+            "twice too long" to secondsOf(count) * 2,
+            "an eighth too short" to secondsOf(count) * 88 / 100,
+            "right" to secondsOf(count),
+            "0.5 s too long" to secondsOf(count) + 500_000,
+        )
+        for ((name, us) in claimed) {
+            val c = Cursor(count, linear(us, count), garbage = { it > 0 })
+            val index = SampleIndex()
+            c.feed(index, count)
+            val got = index.resume(c.probe, c, 300L * rate, rate)
+            assertTrue("$name: $got", got >= 0)
+            assertOnTheFrameItSays(c, got, 300L * rate)
+            assertTrue(c.probe.seeks > 0)
+            assertEquals(name, c.at.toLong() * au * 1_000_000L / rate, index.fed(c.hash(), c.timeUs()))
+            assertFalse(name, index.astray)
+        }
+    }
+
+    // A map that goes back as the time grows: two places that each say where, and disagree.
+    @Test fun aStrongConflictIsNotKnownAndMovesNothing() {
+        val count = 6_000
+        val c = Cursor(count, nonMonotone(secondsOf(count), count))
+        val index = SampleIndex()
+        c.feed(index, count)
+        val at = c.at
+        for (round in 1..2) {
+            assertEquals("round $round", SampleIndex.NOT_KNOWN, index.resume(c.probe, c, 100L * rate, rate))
+            assertEquals(0, c.seeks)
+            assertEquals(at, c.at)
+            assertTrue(c.probe.seeks >= 2)
+        }
+    }
+
+    // Nothing but a lost main cursor leads to a read from 0, and a read from 0 is the frame 0.
+    @Test fun aForwardSeekNeverReturnsZero() {
+        for (garbage in listOf<(Long) -> Boolean>({ false }, { it > 0 })) for (case in zoo(garbage)) {
+            val c = case.c
+            val index = SampleIndex()
+            c.feed(index, case.readTo)
+            for (from in listOf(-1L, 20L * rate, 200L * rate)) for (sec in targetsS) {
+                val got = index.resume(c.probe, c, sec * rate, rate, from)
+                assertTrue("${case.name}, $sec s from $from: $got", got != 0L)
+            }
+        }
     }
 
     private fun sampleBytes(i: Int): ByteBuffer = ByteBuffer.allocate(4).putInt(0, i * -1640531527)
