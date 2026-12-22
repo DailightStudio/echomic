@@ -43,9 +43,8 @@ internal interface SampleCursor {
  * the ones that said nothing, in turns the gap on the lower bound, the one on the upper bound (where the
  * checkpoints are when the silence is before the target) and the largest, see [gapMode]. A resume makes at most
  * [PROBES_MAX] probes and [CURSOR_BUDGET] calls on both cursors, and stops at a checkpoint within [GOOD_US] of
- * the target. A probe that reads what an anchor or an earlier probe read (the seek times differ, the landing does
- * not: a map of steps) is the same landing, and the next seek time is aimed at the target, not at a gap. Late in a
- * resume every other probe looks below a weak anchor, where the checkpoints may be, for a gap that holds one.
+ * the target. Late in a resume every other probe looks below a weak anchor, where the checkpoints may be, for a gap
+ * that holds one (and the bracket above it, for the probe where that gap has no seek time left).
  *
  * What [resume] returns: the frame [WARM_US] after a checkpoint, or [NOT_KNOWN] with the decoder's extractor not
  * touched, or [LOST]. `g` is the last sample at least [WARM_US] before [frame]; a checkpoint is the strong anchor
@@ -62,13 +61,19 @@ internal interface SampleCursor {
  * from a false sync and the first sample of the copy (the same bytes), so it is not taken for a place:
  * [NOT_KNOWN], and nothing was moved.
  *
- * A seek that is found to have landed on a copy (the extractor went [astray]) is remembered: its run, and the 600
- * samples before it, are no strong anchor again until the index is cut back, so the redo from 0 that a caller does
- * does not meet the same copy again ([copied]). Samples appended after a checkpoint (checked == false) are
- * provisional until a read from 0 has been over them: the original of the copy the extractor is on may end where
- * the index does, and what follows the copy is then appended as if it followed the original. No run in them is a
- * strong anchor in the meantime. The anchors are looked at again when the index grows, but only for the runs that
- * end in the new samples ([refresh]).
+ * A seek that is found to have landed on a copy (the extractor went [astray]) is remembered: its run, and the
+ * [COPY_REACH] samples before it, are no strong anchor again until the index is cut back or the copy is in the index
+ * (a run of it is there twice), so the redo from 0 that a caller does does not meet the same copy again ([copied]).
+ * A checkpoint within [PROV_REACH] samples of the end of the index may be a copy of a stretch that ends where the
+ * index does: the samples the extractor then appends are what follows the copy, not what follows the original. They
+ * are provisional until a read from 0 has been over them, and no run in them is a strong anchor in the meantime. A
+ * checkpoint further from the end is compared with what the index holds on the way to its end, and a copy that ends
+ * before the index's end shows there ([astray]). What is left, a copy that goes on to the index's end from more
+ * than [PROV_REACH] samples before it, is not covered: the bytes of the copy and the original are the same, and
+ * nothing at the checkpoint tells them apart. (Taking every checkpoint for provisional costs every seek after a
+ * resume its anchors.) A seek that is put on the right place and meets the provisional samples is astray too (the
+ * index is what is wrong there): they are dropped, and the place is not remembered as a copy. The anchors are looked
+ * at again when the index grows, but only for the runs that end in the new samples ([refresh]).
  *
  * Belongs to one open decoder (so to the loaded source). [cap] bounds the memory: 12 bytes a sample. [lead]:
  * samples of the file the decoder had fed before the index was there; they are not in it.
@@ -89,8 +94,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     private val aHi = IntArray(ANCHORS)
     private val aSkip = ByteArray(ANCHORS)
     private val aStrong = BooleanArray(ANCHORS)
-    private val aKey = IntArray(ANCHORS)  // what the probe read at the seek time: its first [RUN] hashes, folded
-    private var landKey = 0
     private var aN = 0
     private var softSize = 0  // the size of the index the anchors were made at (and last checked at)
     private var usedT = -1L   // the seek time of the anchor the last [resume] put the extractor on; -1 = none
@@ -104,6 +107,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     // The samples from here on were added after a checkpoint, not in order from the start: they may be what followed
     // another place with the same bytes. No strong anchor leans on them until a read from the start has been over them.
     private var provFrom = INF
+    private var provArmed = false  // the last [resume] put the extractor within [PROV_REACH] samples of the end of the index
     // The last [scan]: runs that match (all of them, and those within the bounds), the first, the first and last within.
     private var sCount = 0
     private var sFirst = -1
@@ -153,7 +157,16 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         if (next < size && hashes[next] != hash) {
             if (!checked) {
                 astray = true
-                if (usedP >= 0) copied(minOf(usedP, maxOf(0, next - COPY_REACH)), next - RUN)
+                if (next < provFrom) {
+                    if (usedP >= 0) copied(minOf(usedP, maxOf(0, next - COPY_REACH)), next - RUN)
+                } else {
+                    // In the provisional samples what is wrong may be the index, not the place: nothing is barred, and
+                    // the samples that nothing confirmed go, with the anchors that may point into them.
+                    size = provFrom
+                    aN = 0
+                    provFrom = INF
+                    if (softSize > size) softSize = size
+                }
                 next = -1
                 dropUsed()  // the place it was put on was not the one its bytes say
                 return t
@@ -181,7 +194,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             }
             hashes[size] = hash
             times[size] = t
-            if (!checked && provFrom == INF) provFrom = size
+            if (provArmed && !checked && provFrom == INF) provFrom = size
             size++
         }
         next++
@@ -234,6 +247,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         // The decoder's extractor, to the same place, and on the same sample of the run the probe read.
         next = -1
         astray = false
+        provArmed = false
         val m = CountingCursor(main, meter)
         m.seekTo(aT[pick])
         repeat(aSkip[pick].toInt()) {
@@ -248,6 +262,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         wait = 0
         offsetUs = times[p] - t
         checked = false
+        provArmed = size - p <= PROV_REACH
         usedT = aT[pick]
         usedP = p
         return minOf(frameOf(times[p], rate) + warmFrames(rate), frame)
@@ -282,6 +297,17 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             k++
         }
         aN = k
+        // A remembered copy whose last run the new samples hold again has been read: the index holds the copy, and its
+        // runs are in it twice. What was taken for a part of it before ([COPY_REACH]) is a place again.
+        k = 0
+        for (i in 0 until xN) {
+            if (again(xHi[i], from)) continue
+            xLo[k] = xLo[i]
+            xHi[k] = xHi[i]
+            k++
+        }
+        if (k < xN) xNext = 0
+        xN = k
         softSize = size
     }
 
@@ -329,7 +355,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         aHi[to] = aHi[from]
         aSkip[to] = aSkip[from]
         aStrong[to] = aStrong[from]
-        aKey[to] = aKey[from]
     }
 
     /** The anchor the extractor was put on is not to be used again. */
@@ -351,7 +376,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         val uT = LongArray(PROBES_MAX)  // the probes that said nothing yet: their times, and the hashes they read
         val uH = IntArray(PROBES_MAX * (RUN + 1))
         val uLen = IntArray(PROBES_MAX)
-        val uKey = IntArray(PROBES_MAX)
         val uMax = IntArray(PROBES_MAX)  // wMax of each
         var uN = 0
         val h = IntArray(RUN + 1)
@@ -363,7 +387,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         var wLast = Long.MAX_VALUE
         var stall = 0  // decisive probes in a row that did not halve the bracket
         var unkRun = 0  // probes in a row that said nothing
-        var same = false  // the last probe read what an anchor or an earlier probe read
+        var noBelowAt = -1  // the probe number at which the gap below a weak anchor had no seek time left
         while (probes < PROBES_MAX && meter.calls + PROBE_CALLS <= CURSOR_BUDGET - 8) {
             val b = best(g, fromUs)
             if (b >= 0 && times[g] - times[aLo[b]] <= GOOD_US) break
@@ -377,12 +401,14 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             // After half of the probes, every other one looks below a weak anchor: between the last checkpoint before it
             // (or the start) and the anchor after that. The landing before a silence is weak and the checkpoint
             // nearest to g may be before it, which the bracket above it never looks at.
-            if (probes >= PROBES_MAX / 2 && probes % 2 == 1 && iA >= 0 && !aStrong[iA]) {
+            var below = false
+            if (probes != noBelowAt && probes >= PROBES_MAX / 2 && probes % 2 == 1 && iA >= 0 && !aStrong[iA]) {
                 var iS = -1
                 for (i in 0 until iA) if (aStrong[i] && aHi[i] <= g) iS = i
                 if (aT[iS + 1] - (if (iS >= 0) aT[iS] else 0L) > 1) {
                     iA = iS
                     iB = iS + 1
+                    below = true
                 }
             }
             val tA = if (iA >= 0) aT[iA] else 0L
@@ -392,7 +418,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             val w = if (iB >= 0) tB - tA else Long.MAX_VALUE
             if (iB >= 0 && w <= 1) break
             if (probes > 0 && w < wLast) stall = if (w > wLast / 2) stall + 1 else 0
-            val below = lastR == R_OK && iA >= 0 && aT[iA] == lastT
+            val fromLast = lastR == R_OK && iA >= 0 && aT[iA] == lastT
 
             // The middle of a gap between what is known and what said nothing: the one on A, the one on B (where
             // the checkpoints are, when the silence is before the target), or the largest.
@@ -418,13 +444,13 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             }
 
             // Where the seek has to go for the sample to be at xAim: from the slope of the last anchors.
-            var t = if (lastR == R_UNKNOWN && !same) gap(gapMode(uT, uMax, uN, tA, tB, g, unkRun)) else -1L
+            var t = if (lastR == R_UNKNOWN) gap(gapMode(uT, uMax, uN, tA, tB, g, unkRun)) else -1L
             if (t < 0 || used(t, uT, uN)) {
                 val bPast = iB >= 0 && aLo[iB] >= size
                 if (iB < 0 || bPast) {
                     t = tA + maxOf(((xAim - xA) * slope()).toLong(), MIN_STEP_US)
                     if (iB < 0) {
-                        if (below) t = maxOf(t, tA + 2 * (tA - tALast))
+                        if (fromLast) t = maxOf(t, tA + 2 * (tA - tALast))
                     } else {
                         t = t.coerceIn(tA + w / 8, tB - w / 8)
                     }
@@ -440,7 +466,13 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                 for (k in 0..2) if (t <= tA || used(t, uT, uN)) t = gap((first + k) % 3)
             }
             if (iB >= 0) t = t.coerceIn(tA + 1, tB - 1)
-            if (t <= tA || used(t, uT, uN)) break
+            if (t <= tA || used(t, uT, uN)) {
+                if (below) {  // the gap below the weak anchor has no seek time left: the bracket above it, for this probe
+                    noBelowAt = probes
+                    continue
+                }
+                break
+            }
 
             probes++
             lastT = t
@@ -455,15 +487,11 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             // One sample more, only when the landing is not strong by itself (its first may be a garbage one).
             if (n == RUN && strongAt(h, 0) < 0 && probe.timeUs() >= 0) h[n++] = probe.hash()
             lastR = settle(t, h, n, g)
-            same = false
-            for (i in 0 until aN) if (aKey[i] == landKey && aT[i] != t) same = true
-            for (j in 0 until uN) if (uKey[j] == landKey) same = true
             unkRun = if (lastR == R_UNKNOWN) unkRun + 1 else 0
             if (lastR == R_CONFLICT) return false
             if (lastR == R_UNKNOWN) {
                 uT[uN] = t
                 uLen[uN] = n
-                uKey[uN] = landKey
                 uMax[uN] = wMax
                 System.arraycopy(h, 0, uH, uN * (RUN + 1), n)
                 uN++
@@ -482,7 +510,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                         uN--
                         uT[j] = uT[uN]
                         uLen[j] = uLen[uN]
-                        uKey[j] = uKey[uN]
                         uMax[j] = uMax[uN]
                         System.arraycopy(uH, uN * (RUN + 1), uH, j * (RUN + 1), RUN + 1)
                         again = true
@@ -562,7 +589,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
      */
     private fun settle(t: Long, h: IntArray, n: Int, g: Int): Int {
         wMax = INF
-        landKey = keyOf(h, n)
         for (s in 0..1) {
             if (n < s + RUN) break
             val p = strongAt(h, s)
@@ -669,7 +695,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                 aHi[k] = aHi[k - 1]
                 aSkip[k] = aSkip[k - 1]
                 aStrong[k] = aStrong[k - 1]
-                aKey[k] = aKey[k - 1]
             }
             aN++
         }
@@ -678,14 +703,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         aHi[i] = hi
         aSkip[i] = skip.toByte()
         aStrong[i] = strong
-        aKey[i] = landKey
-    }
-
-    /** What a landing read, folded: two seeks that read the same hashes are on the same sample, or on alike ones. */
-    private fun keyOf(h: IntArray, n: Int): Int {
-        var k = 17
-        for (i in 0 until minOf(n, RUN)) k = k * 31 + h[i]
-        return k
     }
 
     /** The place of the run [h] from [s] when it is a strong landing (see the class doc); else -1. */
@@ -785,6 +802,9 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
 
         /** How far before the end of an unread copy a run may be taken for it: copies are not long (a repeated bar). */
         private const val COPY_REACH = 600
+
+        /** A checkpoint this near the end of the index may be a copy that ends where the index does: what is appended is provisional. */
+        private const val PROV_REACH = 32
 
         /** Stretches of runs known to be in the file twice that are kept; the oldest goes first. */
         private const val COPIES = 16

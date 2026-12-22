@@ -951,31 +951,129 @@ class SampleIndexTest {
     }
 
     // Fixes 2, item 4 (seed 65 of the property test). A part of 100 samples at 1000 is there twice, the copy at 3000, and
-    // the index ends where the original does. A resume lands in the copy (the bytes cannot tell it from the original)
-    // and the decoder reads on: past the end of the original, which is the end of the index, so nothing is compared and
-    // the samples of the copy's end are appended to the index as if they followed the original. They are not what
-    // follows it, and nothing can say so: until a read from 0 has been over them no run in them is a place.
+    // the index ends where the original does. A resume lands in the copy, 15 samples before the end of the index (the
+    // bytes cannot tell it from the original), and the decoder reads on: past the end of the original, which is the end
+    // of the index, so nothing is compared and the samples of the copy's end are appended to the index as if they
+    // followed the original. They are not what follows it, and nothing can say so: until a read from 0 has been over
+    // them no run in them is a place.
     private val provCopy = { i: Int -> music(if (i in 3000 until 3100) i - 2000 else i) }
 
     @Test fun samplesAppendedAfterACopyAreNoCheckpointUntilAReadFromTheStart() {
-        val c = Cursor(4_000, scripted(3_030, 3_130, rest = 6_000), provCopy)
+        val c = Cursor(4_000, scripted(3_085, 3_185, rest = 6_000), provCopy)
         val index = SampleIndex()
         c.feed(index, 1_100)
-        val first = index.resume(c.probe, c, 1_050L * au, rate)
+        val first = index.resume(c.probe, c, 1_105L * au, rate)
         assertTrue("first: $first", first >= 0)
-        assertEquals(3_030, c.at)  // the copy: the extractor is on 3030, the frame says 1030
+        assertEquals(3_085, c.at)  // the copy: the extractor is on 3085, the frame says 1085
         for (i in 0 until 130) {  // read on: past the copy's end, the index grows by what follows the copy
             index.fed(c.hash(), c.timeUs())
             c.advance()
         }
-        assertEquals(1_160, index.size)
+        assertEquals(1_215, index.size)
         assertFalse(index.astray)
-        // The probe lands at 3130, which the index holds once now, at 1130: not a place the frame can be taken from.
-        // (The first landing is still the anchor at 1030, a copy that the index alone cannot tell from the original.)
-        val got = index.resume(c.probe, c, 1_150L * au, rate)
+        // The probe lands at 3185, which the index holds once now, at 1185: not a place the frame can be taken from.
+        // (The first landing is still the anchor at 1085, a copy that the index alone cannot tell from the original.)
+        val got = index.resume(c.probe, c, 1_200L * au, rate)
         if (got >= 0) {
             val p = ((got - SampleIndex.warmFrames(rate)) / au).toInt()
-            assertTrue("the frame says $p, the extractor is on ${c.at}", p == 1_030 || p == c.at)
+            assertTrue("the frame says $p, the extractor is on ${c.at}", p == 1_085 || p == c.at)
+        }
+    }
+
+    // Fixes 3, item 5 (seed 19959 of the session sim). The same file, and the decoder was put on the copy and read on: the
+    // index holds what follows the copy from 1100 on. A seek then lands on the right place, 1030, and the decoder reads
+    // on to 1100, where the index is wrong. That is astray (the index is not the file), but the place is no copy: it is
+    // not remembered as one, and a seek to it is probed again.
+    @Test fun aRightPlaceThatMeetsTheProvisionalSamplesIsNoCopy() {
+        val c = Cursor(4_000, scripted(3_085, 1_030, rest = 6_000), provCopy)
+        val index = SampleIndex()
+        c.feed(index, 1_100)
+        assertTrue(index.resume(c.probe, c, 1_105L * au, rate) >= 0)
+        assertEquals(3_085, c.at)
+        playOn(c, index, 130)
+        assertEquals(1_215, index.size)
+        val got = index.resume(c.probe, c, 1_050L * au, rate)
+        assertTrue("$got", got >= 0)
+        assertEquals(1_030, c.at)
+        playOn(c, index, 100)
+        assertTrue("the index is wrong from 1100 on", index.astray)
+        val xN = SampleIndex::class.java.getDeclaredField("xN").also { it.isAccessible = true }
+        assertEquals("a place that met wrong samples is no copy", 0, xN.getInt(index))
+        assertEquals("what nothing confirmed is dropped", 1_100, index.size)
+    }
+
+    // Fixes 3, item 4. What the index remembers of the copies that went astray is of the index as it was: a read from 0 that
+    // finds it wrong from some sample on (the provisional samples of the file above) cuts it back, and the memory goes with
+    // it. (A second copy, 400..500 at 2000, that a seek lands on and ends astray, is remembered.)
+    @Test fun theMemoryOfCopiesGoesWhenTheIndexIsCutBack() {
+        val bytes = { i: Int -> music(if (i in 3000 until 3100) i - 2000 else if (i in 2000 until 2100) i - 1600 else i) }
+        val c = Cursor(4_000, scripted(3_085, 2_050, rest = 6_000), bytes)
+        val index = SampleIndex()
+        c.feed(index, 1_100)
+        assertTrue(index.resume(c.probe, c, 1_105L * au, rate) >= 0)
+        playOn(c, index, 130)
+        assertEquals(1_215, index.size)
+        assertTrue(index.resume(c.probe, c, 465L * au, rate) >= 0)
+        assertEquals(2_050, c.at)
+        playOn(c, index, 100)
+        assertTrue(index.astray)
+        val xN = SampleIndex::class.java.getDeclaredField("xN").also { it.isAccessible = true }
+        assertEquals("the copy that went astray is remembered", 1, xN.getInt(index))
+        index.atStart()
+        Cursor(4_000, linear(secondsOf(4_000), 4_000), bytes).feed(index, 1_300)  // the read from 0: the index is wrong from 1100 on, and is cut back there
+        assertEquals(1_300, index.size)
+        assertEquals("the index was cut back, and what it remembered of the copies goes", 0, xN.getInt(index))
+    }
+
+    private fun playOn(c: Cursor, index: SampleIndex, n: Int) {
+        for (i in 0 until n) {
+            if (c.timeUs() < 0 || index.astray) break
+            index.fed(c.hash(), c.timeUs())
+            c.advance()
+        }
+    }
+
+    // Fixes 3, item 1. A forward seek far from the end of the index, 500 samples before it, and the decoder plays on from
+    // 1468 to 25000: that is not what follows a copy (no copy of 500 samples ends at the end of the index and is within
+    // the reach of provisional), and a seek back finds the checkpoints in what was played on. (All of it was provisional:
+    // every resume had made the samples after it no place until a read from the start, and each seek back was NOT_KNOWN,
+    // and the decoder redid it from 0.)
+    @Test fun whatWasPlayedOnAfterAForwardSeekIsFoundAgain() {
+        val n = 30_000
+        val c = Cursor(n, linear(secondsOf(n), n))
+        val index = SampleIndex()
+        c.feed(index, 2_000)
+        assertTrue(index.resume(c.probe, c, 1_500L * au, rate, 2_000L * au) >= 0)
+        playOn(c, index, 25_000 - c.at)
+        for (t in listOf(24_000, 22_000, 15_000, 5_000)) {
+            val seeks = c.probe.seeks
+            val got = index.resume(c.probe, c, t.toLong() * au, rate, c.at.toLong() * au)
+            assertTrue("target $t: $got", got >= 0)
+            assertOnTheFrameItSays(c, got, t.toLong() * au)
+            assertTrue("target $t: ${c.probe.seeks - seeks} probes", c.probe.seeks - seeks <= 6)
+            playOn(c, index, 100)
+        }
+    }
+
+    // Fixes 3, item 2. The copy of the unread-copy file went astray (the redo from 0 reads the file in the index), the
+    // index has grown past the copy, and the copy is no longer to be remembered: the seeks before and in the original that
+    // were barred for it find their checkpoints again (the figures of the version that did not remember copies at all).
+    @Test fun aCopyThatWentAstrayIsForgottenOnceTheIndexHoldsIt() {
+        val (c, index) = anAnchorInTheUnreadCopy()
+        while (!index.astray && c.at < count) {
+            index.fed(c.hash(), c.timeUs())
+            c.advance()
+        }
+        assertTrue(index.astray)
+        c.seekTo(0)
+        index.atStart()
+        c.feed(index, count)
+        for ((t, atLeast) in listOf(470 to 439, 600 to 463, 800 to 463, 860 to 463)) {
+            val got = index.resume(c.probe, c, t.toLong() * au, rate)
+            assertTrue("target $t: $got", got >= 0)
+            val p = ((got - SampleIndex.warmFrames(rate)) / au).toInt()
+            assertEquals("target $t", p, c.at)
+            assertTrue("target $t: the checkpoint $p is before $atLeast", p >= atLeast)
         }
     }
 

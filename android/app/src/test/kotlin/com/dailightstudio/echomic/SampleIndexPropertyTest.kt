@@ -241,7 +241,10 @@ class SampleIndexPropertyTest {
         var maxCalls = 0
         var maxProbes = 0
         var edgeAsked = 0
+        var p5Asked = 0
+        var provAsked = 0
         var grown = 0
+        var playedOn = 0
     }
 
     /**
@@ -267,7 +270,8 @@ class SampleIndexPropertyTest {
      * past [g], and does not look before it, where the nearest checkpoint is. Looking before every weak anchor that
      * is at or before [g] costs probes the other shapes need (two tests of [SampleIndexTest] fail with it).
      */
-    private fun exemptWhy(s: Shape, idx: IntArray, best: Int, g: Int): String? {
+    private fun exemptWhy(s: Shape, idx: IntArray, best: Int, g: Int, prov: Int): String? {
+        if (best + SampleIndex.RUN > prov) return PROVISIONAL
         if (silenceEdge(idx, best, g)) return "the nearest checkpoint is the run before a silence that covers the limit"
         if (s.mapKind == "steps") {
             for (q in best + SampleIndex.RUN..g) if (idx[q] == SILENCE) return "steps, and a silence between the nearest checkpoint and the limit"
@@ -311,6 +315,12 @@ class SampleIndexPropertyTest {
         return false
     }
 
+    private fun field(name: String) = SampleIndex::class.java.getDeclaredField(name).also { it.isAccessible = true }
+    private val hashesField = field("hashes")
+    private val timesField = field("times")
+    private val provFromField = field("provFrom")
+    private fun provFromOf(index: SampleIndex) = provFromField.getInt(index)
+
     private val failures = ArrayList<String>()
     private val p5Failures = TreeMap<String, ArrayList<String>>()
     private val stats = Stats()
@@ -328,6 +338,14 @@ class SampleIndexPropertyTest {
         for (i in s.lead until s.read) index.fed(s.file[i], timeOf(i))
         var size = idx.size
         var times = LongArray(size) { timeOf(it + s.lead) }
+        // What the index holds, as it holds it: the decoder reads on from a checkpoint, and what it appends is not
+        // always the file's prefix (a copy was taken for its original).
+        fun sync() {
+            size = index.size
+            idx = (hashesField.get(index) as IntArray).copyOf(size)
+            times = (timesField.get(index) as LongArray).copyOf(size)
+        }
+        val play = Random(seed * 104723L + 29)  // apart from rnd and growth: what they draw is what it was
         val main = Fake(s.file, s.map, s.garbage, s.read)
         val probe = Fake(s.file, s.map, s.garbage, 0)
         var reach = if (s.clean) reachable(s, idx) else BooleanArray(0)
@@ -343,9 +361,7 @@ class SampleIndexPropertyTest {
                 index.atStart()
                 for (i in 0 until read) index.fed(s.file[i], timeOf(i))
                 main.at = read
-                idx = s.file.copyOfRange(s.lead, read)
-                size = idx.size
-                times = LongArray(size) { timeOf(it + s.lead) }
+                sync()
                 if (s.clean) reach = reachable(s, idx)
                 stats.grown++
             }
@@ -461,10 +477,12 @@ class SampleIndexPropertyTest {
                 }
                 if (best >= 0 && times[g] - times[best] <= SampleIndex.WINDOW_US) {
                     asked = true
-                    if (exemptWhy(s, idx, best, g) != null) stats.edgeAsked++
+                    stats.p5Asked++
+                    val kind = exemptWhy(s, idx, best, g, provFromOf(index))
+                    if (kind == PROVISIONAL) stats.provAsked++ else if (kind != null) stats.edgeAsked++
                     val good = found && p >= 0 && times[g] - times[p] <= SampleIndex.WINDOW_US
                     if (!good) {
-                        val why = exemptWhy(s, idx, best, g)
+                        val why = exemptWhy(s, idx, best, g, provFromOf(index))
                         val msg = "$s, resume $round: frame $frame from $from -> $got, nearest reachable ${times[g] - times[best]} ms " +
                             "before the limit" + (if (p >= 0) ", found ${times[g] - times[p]} ms" else "")
                         if (why == null) p5Failures.getOrPut("unexplained") { ArrayList() } += msg
@@ -481,6 +499,18 @@ class SampleIndexPropertyTest {
                 if (found) r[1]++ else r[2]++
                 if (asked) r[4]++
                 if (exempted) r[5]++
+            }
+            // The decoder plays on from the checkpoint, and the index grows by what it reads (the next resume is asked
+            // of that index): past the end of it, and in a shape with a copy, what follows a copy is appended too.
+            if (found && !index.astray && play.nextInt(3) > 0) {
+                var k = play.nextInt(1500)
+                while (k-- > 0 && main.timeUs() >= 0 && !index.astray) {
+                    index.fed(main.hash(), main.timeUs())
+                    main.advance()
+                }
+                if (index.size > size) stats.playedOn++
+                sync()
+                if (s.clean) reach = reachable(s, idx)
             }
         }
     }
@@ -519,12 +549,15 @@ class SampleIndexPropertyTest {
     @Test fun aSessionDoesNotGoAstrayAtTheSameCopyAgain() {
         var astrays = 0
         var shapesAstray = 0
+        var wrongAstray = 0
+        var shapes = 0
         var most = 0
         val worst = ArrayList<String>()
         for (seed in SESSION_SEEDS) {
             val rnd = Random(seed.toLong())
             val s = shapeOf(seed, rnd)
             if (s.mapKind == "back") continue
+            shapes++
             val sim = Random(seed * 31L + 7)
             val index = SampleIndex(lead = s.lead)
             for (i in s.lead until s.read) index.fed(s.file[i], timeOf(i))
@@ -538,6 +571,7 @@ class SampleIndexPropertyTest {
                 val target = (frame / au).toInt()
                 val got = index.resume(probe, main, frame, rate, -1)
                 var astray = false
+                val rightPlace = got >= 0 && main.at == ((got - warm) / au).toInt() + s.lead
                 if (got >= 0) {
                     var k = 0
                     while (k < 300 && main.timeUs() >= 0) {
@@ -553,6 +587,10 @@ class SampleIndexPropertyTest {
                 if (astray) {
                     mine++
                     astrays++
+                    if (rightPlace) {  // the extractor was on the place the frame says, and the index held other samples after it
+                        wrongAstray++
+                        if (System.getProperty("showWrong") != null) println("wrong astray: seed $seed round $round")
+                    }
                 }
                 if (got < 0 || astray) {  // the decoder redoes the seek from 0, as far as the target and a little past it
                     index.atStart()
@@ -562,34 +600,46 @@ class SampleIndexPropertyTest {
                 }
             }
             if (mine > 0) shapesAstray++
+            if (mine > 0 && System.getProperty("sessionLog") != null) println("SESS $seed $mine")
             most = maxOf(most, mine)
             if (mine > 2) worst += "seed $seed: $mine"
         }
-        println("session: astray $astrays in $shapesAstray shapes, most $most in one")
+        println("session: astray $astrays in $shapesAstray shapes, most $most in one, on the right place $wrongAstray")
         assertTrue("a shape went astray more than once again: $worst", worst.isEmpty())
-        assertTrue("astray $astrays times", astrays <= SESSION_ASTRAY_CEILING)
+        assertTrue("astray $astrays times in $shapes shapes", astrays <= SESSION_ASTRAY_RATE * shapes)
+    }
+
+    /** The shapes of [PINNED]: no failure of any kind, not one of the exempt classes either. */
+    @Test fun pinnedShapesFailNowhere() {
+        for (seed in PINNED) runShape(seed)
+        assertTrue("soundness, ${failures.size} failures:" + failures.take(20).joinToString(", "), failures.isEmpty())
+        assertTrue("P5: $p5Failures", p5Failures.isEmpty())
     }
 
     @Test fun searchAgainstABruteForceOracle() {
         val t0 = System.nanoTime()
-        for (seed in 1..SEEDS) runShape(seed)
+        for (seed in SEED_FROM..SEEDS) runShape(seed)
         val ms = (System.nanoTime() - t0) / 1_000_000
         println("SampleIndexPropertyTest: $SEEDS shapes in $ms ms, ${stats.searched} resumes searched")
         println("shapes by class: ${stats.shapes}")
         for ((c, r) in stats.resumes) {
             println("  $c: ${r[0]} resumes, ${r[1]} found, ${r[2]} not known, ${r[3]} without a search, P5 asked ${r[4]}, exempt ${r[5]}")
         }
-        println("aliased (unread copy): ${stats.aliased}, astray set ${stats.aliasedAstray}, not decidable ${stats.aliasedUnseen}, grown ${stats.grown}")
+        println("aliased (unread copy): ${stats.aliased}, astray set ${stats.aliasedAstray}, not decidable ${stats.aliasedUnseen}, grown ${stats.grown}, grown by playing on ${stats.playedOn}")
         println("most calls in a resume ${stats.maxCalls}, most probes ${stats.maxProbes}")
         for ((why, list) in p5Failures) {
             println("P5 $why: ${list.size}")
-            for (m in list.take(12)) println("    $m")
+            for (m in list.take(if (System.getProperty("listAll") != null) Int.MAX_VALUE else 12)) println("    $m")
         }
+        if (System.getProperty("listAll") != null) for (f in failures) println("FAIL $f")
         assertTrue("soundness, ${failures.size} failures:\n" + failures.take(20).joinToString("\n"), failures.isEmpty())
         assertTrue("P5, ${p5Failures["unexplained"]?.size} unexplained:\n" + p5Failures["unexplained"]?.take(20)?.joinToString("\n"), p5Failures["unexplained"].isNullOrEmpty())
-        val edge = p5Failures.entries.filter { it.key != "unexplained" }.sumOf { it.value.size }
+        val edge = p5Failures.entries.filter { it.key != "unexplained" && it.key != PROVISIONAL }.sumOf { it.value.size }
         println("P5 exempt: $edge of ${stats.edgeAsked} asked in the class, ceiling $EXEMPT_CEILING")
         assertTrue("the exempt class grew: $edge", edge <= EXEMPT_CEILING)
+        val prov = p5Failures[PROVISIONAL]?.size ?: 0
+        println("P5 provisional: $prov of ${stats.provAsked} asked in the class (of ${stats.p5Asked} asked), ceiling rate $PROVISIONAL_RATE of the asked")
+        assertTrue("the provisional class grew: $prov of ${stats.p5Asked}", prov <= PROVISIONAL_RATE * stats.p5Asked)
         println("aliased ceiling $ALIASED_CEILING")
         assertTrue("an unread copy is the only place the extractor may not be on: ${stats.aliased} times", stats.aliased <= ALIASED_CEILING)
         assertTrue("the run is only worth something if it asked: ${stats.searched} searched", stats.searched >= 2000)
@@ -597,14 +647,37 @@ class SampleIndexPropertyTest {
 
     private companion object {
         val SEEDS = Integer.getInteger("seeds", 1500)
-        val SESSION_SEEDS = 1..Integer.getInteger("simSeeds", 2400)
+        val SEED_FROM = Integer.getInteger("seedFrom", 1)
         const val SESSION_ROUNDS = 20
 
-        /** Astrays of the session sim over 2400 shapes of 20 rounds: 37 at the time it was written (81 at 3000 shapes of 30 before). */
-        const val SESSION_ASTRAY_CEILING = 60
+        /**
+         * Shapes of a sweep of 30000 that a default run does not reach, and that a mutant of [SampleIndex] fails where the
+         * code does not. Of the session sim: the ones where the astray of the same copy is repeated (3 or 4 times in one
+         * shape) without the check for a copy that was found out ([SampleIndex.isCopied]).
+         */
+        val SESSION_PINNED = listOf(2533, 2738, 4238, 9464, 10108)
+
+        val SESSION_SEEDS = ((Integer.getInteger("simFrom", 1)..Integer.getInteger("simSeeds", 2400)) + SESSION_PINNED).distinct()
+
+        /**
+         * Of the closeness and soundness: 14991, a probe that landed on an unread copy and was taken for a place without
+         * the check for a copy that was found out; 13688, the search that ended at a gap below a weak anchor with no seek
+         * time left, instead of going on with the bracket above it (13688); 2833, 3232 and 15280, where a probe that
+         * landed past what was read is not taken for a place in it; and the others, where the search without a look below
+         * a weak anchor does not find the nearest checkpoint (before a silence, or in a map of steps).
+         */
+        val PINNED = listOf(13688, 14991, 2833, 3232, 15280, 370, 1662, 2280, 10868, 12672, 13793, 19304, 21987, 24685)
+
+        /** Astrays of the session sim per shape (of 20 rounds, not the "back" shapes): 37 of 2400 at the time it was written (81 of 3000 shapes of 30 before). */
+        const val SESSION_ASTRAY_RATE = 0.03
 
         /** Of the two classes of [exemptWhy]: 2 of their 17 closeness checks (of 665 asked) at the time it was written, 1 of each. */
         const val EXEMPT_CEILING = 3
+
+        const val PROVISIONAL = "the nearest checkpoint is in what was appended after a checkpoint near the end of the index (provisional)"
+
+        /** Of the closeness checks asked, the share the search may fail because the nearest checkpoint is provisional: about 5% at the time it was written. */
+        const val PROVISIONAL_RATE = 0.08
 
         /** Resumes that left the extractor on an unread copy of the checkpoint, of 1500 shapes: 31 at the time it was written. */
         const val ALIASED_CEILING = 40
