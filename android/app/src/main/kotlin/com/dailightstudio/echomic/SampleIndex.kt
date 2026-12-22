@@ -64,8 +64,7 @@ internal interface SampleCursor {
  * A seek that is found to have landed on a copy (the extractor went [astray]) is remembered: the runs from its
  * landing, or from [COPY_REACH] before the sample that did not match where that is further back, are no strong anchor
  * again until the index is cut back or the whole stretch it matched is in the index a second time (the copy was read),
- * so the redo from 0 that a caller does does not meet the same copy again ([copied]). Where the last run of that
- * stretch was in the index twice already (a silence, a loop), only a cut back lifts the bar.
+ * so the redo from 0 that a caller does does not meet the same copy again ([copied]).
  * Every sample a resumed extractor appends to the index is provisional until a read from 0 has been over it: the
  * checkpoint may be a copy of a stretch that runs on to the end of the index, and then what the extractor appends is what
  * follows the copy, not what follows the original. No run in the provisional samples is a strong anchor in the
@@ -120,12 +119,10 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     private var usedP = -1    // the index sample of it
     // Copies, not read (see [copied]): no run that starts in xLo..xEnd - RUN is a checkpoint. The file holds the samples
     // xFrom until xEnd twice (an extractor put on xFrom matched them elsewhere), so once the index does too, the copy
-    // has been read and the entry goes. xOnce: the last run was in the index once when the copy was remembered; where it
-    // was not, the entry stays until the index is cut back.
+    // has been read and the entry goes.
     private val xLo = IntArray(COPIES)
     private val xFrom = IntArray(COPIES)
     private val xEnd = IntArray(COPIES)
-    private val xOnce = BooleanArray(COPIES)
     private var xN = 0
     private var xNext = 0
     // The samples from here on were added after a checkpoint, not in order from the start: they may be what followed
@@ -478,10 +475,9 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
      */
     private fun refresh() {
         if (softSize == size) return
-        val from = maxOf(0, softSize - RUN + 1)
         var k = 0
         for (i in 0 until aN) {
-            if (!aStrong[i] || again(aLo[i], RUN, from)) continue
+            if (!aStrong[i] || again(aLo[i], RUN)) continue
             if (k != i) copyAnchor(i, k)
             k++
         }
@@ -490,8 +486,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         // twice. What was taken for a part of it before ([COPY_REACH]) is a place again.
         k = 0
         for (i in 0 until xN) {
-            val n = xEnd[i] - xFrom[i]
-            if (xOnce[i] && again(xFrom[i], n, maxOf(0, softSize - n + 1))) continue
+            if (again(xFrom[i], xEnd[i] - xFrom[i])) continue
             copyEntry(i, k)
             k++
         }
@@ -500,9 +495,9 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         softSize = size
     }
 
-    /** The [n] samples at [p] are in the index at a start from [from] on (and not at [p] itself). */
-    private fun again(p: Int, n: Int, from: Int): Boolean {
-        for (i in from..size - n) {
+    /** The [n] samples at [p] are in the index a second time, ending in what was added since [softSize]. */
+    private fun again(p: Int, n: Int): Boolean {
+        for (i in maxOf(0, softSize - n + 1)..size - n) {
             if (i == p) continue
             var m = 0
             while (m < n && hashes[i + m] == hashes[p + m]) m++
@@ -534,7 +529,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             xLo[i] = lo
             xFrom[i] = from
             xEnd[i] = end
-            xOnce[i] = !again(end - RUN, RUN, 0)
         }
         var k = 0
         for (j in 0 until aN) {
@@ -554,7 +548,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         xLo[to] = xLo[from]
         xFrom[to] = xFrom[from]
         xEnd[to] = xEnd[from]
-        xOnce[to] = xOnce[from]
     }
 
     private fun copyAnchor(from: Int, to: Int) {

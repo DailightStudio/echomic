@@ -142,6 +142,43 @@ class SampleIndexFixes7Test {
         assertEquals("forgotten once the copy was read", 0, field(index, "xN"))
     }
 
+    // The copy's matched stretch ends in a silence that is in the index already. Reading the file to its end, the copy
+    // too, makes the bar pointless: the places before the copy of the original are checkpoints again.
+    @Test fun aCopyThatEndsInASilenceIsForgottenOnceTheCopyWasRead() {
+        val n = 9_000
+        val file = IntArray(n) { music(it) }
+        for (i in 1500 until 1600) file[i] = 42
+        for (k in 0 until 300) file[5000 + k] = file[1300 + k]
+        val map = { us: Long -> val x = us * n / secondsOf(n); if (x in 1300 until 1600) x + 3700 else x }
+        val index = SampleIndex()
+        val main = Cursor(file, map)
+        val probe = Cursor(file, map)
+        fun feedTo(to: Int) {
+            while (main.at < to && !index.astray) {
+                index.fed(main.hash(), main.timeUs())
+                main.advance()
+            }
+        }
+        feedTo(3_000)
+        assertTrue("first resume", index.resume(probe, main, 1450L * au, rate) >= 0)
+        feedTo(main.at + 400)
+        assertTrue("on the copy", index.astray)
+        main.seekTo(0)
+        index.atStart()
+        feedTo(n)
+        var targets = 0
+        var notKnown = 0
+        for (t in 1000..1700 step 5) {
+            targets++
+            val m = Cursor(file, map)
+            val got = index.resume(probe, m, t.toLong() * au, rate)
+            if (got < 0) notKnown++ else assertEquals("target $t: wrong place", field(index, "usedP"), m.at)
+        }
+        println("silence copy read: $notKnown of $targets NOT_KNOWN")
+        assertEquals(141, targets)
+        assertTrue("$notKnown of $targets NOT_KNOWN", notKnown <= 18)
+    }
+
     // The stretch 3000..5500 is in the file again at 9000, and the resume is put on the copy: the sample at 5500 is the
     // first that is not the file's. Returns the decoder, played on until the index has [size] samples, and the witness.
     private fun onTheCopy(size: Int): Pair<Decoder, Cursor> {
