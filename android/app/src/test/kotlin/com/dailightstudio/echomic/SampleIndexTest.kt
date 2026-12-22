@@ -683,10 +683,28 @@ class SampleIndexTest {
         c.feed(index, count)
         val at = c.at
         for (round in 1..2) {
+            val probed = c.probe.seeks
             assertEquals("round $round", SampleIndex.NOT_KNOWN, index.resume(c.probe, c, 100L * rate, rate))
             assertEquals(0, c.seeks)
             assertEquals(at, c.at)
-            assertTrue(c.probe.seeks >= 2)
+            // The anchors that disagreed are gone: each round asks the file again (fixes 1, item 2).
+            assertTrue("round $round: ${c.probe.seeks - probed} probes", c.probe.seeks - probed >= 2)
+        }
+    }
+
+    // A main extractor that lands one sample off the probe's (the same seek, the same file, and not the same sample):
+    // LOST, and what the anchors said is not what the extractor does, so they are gone (fixes 1, item 2).
+    @Test fun aMainExtractorOffByOneIsLostAndTheAnchorsAreGone() {
+        val count = 23_000
+        val linear = linear(secondsOf(count), count)
+        val probe = Cursor(count, linear)
+        val main = Cursor(count, { us -> linear(us) + 1 })
+        val index = SampleIndex()
+        probe.feed(index, count)
+        for (round in 1..2) {
+            val probed = probe.seeks
+            assertEquals("round $round", SampleIndex.LOST, index.resume(probe, main, 300L * rate, rate))
+            assertTrue("round $round: the anchors were used again, ${probe.seeks - probed} probes", probe.seeks - probed > 0)
         }
     }
 
@@ -701,6 +719,148 @@ class SampleIndexTest {
                 assertTrue("${case.name}, $sec s from $from: $got", got != 0L)
             }
         }
+    }
+
+    // Fixes 1, item 1. 394 samples from 464 are copied to 2511 (a file of 6725), a container that says 54 % of its
+    // length, and only the first 2510 samples are read. A resume for a target at sample 1392 makes its first probe
+    // land in the copy, which reads a run that is in the index once: a strong anchor (the extractor is on the copy,
+    // which the bytes cannot tell from the original). A resume for sample 600 then uses it. When the file has been
+    // read from 0 the run is in the index twice: a seek to that time lands on one of two places, no checkpoint. The
+    // anchor was used again for each resume near it, every one astray, for good.
+    private val count = 6_725
+    private val copyFrom = 464
+    private val copyTo = 2_511
+    private val copyLen = 394
+    private val copied = { i: Int -> music(if (i in copyTo until copyTo + copyLen) i - (copyTo - copyFrom) else i) }
+    private fun fileWithAnUnreadCopy() = Cursor(count, linear(secondsOf(count) * 54 / 100, count), copied)
+
+    /** The unread copy: the index of the first [copyTo] - 1 samples, and the anchor made in the copy is used. */
+    private fun anAnchorInTheUnreadCopy(): Pair<Cursor, SampleIndex> {
+        val c = fileWithAnUnreadCopy()
+        val index = SampleIndex()
+        c.feed(index, copyTo - 1)
+        index.resume(c.probe, c, 1_392L * au, rate)
+        val got = index.resume(c.probe, c, 600L * au, rate)
+        assertTrue("$got", got >= 0)
+        assertTrue("the seek did not land in the copy: ${c.at}", c.at in copyTo until copyTo + copyLen)
+        return c to index
+    }
+
+    @Test fun aStrongAnchorWhoseRunTheIndexNowHoldsTwiceIsNotUsed() {
+        val (c, index) = anAnchorInTheUnreadCopy()
+        c.seekTo(0)
+        index.atStart()
+        c.feed(index, count)  // the whole file is read now: where resume puts the extractor is where the frame says
+        assertEquals(count, index.size)
+        for (sample in 600..640 step 4) {
+            val got = index.resume(c.probe, c, sample.toLong() * au, rate)
+            if (got < 0) continue
+            val p = ((got - SampleIndex.warmFrames(rate)) / au).toInt()
+            assertEquals("target sample $sample: the frame says $p", p, c.at)
+        }
+    }
+
+    // The place a resume put the extractor on was another place with the same bytes: the anchor is not used again.
+    @Test fun anAnchorThatEndedAstrayIsProbedAgain() {
+        val (c, index) = anAnchorInTheUnreadCopy()
+        while (!index.astray && c.at < count) {  // read on, in the copy and past it
+            index.fed(c.hash(), c.timeUs())
+            c.advance()
+        }
+        assertTrue(index.astray)
+        val seeks = c.probe.seeks
+        index.resume(c.probe, c, 600L * au, rate)
+        assertTrue("the anchor that ended astray was used again", c.probe.seeks > seeks)
+    }
+
+    /**
+     * A seek map that is told where each seek lands: the first seek time asked lands on [landings][0], the next new
+     * one on [landings][1] and so on, then on [rest]; a time asked twice lands where it did. (What a probe asks is up to
+     * the search; where it lands is up to the file.)
+     */
+    private fun scripted(vararg landings: Int, rest: Int): (Long) -> Long {
+        val seen = HashMap<Long, Int>()
+        return { us -> seen.getOrPut(us) { if (seen.size < landings.size) landings[seen.size] else rest }.toLong() }
+    }
+
+    // Fixes 1, item 2. A file of 6000 samples, of which 4000 are read: a silence of 10 samples at 800 and, unread, one
+    // of 100 at 4000 and a copy of 700..798 at 4200. The first probe lands in the unread silence (it matches the read
+    // one at 800: a weak anchor whose upper bound is what was not read), the second on sample 690. For a target
+    // further on the next probe lands, at a later seek time, in the copy: a run that is in the index once, at 790,
+    // behind an anchor that is further on (800) and may be unread: the seek is on the copy, not at 790.
+    private val scriptBytes = { i: Int ->
+        when (i) {
+            in 800 until 810, in 4000 until 4100 -> 7
+            in 4200 until 4299 -> music(i - 4200 + 700)
+            else -> music(i)
+        }
+    }
+
+    @Test fun aStrongRunBehindAnAnchorThatMayBeUnreadIsACopyAndNotAPlace() {
+        val c = Cursor(6_000, scripted(4_050, 690, 4_290, rest = 6_000), scriptBytes)
+        val index = SampleIndex()
+        c.feed(index, 4_000)
+        val first = index.resume(c.probe, c, 712L * au, rate)
+        assertTrue("first: $first", first >= 0)
+        assertEquals(690, c.at)
+        val got = index.resume(c.probe, c, 862L * au, rate)
+        if (got >= 0) {
+            val p = ((got - SampleIndex.warmFrames(rate)) / au).toInt()
+            assertEquals("the frame says $p", p, c.at)
+        }
+    }
+
+    // Fixes 1, item 2. The seek times and where they land do not agree here (a map that goes back, which a table of
+    // contents nobody checked may do): a seek to 608 lands on 835, and one to 585 (before it) on the copy, which is
+    // unread (the anchor of the silence is further on, and may be unread). What is later than a landing that is past
+    // what was read is past as well: the anchor at 835 is not a checkpoint any more, and the next resume does not take it.
+    @Test fun anAnchorAfterALandingPastWhatWasReadIsNotACheckpointAnyMore() {
+        val c = Cursor(6_000, scripted(4_050, 590, 835, 4_285, rest = 6_000), scriptBytes)
+        val index = SampleIndex()
+        c.feed(index, 4_000)
+        assertTrue(index.resume(c.probe, c, 612L * au, rate) >= 0)  // t1: the silence, unread; t2: 590
+        assertTrue(index.resume(c.probe, c, 882L * au, rate) >= 0)  // 835
+        assertEquals(835, c.at)
+        index.resume(c.probe, c, 842L * au, rate)  // the copy
+        val got = index.resume(c.probe, c, 882L * au, rate)
+        if (got >= 0) {
+            val p = ((got - SampleIndex.warmFrames(rate)) / au).toInt()
+            assertEquals("the frame says $p", p, c.at)
+            assertTrue("the anchor at 835 was used", p != 835)
+        }
+    }
+
+    // Fixes 1, item 2. The first probe lands in the unread silence: it matches the read one at 800, and may be on what
+    // was not read, so the places it matches (800..802) are no upper bound. A seek to an earlier time lands on 850,
+    // which is in the index, once, past all of them: that is no conflict (the first one is on what was not read), and
+    // the search goes on to the place at 690.
+    @Test fun aSilenceThatMayBeUnreadSetsNoUpperBoundOnTheLandingsBeforeIt() {
+        val c = Cursor(6_000, scripted(4_050, 850, 690, rest = 6_000), scriptBytes)
+        val index = SampleIndex()
+        c.feed(index, 4_000)
+        val target = 712L * au
+        val got = index.resume(c.probe, c, target, rate)
+        assertTrue("$got", got >= 0)
+        assertEquals(690, c.at)
+        assertOnTheFrameItSays(c, got, target)
+    }
+
+    // Fixes 1, item 2. The decoder fed 3 samples before the index began ([lead]); a table of contents that says the
+    // first 30 s are the first samples (flat) sends the first probe to one of them. Its run is not in the index, but
+    // its tail is the index's head: it is not "past what was read", and the seeks after 30 s are still to be tried.
+    @Test fun aLandingInTheSamplesBeforeTheIndexIsNotPastWhatWasRead() {
+        val count = 4_000
+        val flatUs = 30_000_000L
+        val map = { us: Long -> if (us < flatUs) us * 2 / flatUs else 3 + (us - flatUs) * rate / (au * 1_000_000L) }
+        val c = Cursor(count, map)
+        val index = SampleIndex(lead = 3)
+        index.atStart()
+        c.feed(index, count)
+        assertEquals(count - 3, index.size)
+        val target = 700L * au
+        val got = index.resume(c.probe, c, target, rate)
+        assertTrue("$got", got >= 0)
+        assertOnTheFrameItSays(c, got, target)
     }
 
     private fun sampleBytes(i: Int): ByteBuffer = ByteBuffer.allocate(4).putInt(0, i * -1640531527)

@@ -80,7 +80,8 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     private val aSkip = ByteArray(ANCHORS)
     private val aStrong = BooleanArray(ANCHORS)
     private var aN = 0
-    private var softSize = 0  // the size of the index the anchors that are not strong were made at
+    private var softSize = 0  // the size of the index the anchors were made at (and last checked at)
+    private var usedT = -1L   // the seek time of the anchor the last [resume] put the extractor on; -1 = none
     // The last [scan]: runs that match (all of them, and those within the bounds), the first, the first and last within.
     private var sCount = 0
     private var sFirst = -1
@@ -103,6 +104,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         offsetUs = 0
         checked = true
         astray = false
+        usedT = -1
     }
 
     /** The extractor was moved by a seek nothing checked. */
@@ -110,6 +112,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         next = -1
         offsetUs = 0
         astray = false
+        usedT = -1
     }
 
     /**
@@ -127,6 +130,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             if (!checked) {
                 astray = true
                 next = -1
+                dropUsed()  // the place it was put on was not the one its bytes say
                 return t
             }
             // In order from the start, this is the file. What the index holds from here on was added after a
@@ -179,7 +183,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         val fromUs = if (forward) from * 1_000_000L / rate else Long.MIN_VALUE
         val low = times[g] - WINDOW_US
         if (low <= 0 || (forward && low < fromUs)) return NOT_KNOWN
-        dropSoft()
+        refresh()
         val meter = Meter()
         var pick = best(g, fromUs)
         if (pick < 0 || times[g] - times[aLo[pick]] > GOOD_US) {
@@ -213,6 +217,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         wait = 0
         offsetUs = times[p] - t
         checked = false
+        usedT = aT[pick]
         return minOf(frameOf(times[p], rate) + warmFrames(rate), frame)
     }
 
@@ -228,12 +233,19 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         return b
     }
 
-    /** Anchors that are not strong say what the index did not hold yet when they were made: gone once it grew. */
-    private fun dropSoft() {
+    /**
+     * The index grew since the anchors were made. Those that are not strong said what it did not hold yet: gone. A
+     * strong one said its run is in the index once, which the new samples may have made untrue (the run was in a
+     * part that was a copy of one not read yet): it is gone too, and a seek that lands on one of two places is not
+     * a place.
+     */
+    private fun refresh() {
         if (softSize == size) return
         var k = 0
         for (i in 0 until aN) {
             if (!aStrong[i]) continue
+            scan(hashes, aLo[i], 0, -1)
+            if (sCount != 1) continue
             if (k != i) {
                 aT[k] = aT[i]
                 aLo[k] = aLo[i]
@@ -245,6 +257,25 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         }
         aN = k
         softSize = size
+    }
+
+    /** The anchor the extractor was put on is not to be used again. */
+    private fun dropUsed() {
+        val t = usedT
+        usedT = -1
+        var k = 0
+        for (i in 0 until aN) {
+            if (aT[i] == t) continue
+            if (k != i) {
+                aT[k] = aT[i]
+                aLo[k] = aLo[i]
+                aHi[k] = aHi[i]
+                aSkip[k] = aSkip[i]
+                aStrong[k] = aStrong[i]
+            }
+            k++
+        }
+        aN = k
     }
 
     /** Probes the seek times that tell the place, until [best] is within [GOOD_US] of [g]. False: the anchors disagree. */

@@ -15,8 +15,8 @@ import java.util.TreeMap
  * and from the index which of those a run of [SampleIndex.RUN] hashes tells.
  *
  * Soundness is asked of every resume of every shape, strictly (P1 to P4). Closeness (P5) is asked of the shapes
- * that have nothing to confuse a search: no copy, no false sync, a map that is linear or a table of contents. Where
- * the search does not meet it, [exempt] says which class and why, and the count of that class has a ceiling.
+ * that have nothing to confuse a search: no copy, no false sync, a map that is linear, a table of contents or steps. Where
+ * the search does not meet it, [exemptWhy] says which class and why, and the count of that class has a ceiling.
  */
 class SampleIndexPropertyTest {
     private val rate = 44100
@@ -91,6 +91,9 @@ class SampleIndexPropertyTest {
     /** VBRI: [k] segments of the same time, a seek lands on the start of the one it is in. */
     private fun steps(claimedUs: Long, n: Int, k: Int): (Long) -> Long = { us -> (us * k / claimedUs) * n / k }
 
+    /** A table of contents nobody checked: the sample goes back as the time grows. */
+    private fun back(claimedUs: Long, n: Int): (Long) -> Long = { us -> n - 1 - us * n / claimedUs }
+
     private class Shape(
         val seed: Int,
         val n: Int,
@@ -107,7 +110,7 @@ class SampleIndexPropertyTest {
         val claimedUs: Long,
     ) {
         /** No copy, no false sync, a map that is linear or a table of contents: nothing to confuse a search. */
-        val clean get() = copies.isEmpty() && garbageKind == "none" && (mapKind == "linear" || mapKind == "toc")
+        val clean get() = copies.isEmpty() && garbageKind == "none" && (mapKind == "linear" || mapKind == "toc" || mapKind == "steps")
 
         val classes: List<String>
             get() = buildList {
@@ -142,14 +145,40 @@ class SampleIndexPropertyTest {
             for (i in 0 until len) file[dst + i] = file[src + i]
             copies += intArrayOf(src, dst, len)
         }
+        // In one shape of three, what was not read holds silence and copies of what was: a seek that lands there
+        // reads runs the index has (weak ones of silence, strong ones of the copies) and is on a place that is not in
+        // it. Drawn apart from [rnd], so that the rest of the shape is what it would be.
+        val tail = Random(seed * 104729L + 5)
+        if (read in 400..n - 700 && tail.nextInt(3) == 0) {
+            val inLen = 20 + tail.nextInt(180)
+            val inAt = tail.nextInt(read - inLen - SampleIndex.RUN)
+            for (i in inAt until inAt + inLen) file[i] = SILENCE
+            silences += intArrayOf(inAt, inLen)
+            var at = read + tail.nextInt(100)
+            repeat(1 + tail.nextInt(3)) {
+                val len = 20 + tail.nextInt(300)
+                if (at + len < n) {
+                    if (tail.nextBoolean()) {
+                        for (i in at until at + len) file[i] = SILENCE
+                        silences += intArrayOf(at, len)
+                    } else {
+                        val src = tail.nextInt(read - len)
+                        for (i in 0 until len) file[at + i] = file[src + i]
+                        copies += intArrayOf(src, at, len)
+                    }
+                    at += len + tail.nextInt(60)
+                }
+            }
+        }
         val percent = 50 + rnd.nextInt(151)
         val claimedUs = timeOf(n) * percent / 100
-        val kind = rnd.nextInt(3)
-        val mapKind = listOf("linear", "toc", "steps")[kind]
+        val kind = rnd.nextInt(4)
+        val mapKind = listOf("linear", "toc", "steps", "back")[kind]
         val map = when (kind) {
             0 -> linear(claimedUs, n)
             1 -> toc(claimedUs, n, rnd)
-            else -> steps(claimedUs, n, 20 + rnd.nextInt(181))
+            2 -> steps(claimedUs, n, 20 + rnd.nextInt(181))
+            else -> back(claimedUs, n)
         }
         val garbageKind = if (rnd.nextInt(10) == 0) listOf("every landing", "some landings")[rnd.nextInt(2)] else "none"
         val garbage: (Long) -> Boolean = when (garbageKind) {
@@ -207,21 +236,54 @@ class SampleIndexPropertyTest {
         var maxCalls = 0
         var maxProbes = 0
         var edgeAsked = 0
+        var grown = 0
     }
 
     /**
-     * P5 is not met by the search in one class, which is named here with its reason and counted (see the test for
-     * its ceiling): the nearest checkpoint the seeks can reach ([best]) is the last run before a silence that covers
-     * the limit [g] (every sample after the run's own first silent one up to [g] is silence). A seek lands on that run
-     * only in a window of a few samples of seek time, with silence of hundreds of samples on one side, and the other
-     * silences of the file make most probes say nothing, so [SampleIndex.PROBES_MAX] runs out (it ends on a run a few
-     * samples before it, which is a safe checkpoint, or on none). Nothing in the class is unsound: P1 to P4 are asked
-     * of it like of the rest.
+     * P5 is not met by the search in two classes, which are named here with their reasons and counted together (see
+     * the test for the ceiling). Nothing in them is unsound: P1 to P4 are asked of them like of the rest, and a
+     * resume that answers [SampleIndex.NOT_KNOWN] there is accepted: the caller starts from 0, as it does for any
+     * target the search does not find a place for.
+     *
+     * The silence edge: the nearest checkpoint the seeks can reach ([best]) is the last run before a silence that
+     * covers the limit [g] (every sample after the run's own first silent one up to [g] is silence). A seek lands on
+     * that run only in a window of a few samples of seek time, with silence of hundreds of samples on one side, and
+     * the other silences of the file make most probes say nothing, so [SampleIndex.PROBES_MAX] runs out (it ends on
+     * a run a few samples before it, which is a safe checkpoint, or on none).
+     *
+     * Steps over a silence: a map of segments (VBRI) lands on one sample per segment, and a silence lies between
+     * the nearest checkpoint and [g]. The landing before the silence reads a run that has a few silent samples
+     * at its end: it is in the index once, but it is no checkpoint (a weak anchor, at or before [g]). The search
+     * then looks after it, where the landings are in the silence (they say nothing) and the first checkpoint is
+     * past [g], and does not look before it, where the nearest checkpoint is. Looking before every weak anchor that
+     * is at or before [g] costs probes the other shapes need (two tests of [SampleIndexTest] fail with it).
      */
+    private fun exemptWhy(s: Shape, idx: IntArray, best: Int, g: Int): String? {
+        if (silenceEdge(idx, best, g)) return "the nearest checkpoint is the run before a silence that covers the limit"
+        if (s.mapKind == "steps") {
+            for (q in best + SampleIndex.RUN..g) if (idx[q] == SILENCE) return "steps, and a silence between the nearest checkpoint and the limit"
+        }
+        return null
+    }
+
     private fun silenceEdge(idx: IntArray, best: Int, g: Int): Boolean {
         if (best + SampleIndex.RUN > g) return false
         for (q in best + SampleIndex.RUN..g) if (idx[q] != SILENCE) return false
         return true
+    }
+
+    /** The run of [SampleIndex.RUN] hashes at [p] is in [idx] once, its samples differ, and the one before is not its first. */
+    private fun strongRun(idx: IntArray, p: Int): Boolean {
+        val r = SampleIndex.RUN
+        for (a in 0 until r) for (b in a + 1 until r) if (idx[p + a] == idx[p + b]) return false
+        if (p > 0 && idx[p - 1] == idx[p]) return false
+        var count = 0
+        for (i in 0..idx.size - r) {
+            var m = 0
+            while (m < r && idx[i + m] == idx[p + m]) m++
+            if (m == r) count++
+        }
+        return count == 1
     }
 
     private val failures = ArrayList<String>()
@@ -237,17 +299,31 @@ class SampleIndexPropertyTest {
         val s = shapeOf(seed, rnd)
         for (c in s.classes) stats.shapes.merge(c, 1, Int::plus)
         val index = SampleIndex(lead = s.lead)
-        val idx = s.file.copyOfRange(s.lead, s.read)
+        var idx = s.file.copyOfRange(s.lead, s.read)
         for (i in s.lead until s.read) index.fed(s.file[i], timeOf(i))
-        val size = idx.size
-        val times = LongArray(size) { timeOf(it + s.lead) }
+        var size = idx.size
+        var times = LongArray(size) { timeOf(it + s.lead) }
         val main = Fake(s.file, s.map, s.garbage, s.read)
         val probe = Fake(s.file, s.map, s.garbage, 0)
-        val reach = if (s.clean) reachable(s, idx) else BooleanArray(0)
+        var reach = if (s.clean) reachable(s, idx) else BooleanArray(0)
+        val growth = Random(seed * 7919L + 13)  // apart from rnd: the shapes and the targets are what they were
+        var read = s.read
         val span = s.n.toLong() * au
         var frame = 0L
         var from = -1L
         for (round in 1..3) {
+            if (round > 1 && read < s.n && growth.nextInt(2) == 0) {
+                // The decoder read on from 0, and the index grew: what the anchors said of it may not be true now.
+                read += 1 + growth.nextInt(s.n - read)
+                index.atStart()
+                for (i in 0 until read) index.fed(s.file[i], timeOf(i))
+                main.at = read
+                idx = s.file.copyOfRange(s.lead, read)
+                size = idx.size
+                times = LongArray(size) { timeOf(it + s.lead) }
+                if (s.clean) reach = reachable(s, idx)
+                stats.grown++
+            }
             if (round == 1 || rnd.nextInt(3) > 0) {
                 frame = (rnd.nextDouble() * span).toLong()
                 from = if (rnd.nextBoolean()) -1L else (rnd.nextDouble() * span).toLong()
@@ -314,6 +390,8 @@ class SampleIndexPropertyTest {
                     if (inside && targetUs - times[p] > DROP_MAX_US + SampleIndex.WARM_US + timeOf(1)) {
                         fail(s, round, "$where: dropped ${(targetUs - times[p]) / 1000} ms of a target in the read part")
                     }
+                    // The run the checkpoint is is in the index once (its samples differ, and it is not the end of a silence).
+                    if (!strongRun(idx, p)) fail(s, round, "$where: the run at sample $p is not a strong one in the index")
                     // P1, soundness: the extractor is on the sample the frame says.
                     if (main.at != p + s.lead) {
                         var same = s.copies.isNotEmpty()
@@ -322,6 +400,9 @@ class SampleIndexPropertyTest {
                         }
                         if (!same) {
                             fail(s, round, "$where: the extractor is on ${main.at}, the frame says ${p + s.lead}")
+                        } else if (main.at >= s.lead && main.at - s.lead + SampleIndex.RUN <= size) {
+                            // The copy is in the index: the run would be in it twice. Only what was not read (or the lead) is a copy.
+                            fail(s, round, "$where: the extractor is on ${main.at}, in the index, the frame says ${p + s.lead}")
                         } else {
                             stats.aliased++
                             checkAstray(s, round, index, idx, p, main.at - s.lead)
@@ -344,10 +425,10 @@ class SampleIndexPropertyTest {
                 }
                 if (best >= 0 && times[g] - times[best] <= SampleIndex.WINDOW_US) {
                     asked = true
-                    if (silenceEdge(idx, best, g)) stats.edgeAsked++
+                    if (exemptWhy(s, idx, best, g) != null) stats.edgeAsked++
                     val good = found && p >= 0 && times[g] - times[p] <= SampleIndex.WINDOW_US
                     if (!good) {
-                        val why = if (silenceEdge(idx, best, g)) "the nearest checkpoint is the run before a silence that covers the limit" else null
+                        val why = exemptWhy(s, idx, best, g)
                         val msg = "$s, resume $round: frame $frame from $from -> $got, nearest reachable ${times[g] - times[best]} ms " +
                             "before the limit" + (if (p >= 0) ", found ${times[g] - times[p]} ms" else "")
                         if (why == null) p5Failures.getOrPut("unexplained") { ArrayList() } += msg
@@ -401,7 +482,7 @@ class SampleIndexPropertyTest {
         for ((c, r) in stats.resumes) {
             println("  $c: ${r[0]} resumes, ${r[1]} found, ${r[2]} not known, ${r[3]} without a search, P5 asked ${r[4]}, exempt ${r[5]}")
         }
-        println("aliased (unread copy): ${stats.aliased}, astray set ${stats.aliasedAstray}, not decidable ${stats.aliasedUnseen}")
+        println("aliased (unread copy): ${stats.aliased}, astray set ${stats.aliasedAstray}, not decidable ${stats.aliasedUnseen}, grown ${stats.grown}")
         println("most calls in a resume ${stats.maxCalls}, most probes ${stats.maxProbes}")
         for ((why, list) in p5Failures) {
             println("P5 $why: ${list.size}")
@@ -412,13 +493,18 @@ class SampleIndexPropertyTest {
         val edge = p5Failures.entries.filter { it.key != "unexplained" }.sumOf { it.value.size }
         println("P5 exempt: $edge of ${stats.edgeAsked} asked in the class, ceiling $EXEMPT_CEILING")
         assertTrue("the exempt class grew: $edge", edge <= EXEMPT_CEILING)
+        println("aliased ceiling $ALIASED_CEILING")
+        assertTrue("an unread copy is the only place the extractor may not be on: ${stats.aliased} times", stats.aliased <= ALIASED_CEILING)
         assertTrue("the run is only worth something if it asked: ${stats.searched} searched", stats.searched >= 2000)
     }
 
     private companion object {
         const val SEEDS = 1500
 
-        /** Of the silence-edge class (see [silenceEdge]): 2 of its 14 closeness checks (of 711) at the time it was written. */
+        /** Of the two classes of [exemptWhy]: 2 of their 17 closeness checks (of 665 asked) at the time it was written, 1 of each. */
         const val EXEMPT_CEILING = 3
+
+        /** Resumes that left the extractor on an unread copy of the checkpoint, of 1500 shapes: 31 at the time it was written. */
+        const val ALIASED_CEILING = 40
     }
 }
