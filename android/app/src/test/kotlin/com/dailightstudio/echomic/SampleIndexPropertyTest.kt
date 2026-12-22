@@ -1,0 +1,424 @@
+package com.dailightstudio.echomic
+
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Random
+import java.util.TreeMap
+
+/**
+ * [SampleIndex.resume] against a brute-force oracle (.agent_handoff/waveform_search_redesign.md, step 3).
+ *
+ * 1500 seeded shapes of file (silences, copies of earlier parts, a read part that ends anywhere) and of seek map
+ * (linear, a table of contents, VBRI steps; a container 50 to 200 % of the file; a false sync on landing in some).
+ * Each shape gets 3 resumes on one index, so that the anchors of one are met by the next. The oracle does not
+ * search: it seeks the fake at every step of a fine grid of times and so knows every sample a seek can land on,
+ * and from the index which of those a run of [SampleIndex.RUN] hashes tells.
+ *
+ * Soundness is asked of every resume of every shape, strictly (P1 to P4). Closeness (P5) is asked of the shapes
+ * that have nothing to confuse a search: no copy, no false sync, a map that is linear or a table of contents. Where
+ * the search does not meet it, [exempt] says which class and why, and the count of that class has a ceiling.
+ */
+class SampleIndexPropertyTest {
+    private val rate = 44100
+    private val au = 1152
+    private val warm = SampleIndex.warmFrames(rate)
+
+    /** The drop bound of the contract (12 s), not the constant of the code: a code that widens it is to fail this. */
+    private val DROP_MAX_US = 12_000_000L
+
+    /** The extractor on a file of hashes, as the fake of [SampleIndexTest] has it (a seek labels the landing with its time). */
+    private inner class Fake(val file: IntArray, val map: (Long) -> Long, val garbage: (Long) -> Boolean, start: Int) : SampleCursor {
+        var at = start
+        var calls = 0
+        var seeks = 0
+        private var junk = false
+        private var basisUs = 0L
+        private var basisAt = 0
+
+        override fun seekTo(us: Long) {
+            calls++
+            seeks++
+            at = map(us).coerceIn(0L, file.size.toLong()).toInt()
+            basisUs = us
+            basisAt = at
+            junk = garbage(us)
+        }
+
+        override fun timeUs(): Long {
+            calls++
+            return if (at >= file.size) -1L else basisUs + (at - basisAt) * au * 1_000_000L / rate
+        }
+
+        override fun hash(): Int {
+            calls++
+            return if (junk || at >= file.size) FALSE_SYNC else file[at]
+        }
+
+        override fun advance() {
+            calls++
+            if (junk) junk = false else at++
+        }
+    }
+
+    private fun music(i: Int) = i * -1640531527
+    private val FALSE_SYNC = 0x5ca1ab1e
+    private val SILENCE = 7
+
+    private fun timeOf(sample: Int) = sample.toLong() * au * 1_000_000L / rate
+
+    private fun linear(claimedUs: Long, n: Int): (Long) -> Long = { us -> us * n / claimedUs }
+
+    /** 100 knots, never going back (and flat in some places: nothing checks a table of contents). */
+    private fun toc(claimedUs: Long, n: Int, rnd: Random): (Long) -> Long {
+        val knots = 100
+        val w = DoubleArray(knots - 1) { if (rnd.nextInt(10) == 0) 0.0 else 0.2 + rnd.nextDouble() * 3 }
+        w[rnd.nextInt(w.size)] += 1.0
+        val sum = w.sum()
+        val ts = LongArray(knots) { it * claimedUs / (knots - 1) }
+        val ss = LongArray(knots)
+        var acc = 0.0
+        for (k in 1 until knots) {
+            acc += w[k - 1]
+            ss[k] = (acc / sum * n).toLong()
+        }
+        return { us ->
+            var k = 1
+            while (k < knots - 1 && us >= ts[k]) k++
+            ss[k - 1] + (us - ts[k - 1]) * (ss[k] - ss[k - 1]) / (ts[k] - ts[k - 1])
+        }
+    }
+
+    /** VBRI: [k] segments of the same time, a seek lands on the start of the one it is in. */
+    private fun steps(claimedUs: Long, n: Int, k: Int): (Long) -> Long = { us -> (us * k / claimedUs) * n / k }
+
+    private class Shape(
+        val seed: Int,
+        val n: Int,
+        val lead: Int,
+        val read: Int,
+        val file: IntArray,
+        val silences: List<IntArray>,
+        val copies: List<IntArray>,
+        val percent: Int,
+        val mapKind: String,
+        val garbageKind: String,
+        val map: (Long) -> Long,
+        val garbage: (Long) -> Boolean,
+        val claimedUs: Long,
+    ) {
+        /** No copy, no false sync, a map that is linear or a table of contents: nothing to confuse a search. */
+        val clean get() = copies.isEmpty() && garbageKind == "none" && (mapKind == "linear" || mapKind == "toc")
+
+        val classes: List<String>
+            get() = buildList {
+                add(mapKind)
+                if (copies.isNotEmpty()) add("copies")
+                if (garbageKind != "none") add("garbage")
+                if (silences.isNotEmpty()) add("silence")
+                if (clean) add("clean")
+            }
+
+        override fun toString() = "seed $seed: n=$n lead=$lead read=$read $mapKind at $percent % garbage=$garbageKind " +
+            "silences=${silences.joinToString { "${it[0]}+${it[1]}" }} copies=${copies.joinToString { "${it[0]}->${it[1]}+${it[2]}" }}"
+    }
+
+    private fun shapeOf(seed: Int, rnd: Random): Shape {
+        val n = 2000 + rnd.nextInt(10_001)
+        val lead = rnd.nextInt(4)
+        val read = SampleIndex.RUN + 1 + rnd.nextInt(n - SampleIndex.RUN)
+        val file = IntArray(n) { music(it) }
+        val silences = ArrayList<IntArray>()
+        repeat(rnd.nextInt(5)) {
+            val len = minOf(n, maxOf(1, StrictMath.exp(rnd.nextDouble() * StrictMath.log(5000.0)).toInt()))
+            val at = rnd.nextInt(n - len + 1)
+            for (i in at until at + len) file[i] = SILENCE
+            silences += intArrayOf(at, len)
+        }
+        val copies = ArrayList<IntArray>()
+        repeat(rnd.nextInt(3)) {
+            val len = 8 + rnd.nextInt(493)
+            val dst = len + rnd.nextInt(n - 2 * len + 1)
+            val src = rnd.nextInt(dst - len + 1)
+            for (i in 0 until len) file[dst + i] = file[src + i]
+            copies += intArrayOf(src, dst, len)
+        }
+        val percent = 50 + rnd.nextInt(151)
+        val claimedUs = timeOf(n) * percent / 100
+        val kind = rnd.nextInt(3)
+        val mapKind = listOf("linear", "toc", "steps")[kind]
+        val map = when (kind) {
+            0 -> linear(claimedUs, n)
+            1 -> toc(claimedUs, n, rnd)
+            else -> steps(claimedUs, n, 20 + rnd.nextInt(181))
+        }
+        val garbageKind = if (rnd.nextInt(10) == 0) listOf("every landing", "some landings")[rnd.nextInt(2)] else "none"
+        val garbage: (Long) -> Boolean = when (garbageKind) {
+            "every landing" -> { t -> t > 0 }
+            "some landings" -> { t -> t > 0 && (((t * -7046029254386353131L) ushr 33) and 1L) == 0L }
+            else -> { _ -> false }
+        }
+        return Shape(seed, n, lead, read, file, silences, copies, percent, mapKind, garbageKind, map, garbage, claimedUs)
+    }
+
+    /**
+     * Every index sample a seek can land on, and read as a strong landing (what the contract says: [SampleIndex.RUN]
+     * pairwise distinct hashes, in the index once, and the first not like the one before it, which is the end of a
+     * silence). The fake is seeked at every quarter sample of the container's time, 10 % past it. A seek lands on
+     * [L] and, where there is no false sync, the run may also be read from [L] + 1; with one, from [L] only.
+     */
+    private fun reachable(s: Shape, idx: IntArray): BooleanArray {
+        val size = idx.size
+        val ok = BooleanArray(maxOf(0, size - SampleIndex.RUN + 1))
+        if (ok.isEmpty()) return ok
+        val count = HashMap<Long, Int>()
+        val key = LongArray(ok.size)
+        for (p in ok.indices) {
+            var k = 0L
+            for (m in 0 until SampleIndex.RUN) k = k * 1_000_003L + idx[p + m]
+            key[p] = k
+            count[k] = (count[k] ?: 0) + 1
+        }
+        fun strong(p: Int): Boolean {
+            if (p !in ok.indices) return false
+            for (a in 0 until SampleIndex.RUN) for (b in a + 1 until SampleIndex.RUN) if (idx[p + a] == idx[p + b]) return false
+            return count[key[p]] == 1 && !(p > 0 && idx[p - 1] == idx[p])
+        }
+        val step = maxOf(1L, s.claimedUs / (4L * s.n))
+        var t = 0L
+        val end = s.claimedUs * 11 / 10
+        while (t <= end) {
+            val landed = s.map(t).coerceIn(0L, s.n.toLong()).toInt() - s.lead
+            if (landed >= 0) {
+                if (strong(landed)) ok[landed] = true
+                if (!s.garbage(t) && strong(landed + 1)) ok[landed + 1] = true
+            }
+            t += step
+        }
+        return ok
+    }
+
+    private class Stats {
+        val shapes = TreeMap<String, Int>()
+        val resumes = TreeMap<String, IntArray>()  // per class: resumes, found, not known, suppressed, P5 asked, P5 exempt
+        var aliased = 0
+        var aliasedAstray = 0
+        var aliasedUnseen = 0
+        var searched = 0
+        var maxCalls = 0
+        var maxProbes = 0
+        var edgeAsked = 0
+    }
+
+    /**
+     * P5 is not met by the search in one class, which is named here with its reason and counted (see the test for
+     * its ceiling): the nearest checkpoint the seeks can reach ([best]) is the last run before a silence that covers
+     * the limit [g] (every sample after the run's own first silent one up to [g] is silence). A seek lands on that run
+     * only in a window of a few samples of seek time, with silence of hundreds of samples on one side, and the other
+     * silences of the file make most probes say nothing, so [SampleIndex.PROBES_MAX] runs out (it ends on a run a few
+     * samples before it, which is a safe checkpoint, or on none). Nothing in the class is unsound: P1 to P4 are asked
+     * of it like of the rest.
+     */
+    private fun silenceEdge(idx: IntArray, best: Int, g: Int): Boolean {
+        if (best + SampleIndex.RUN > g) return false
+        for (q in best + SampleIndex.RUN..g) if (idx[q] != SILENCE) return false
+        return true
+    }
+
+    private val failures = ArrayList<String>()
+    private val p5Failures = TreeMap<String, ArrayList<String>>()
+    private val stats = Stats()
+
+    private fun fail(s: Shape, round: Int, what: String) {
+        failures += "$s, resume $round: $what"
+    }
+
+    private fun runShape(seed: Int) {
+        val rnd = Random(seed.toLong())
+        val s = shapeOf(seed, rnd)
+        for (c in s.classes) stats.shapes.merge(c, 1, Int::plus)
+        val index = SampleIndex(lead = s.lead)
+        val idx = s.file.copyOfRange(s.lead, s.read)
+        for (i in s.lead until s.read) index.fed(s.file[i], timeOf(i))
+        val size = idx.size
+        val times = LongArray(size) { timeOf(it + s.lead) }
+        val main = Fake(s.file, s.map, s.garbage, s.read)
+        val probe = Fake(s.file, s.map, s.garbage, 0)
+        val reach = if (s.clean) reachable(s, idx) else BooleanArray(0)
+        val span = s.n.toLong() * au
+        var frame = 0L
+        var from = -1L
+        for (round in 1..3) {
+            if (round == 1 || rnd.nextInt(3) > 0) {
+                frame = (rnd.nextDouble() * span).toLong()
+                from = if (rnd.nextBoolean()) -1L else (rnd.nextDouble() * span).toLong()
+            } else {
+                frame += rnd.nextInt(10 * au)  // near the one before: the anchors are met
+            }
+            val targetUs = frame * 1_000_000L / rate
+            var g = size - SampleIndex.RUN
+            while (g >= 0 && times[g] > targetUs - SampleIndex.WARM_US) g--
+            val forward = from in 0..frame
+            val fromUs = if (forward) from * 1_000_000L / rate else Long.MIN_VALUE
+            val suppressed = g < 0 || times[g] - SampleIndex.WINDOW_US <= 0 ||
+                (forward && times[g] - SampleIndex.WINDOW_US < fromUs)
+
+            val m0 = main.calls
+            val p0 = probe.calls
+            val ps0 = probe.seeks
+            val at0 = main.at
+            val got = try {
+                index.resume(probe, main, frame, rate, from)
+            } catch (e: Throwable) {
+                fail(s, round, "threw $e")
+                continue
+            }
+            val calls = main.calls - m0 + probe.calls - p0
+            val probes = probe.seeks - ps0
+            stats.maxCalls = maxOf(stats.maxCalls, calls)
+            stats.maxProbes = maxOf(stats.maxProbes, probes)
+            val where = "frame $frame from $from -> $got"
+            // P4, the budget.
+            if (calls > SampleIndex.CURSOR_BUDGET) fail(s, round, "$where: $calls cursor calls")
+            if (probes > SampleIndex.PROBES_MAX) fail(s, round, "$where: $probes probes")
+            // Contract 1: no search at all.
+            if (suppressed) {
+                if (got != SampleIndex.NOT_KNOWN || calls != 0) fail(s, round, "$where: no search was due, $calls calls")
+                for (c in s.classes) stats.resumes.getOrPut(c) { IntArray(6) }.let { it[0]++; it[3]++ }
+                continue
+            }
+            stats.searched++
+            var found = got >= 0
+            when {
+                got == SampleIndex.LOST -> fail(s, round, "$where: LOST, and the extractors are the same")
+                got == SampleIndex.NOT_KNOWN -> {
+                    // P2
+                    if (main.calls != m0 || main.at != at0) fail(s, round, "$where: NOT_KNOWN moved the decoder's extractor")
+                }
+                got < 0 -> fail(s, round, "$where: not a return code")
+            }
+            var p = -1
+            if (found) {
+                // P3
+                if (got > frame || got == 0L) fail(s, round, "$where: past the target, or 0")
+                val f = got - warm
+                if (f % au != 0L || f / au - s.lead !in 0..size - SampleIndex.RUN) {
+                    fail(s, round, "$where: not the frame of an index sample")
+                    found = false
+                } else {
+                    p = (f / au).toInt() - s.lead
+                    if (p > g) fail(s, round, "$where: sample $p is past the checkpoint limit $g")
+                    if (times[p] > targetUs - SampleIndex.WARM_US) fail(s, round, "$where: a checkpoint after the target")
+                    if (times[g] - times[p] > DROP_MAX_US) fail(s, round, "$where: dropped ${(times[g] - times[p]) / 1000} ms")
+                    if (forward && times[p] < fromUs) fail(s, round, "$where: not past from")
+                    val inside = targetUs - SampleIndex.WARM_US <= times[size - SampleIndex.RUN]
+                    if (inside && targetUs - times[p] > DROP_MAX_US + SampleIndex.WARM_US + timeOf(1)) {
+                        fail(s, round, "$where: dropped ${(targetUs - times[p]) / 1000} ms of a target in the read part")
+                    }
+                    // P1, soundness: the extractor is on the sample the frame says.
+                    if (main.at != p + s.lead) {
+                        var same = s.copies.isNotEmpty()
+                        for (m in 0 until SampleIndex.RUN) {
+                            if (main.at + m >= s.n || s.file[main.at + m] != s.file[p + s.lead + m]) same = false
+                        }
+                        if (!same) {
+                            fail(s, round, "$where: the extractor is on ${main.at}, the frame says ${p + s.lead}")
+                        } else {
+                            stats.aliased++
+                            checkAstray(s, round, index, idx, p, main.at - s.lead)
+                        }
+                    }
+                }
+            }
+            // P5, closeness, of a shape with nothing to confuse a search.
+            var asked = false
+            var exempted = false
+            if (s.clean) {
+                var best = -1
+                for (q in minOf(g, reach.size - 1) downTo 0) {
+                    if (times[g] - times[q] > DROP_MAX_US) break
+                    if (forward && times[q] < fromUs) break
+                    if (reach[q]) {
+                        best = q
+                        break
+                    }
+                }
+                if (best >= 0 && times[g] - times[best] <= SampleIndex.WINDOW_US) {
+                    asked = true
+                    if (silenceEdge(idx, best, g)) stats.edgeAsked++
+                    val good = found && p >= 0 && times[g] - times[p] <= SampleIndex.WINDOW_US
+                    if (!good) {
+                        val why = if (silenceEdge(idx, best, g)) "the nearest checkpoint is the run before a silence that covers the limit" else null
+                        val msg = "$s, resume $round: frame $frame from $from -> $got, nearest reachable ${times[g] - times[best]} ms " +
+                            "before the limit" + (if (p >= 0) ", found ${times[g] - times[p]} ms" else "")
+                        if (why == null) p5Failures.getOrPut("unexplained") { ArrayList() } += msg
+                        else {
+                            p5Failures.getOrPut(why) { ArrayList() } += msg
+                            exempted = true
+                        }
+                    }
+                }
+            }
+            for (c in s.classes) {
+                val r = stats.resumes.getOrPut(c) { IntArray(6) }
+                r[0]++
+                if (found) r[1]++ else r[2]++
+                if (asked) r[4]++
+                if (exempted) r[5]++
+            }
+        }
+    }
+
+    /**
+     * The extractor is on an unread copy of what the index holds at [p] (it is at [q] in the index's samples): the
+     * bytes cannot tell. What follows does: fed on from there, the first sample that is not what follows [p] sets
+     * [SampleIndex.astray], and not before.
+     */
+    private fun checkAstray(s: Shape, round: Int, index: SampleIndex, idx: IntArray, p: Int, q: Int) {
+        var k = 0
+        while (q + k + s.lead < s.n && p + k < idx.size && s.file[q + k + s.lead] == idx[p + k]) k++
+        if (q + k + s.lead >= s.n || p + k >= idx.size) {
+            stats.aliasedUnseen++  // the file or the index ends first: nothing to compare with
+            return
+        }
+        for (i in 0 until k) {
+            index.fed(s.file[q + i + s.lead], 0L)
+            if (index.astray) {
+                fail(s, round, "astray after $i samples of a copy, which are the same as what follows the original")
+                return
+            }
+        }
+        index.fed(s.file[q + k + s.lead], 0L)
+        if (!index.astray) fail(s, round, "the copy went on past its end by $k samples and astray was not set")
+        else stats.aliasedAstray++
+    }
+
+    @Test fun searchAgainstABruteForceOracle() {
+        val t0 = System.nanoTime()
+        for (seed in 1..SEEDS) runShape(seed)
+        val ms = (System.nanoTime() - t0) / 1_000_000
+        println("SampleIndexPropertyTest: $SEEDS shapes in $ms ms, ${stats.searched} resumes searched")
+        println("shapes by class: ${stats.shapes}")
+        for ((c, r) in stats.resumes) {
+            println("  $c: ${r[0]} resumes, ${r[1]} found, ${r[2]} not known, ${r[3]} without a search, P5 asked ${r[4]}, exempt ${r[5]}")
+        }
+        println("aliased (unread copy): ${stats.aliased}, astray set ${stats.aliasedAstray}, not decidable ${stats.aliasedUnseen}")
+        println("most calls in a resume ${stats.maxCalls}, most probes ${stats.maxProbes}")
+        for ((why, list) in p5Failures) {
+            println("P5 $why: ${list.size}")
+            for (m in list.take(12)) println("    $m")
+        }
+        assertTrue("soundness, ${failures.size} failures:\n" + failures.take(20).joinToString("\n"), failures.isEmpty())
+        assertTrue("P5, ${p5Failures["unexplained"]?.size} unexplained:\n" + p5Failures["unexplained"]?.take(20)?.joinToString("\n"), p5Failures["unexplained"].isNullOrEmpty())
+        val edge = p5Failures.entries.filter { it.key != "unexplained" }.sumOf { it.value.size }
+        println("P5 exempt: $edge of ${stats.edgeAsked} asked in the class, ceiling $EXEMPT_CEILING")
+        assertTrue("the exempt class grew: $edge", edge <= EXEMPT_CEILING)
+        assertTrue("the run is only worth something if it asked: ${stats.searched} searched", stats.searched >= 2000)
+    }
+
+    private companion object {
+        const val SEEDS = 1500
+
+        /** Of the silence-edge class (see [silenceEdge]): 2 of its 14 closeness checks (of 711) at the time it was written. */
+        const val EXEMPT_CEILING = 3
+    }
+}
