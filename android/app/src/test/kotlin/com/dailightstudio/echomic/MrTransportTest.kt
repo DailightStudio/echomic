@@ -139,6 +139,7 @@ class MrTransportTest {
             if (index == null) index = SampleIndex(lead = cursor.au)
         }
 
+        override val hasCheckpoints: Boolean get() = index != null
         override val astray: Boolean get() = index?.astray == true
 
         // As PcmDecoder does it. The audio that follows is that of the sample the extractor is on, whatever the
@@ -516,6 +517,33 @@ class MrTransportTest {
         assertTrue(errors.isEmpty())
     }
 
+    // Round 10, item 1. 783 s, the container 14 % short, silence from 262 s to 314 s and a silent intro of 40
+    // samples (a second): read to 261 s, back to 60 s, then 264 s. The probe lands in silence that was not read and
+    // the silence of the intro matched it, so the search never learnt it was past the end: no checkpoint, a read
+    // from 0 (or a drop of 200 s).
+    @Test fun aSeekPastWhatWasReadIntoSilenceStartsFromTheLastCheckpointWhateverSilenceWasReadBefore() {
+        val sr = 44100
+        val nat = FakeNative()
+        val silent = (262L * sr / AU).toInt()..(314L * sr / AU).toInt()
+        val src = FakeSource(
+            "a", 783 * sr, claimedFrames = (783L * sr * 86 / 100).toInt(),
+            bytes = { if (it < 40 || it in silent) 7 else it * -1640531527 },
+        )
+        val t = make(nat, mapOf("a" to { src }))
+        load(t, "a", 783_000, decoded = true)
+        assertEquals(258L * sr, seekLandsAt(t, nat, 258_000))
+        waitFor("a full ring") { full(nat) }
+        assertEquals(60L * sr, seekLandsAt(t, nat, 60_000))
+        waitFor("a full ring") { full(nat) }
+        val before = src.reads
+        assertEquals(264L * sr, seekLandsAt(t, nat, 264_000))
+        waitFor("a full ring") { full(nat) }
+        val dropped = src.reads - before - nat.pushed
+        assertTrue("the seek to 264 s read and dropped $dropped frames", dropped < 8 * sr)
+        assertEquals(emptyList<String>(), logged().filter { it.startsWith("seekTo") })
+        assertTrue(errors.isEmpty())
+    }
+
     // Item 5. Every decoder kept an index of what it fed its codec. Only a seek by decoding goes by it, and only
     // the transport seeks that way: it asks for it (the peaks pass and file echo do not: PeaksTest,
     // FileEchoRenderTest), and a source that was not asked has no checkpoints to give.
@@ -524,9 +552,11 @@ class MrTransportTest {
         val t = make(FakeNative(), mapOf("a" to { src }))
         load(t, "a")
         assertEquals(1, src.kept)
+        assertTrue(src.hasCheckpoints)
         val alone = FakeSource("b", 600 * 44100)
         val buf = FloatArray(MrTransport.CHUNK_FRAMES * 2)
         while (alone.read(buf) > 0) { }
+        assertFalse(alone.hasCheckpoints)
         assertEquals(-1L, alone.resumeAt(300L * 44100, 600L * 44100))
         assertEquals(emptyList<String>(), logged().filter { it.startsWith("seekTo") })
     }

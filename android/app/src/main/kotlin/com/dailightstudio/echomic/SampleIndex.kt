@@ -27,8 +27,12 @@ internal interface SampleCursor {
  *    target, that is the checkpoint; elsewhere, the seek is tried again with the time corrected by how far off
  *    it was;
  *  - the run is not there: the probe landed past what was read, the next one is earlier;
- *  - the run tells nothing (silence is the same bytes over and over, a loop is there twice): the place may well
- *    be the right one, so the next probe is a fraction of a second beside it, inside the window.
+ *  - the run tells nothing (a loop is there twice): the place may well be the right one, so the next probe is a
+ *    fraction of a second beside it, inside the window.
+ * Silence is never evidence of place (round 10): the same bytes over and over, it matches any silence that was
+ * read. A probe that lands in a run of alike samples goes on, to the first sample that differs ([MAX_ALIKE] at
+ * most), and the run that starts there is what is looked for; the checkpoint is that sample, never one inside the
+ * silence. When the silence outlasts the bound, it is unread unless the index holds as long a silence itself.
  * The decoder's own extractor is moved only once the place is found, so a search that finds nothing leaves the
  * decoder where it was, to go on from there.
  *
@@ -149,10 +153,14 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         }
         if (x < 0) return NOT_KNOWN
         val j = found
-        // The decoder's extractor, to the same place: on the first sample of the run.
+        // The decoder's extractor, to the same place: on the first sample of the run, past the silence the probe
+        // went by. That sample is checked, and it is not one of a run of alike samples: any silence matches any.
         next = -1
         astray = false
         main.seekTo(x)
+        repeat(foundSkip) {
+            if (main.timeUs() >= 0) main.advance()
+        }
         val t = main.timeUs()
         if (t < 0 || main.hash() != hashes[j]) return LOST
         next = j
@@ -162,7 +170,8 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         return frameOf(times[j], rate) + warmFrames(rate)
     }
 
-    private var found = -1  // by [search]: the indexed sample the probe is on
+    private var found = -1      // by [search]: the indexed sample the run starts at
+    private var foundSkip = 0   // by [search]: the alike samples the probe went by from where the seek landed
 
     /** The time to seek to for a sample whose time is in [low]..[top]; -1 when [TRIES] probes found none. */
     private fun search(probe: SampleCursor, low: Long, top: Long): Long {
@@ -180,11 +189,17 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                 val t = times[j]
                 if (t in low..top) {
                     found = j
+                    foundSkip = skipped
                     return x
                 }
                 if (t < low) before = maxOf(before, x) else past = minOf(past, x)
-                if (t > 0) slope = x.toDouble() / t
-                x = if (t > 0) (aim * slope).toLong() else x * 2  // exact at once when the map is a straight line
+                if (skipped > 0) {
+                    // The sample after the silence says little of where the seek landed: between the two.
+                    x = if (t < low) before else past
+                } else {
+                    if (t > 0) slope = x.toDouble() / t
+                    x = if (t > 0) (aim * slope).toLong() else x * 2  // exact at once when the map is a straight line
+                }
             } else if (j == UNREAD) {
                 past = minOf(past, x)
                 x = past
@@ -205,31 +220,63 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         return -1
     }
 
+    private var skipped = 0  // by [locate]: the alike samples it went by before the run it answers for
+
     /**
-     * Reads [RUN] samples at the cursor and looks for that run in the index, always: a run of samples that are
-     * alike (silence) is unread when the index does not hold it, as any other. [UNREAD]: the file ends here, or the
-     * run is not in the index. [AMBIGUOUS]: the run is there more than once, or two of its samples are alike and it
-     * is there: it says nothing about where it is. Otherwise the place it is at.
+     * Looks for the run that starts at the cursor in the index, always: a run that is not in the index is unread, as
+     * any other. A cursor on samples that are alike (silence) goes on to the first that differs, [skipped] samples
+     * on, and the run is the one that starts there (at most [MAX_ALIKE] of them: past that, silence is unread unless
+     * the index holds a silence as long, which says nothing). [UNREAD]: the file ends here, or the run is not in the
+     * index. [AMBIGUOUS]: the run is there more than once, or two of its samples are alike and it is there: it says
+     * nothing about where it is. Otherwise the index of the run's first sample.
      */
     private fun locate(cursor: SampleCursor): Int {
+        skipped = 0
+        if (cursor.timeUs() < 0) return UNREAD
+        val first = cursor.hash()
+        var n = 0
+        while (n < MAX_ALIKE && cursor.timeUs() >= 0 && cursor.hash() == first) {
+            n++
+            cursor.advance()
+        }
+        if (cursor.timeUs() < 0) return UNREAD
+        if (n >= MAX_ALIKE) return if (longestStretchOf(first) >= MAX_ALIKE) AMBIGUOUS else UNREAD
+        var k = 0
+        if (n == 1) {  // not alike with the next: the first sample is the run's own
+            run[0] = first
+            k = 1
+        } else {
+            skipped = n
+        }
         var alike = false
-        for (k in 0 until RUN) {
+        while (k < RUN) {
             if (cursor.timeUs() < 0) return UNREAD
             val h = cursor.hash()
             for (m in 0 until k) if (run[m] == h) alike = true
-            run[k] = h
+            run[k++] = h
             cursor.advance()
         }
         var at = UNREAD
         for (i in 0..size - RUN) {
-            var k = 0
-            while (k < RUN && hashes[i + k] == run[k]) k++
-            if (k == RUN) {
+            var m = 0
+            while (m < RUN && hashes[i + m] == run[m]) m++
+            if (m == RUN) {
                 if (at >= 0) return AMBIGUOUS
                 at = i
             }
         }
         return if (alike && at >= 0) AMBIGUOUS else at
+    }
+
+    /** The most samples in a row in the index that have the hash [h]. */
+    private fun longestStretchOf(h: Int): Int {
+        var best = 0
+        var cur = 0
+        for (i in 0 until size) {
+            cur = if (hashes[i] == h) cur + 1 else 0
+            if (cur > best) best = cur
+        }
+        return best
     }
 
     companion object {
@@ -243,6 +290,9 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
 
         /** Samples in a row that have to match. */
         const val RUN = 8
+
+        /** Alike samples a probe goes by to the first that differs: 107 s of MP3 at 44.1 kHz. */
+        const val MAX_ALIKE = 4096
 
         /** How far before the target a checkpoint may be: what is left is decoded and dropped. */
         const val WINDOW_US = 4_000_000L
@@ -284,7 +334,8 @@ internal class Checkpoints(private val main: SampleCursor, private val openProbe
     private var probe: SampleCursor? = null
     private var fedFromStart = 0  // samples fed since the first of the file; -1 after a seek to anywhere else
 
-    val keeping: Boolean get() = index != null
+    /** Set by [keep] only: nothing else makes the index. */
+    val hasCheckpoints: Boolean get() = index != null
     val probing: Boolean get() = probe != null
     val astray: Boolean get() = index?.astray == true
 

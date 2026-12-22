@@ -38,6 +38,9 @@ interface PcmSource : AutoCloseable {
      */
     fun keepCheckpoints() {}
 
+    /** Whether [keepCheckpoints] was called: a source that was not asked holds nothing of the kind. */
+    val hasCheckpoints: Boolean get() = false
+
     /**
      * After [resumeAt]: what was read since is not what follows that place in the file, so the place was another
      * (a part of the file that is there twice, byte for byte). The frames counted from it are wrong.
@@ -200,6 +203,8 @@ class PcmDecoder private constructor(private val attach: (MediaExtractor) -> Uni
 
     // The samples the codec has had already are not hashed again: the index starts after them.
     override fun keepCheckpoints() = checkpoints.keep()
+
+    override val hasCheckpoints: Boolean get() = checkpoints.hasCheckpoints
 
     override val astray: Boolean get() = checkpoints.astray
 

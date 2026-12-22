@@ -37,8 +37,9 @@ class PeaksTest {
             return n
         }
         override fun seekTo(us: Long) {}
-        var checkpoints = 0
-        override fun keepCheckpoints() { checkpoints++ }
+        private val checkpoints = unusedCheckpoints()
+        override fun keepCheckpoints() = checkpoints.keep()
+        override val hasCheckpoints: Boolean get() = checkpoints.hasCheckpoints
         override fun close() { closed = true }
     }
 
@@ -56,7 +57,7 @@ class PeaksTest {
         val src = FakeSource(2_000_000)
         assertNull(run(src).code)
         assertTrue(src.closed)
-        assertEquals(0, src.checkpoints)
+        assertFalse(src.hasCheckpoints)
     }
 
     @Test fun spikeLandsInExpectedBucketAndBlocksStayBounded() {

@@ -44,8 +44,9 @@ class FileEchoRenderTest {
             return n
         }
         override fun seekTo(us: Long) {}
-        var checkpoints = 0
-        override fun keepCheckpoints() { checkpoints++ }
+        private val checkpoints = unusedCheckpoints()
+        override fun keepCheckpoints() = checkpoints.keep()
+        override val hasCheckpoints: Boolean get() = checkpoints.hasCheckpoints
         override fun close() { closed = true }
     }
 
@@ -112,7 +113,7 @@ class FileEchoRenderTest {
     @Test fun theRenderDecoderKeepsNoCheckpoints() {
         val src = FakeSource(20_000)
         assertEquals("done", run(src).code)
-        assertEquals(0, src.checkpoints)
+        assertFalse(src.hasCheckpoints)
     }
 
     @Test fun writeFailuresOnAFullDiskAreNoSpaceNotWriteFailed() {

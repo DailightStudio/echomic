@@ -209,6 +209,76 @@ class SampleIndexTest {
         }
     }
 
+    // Round 10, item 1. Silence is the same bytes everywhere: a run of it matched any silence that was read (a 0.21 s
+    // silent intro is enough), so the search was AMBIGUOUS inside silence that was not read, never learnt that it
+    // was past the end, and gave up. The round 9 case, with silent samples at the start of the file.
+    @Test fun silenceThatWasNotReadIsUnreadWhateverSilenceWasReadBefore() {
+        val count = 29_974  // 783 s
+        val readTo = 10_000  // 261 s
+        val silent = readTo until readTo + 1_990  // 52 s
+        for (intro in listOf(0, 8, 40)) {
+            val c = Cursor(count, linear(secondsOf(count) * 86 / 100, count), { i ->
+                if (i < intro || i in silent) 7 else i * -1640531527
+            })
+            val index = SampleIndex()
+            c.feed(index, readTo)
+            assertOnTheFrameItSays(c, index.resume(c.probe, c, 60L * rate, rate), 60L * rate)
+            val got = index.resume(c.probe, c, 264L * rate, rate)
+            assertTrue("$intro silent samples at the start: $got", got >= 0)
+            assertEquals("$intro", c.at.toLong() * au + SampleIndex.warmFrames(rate), got)
+            assertTrue("$intro: dropped ${264L * rate - got} frames", got <= 264L * rate && 264L * rate - got < 8L * rate)
+        }
+    }
+
+    // Silence that is in the read part and goes on past its end: the probe lands in what was not read, and the
+    // silence that was read is no evidence of where. Also silence that is read, with music after it.
+    @Test fun silenceBothInsideTheReadPartAndPastItsEndIsFoundByTheMusicBeforeIt() {
+        val count = 29_974
+        val readTo = 10_000
+        for (inside in listOf(8, 38, 76)) for (percent in listOf(86, 100, 200)) for (intro in listOf(0, 40)) {
+            val silent = readTo - inside until readTo + 1_990
+            val c = Cursor(count, linear(secondsOf(count) * percent / 100, count), { i ->
+                if (i < intro || i in silent) 7 else i * -1640531527
+            })
+            val index = SampleIndex()
+            c.feed(index, readTo)
+            val name = "$inside silent samples read, container at $percent %, $intro at the start"
+            val got = index.resume(c.probe, c, 264L * rate, rate)
+            assertTrue("$name: $got", got >= 0)
+            assertEquals(name, c.at.toLong() * au + SampleIndex.warmFrames(rate), got)
+            assertFalse("$name: sample ${c.at}", c.at in silent)
+            assertTrue("$name: dropped ${264L * rate - got} frames", got <= 264L * rate && 264L * rate - got < 13L * rate)
+        }
+    }
+
+    // Round 10, item 2. PcmDecoder cannot be built on the JVM, so what it does is read in what it is: the index is
+    // made in [Checkpoints.keep] and nowhere else, and PcmDecoder calls that from [PcmSource.keepCheckpoints] only
+    // (not in its init, not in open): so a decoder nobody asked has no index.
+    @Test fun noIndexIsMadeExceptWhereKeepCheckpointsAsksForIt() {
+        fun code(name: String): String {
+            val dir = listOf("src/main/kotlin", "app/src/main/kotlin").map { java.io.File(it) }.first { it.isDirectory }
+            return java.io.File(dir, "com/dailightstudio/echomic/$name").readText()
+                .replace(Regex("""/\*[\s\S]*?\*/"""), "").replace(Regex("//.*"), "")
+        }
+        val decoder = code("PcmDecoder.kt")
+        val keeps = Regex("""\.keep\(\)""").findAll(decoder).toList()
+        assertEquals(1, keeps.size)
+        assertTrue(decoder.lines().single { ".keep()" in it }.contains("override fun keepCheckpoints()"))
+        assertFalse("SampleIndex is made in PcmDecoder", Regex("""SampleIndex\(""").containsMatchIn(decoder))
+        val ix = code("SampleIndex.kt")
+        val made = ix.lines().filter { Regex("""=\s*SampleIndex\(""").containsMatchIn(it) }
+        assertEquals(made.toString(), 1, made.size)
+        val keep = ix.substringAfter("fun keep()").substringBefore("}")
+        assertTrue(keep.contains("SampleIndex(lead"))
+        // And a Checkpoints that nobody asked has none, whatever it is fed and told.
+        val cp = unusedCheckpoints()
+        cp.seeked(0)
+        cp.fed(java.nio.ByteBuffer.allocate(4), 4, 0)
+        assertFalse(cp.hasCheckpoints)
+        cp.keep()
+        assertTrue(cp.hasCheckpoints)
+    }
+
     // Round 9, item 2. Silence over the whole window before the target (296 s to 299.5 s, the window is 295.7 s to
     // 299.7 s): every step beside the first probe lands in it, and the answer was "not known", which the transport
     // turns into a read from 0. A window that ends before the silence is tried next, up to [SampleIndex.WINDOWS]
@@ -339,7 +409,7 @@ class SampleIndexTest {
             c.advance()
         }
         cp.seeked(0)
-        assertFalse(cp.keeping)
+        assertFalse(cp.hasCheckpoints)
         assertEquals(SampleIndex.NOT_KNOWN, cp.resume(300L * rate, rate, -1))
         assertEquals(SampleIndex.NOT_KNOWN, cp.resume(10L * rate, rate, 400L * rate))
         assertFalse(cp.probing)
@@ -358,7 +428,7 @@ class SampleIndexTest {
         c.at = 6
         repeat(6) { cp.fed(sampleBytes(it), 4, 0) }  // what the open fed
         cp.keep()
-        assertTrue(cp.keeping)
+        assertTrue(cp.hasCheckpoints)
         while (c.timeUs() >= 0) {
             cp.fed(sampleBytes(c.at), 4, c.timeUs())
             c.advance()
@@ -374,7 +444,7 @@ class SampleIndexTest {
         val moved = Checkpoints(c) { c.probe }
         moved.seeked(5_000_000L)
         moved.keep()
-        assertFalse(moved.keeping)
+        assertFalse(moved.hasCheckpoints)
     }
 
     private fun sampleBytes(i: Int): ByteBuffer = ByteBuffer.allocate(4).putInt(0, i * -1640531527)
