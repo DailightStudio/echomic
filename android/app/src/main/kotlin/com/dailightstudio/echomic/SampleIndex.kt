@@ -92,8 +92,8 @@ internal interface SampleCursor {
  * A witness that fails (it throws, or says it is at its end while the extractor has a sample: MediaExtractor most
  * likely reports a read error so) says nothing of what the extractor reads: it goes, and the extractor is astray, with
  * no copy remembered (a redo is better than a wrong sound). An extractor that failed, the witness or a probe that
- * threw or has no first sample ([afterEmptyReads]), is released, and the next resume that needs one opens another
- * ([failed]).
+ * threw or has no [RUN] samples at the start ([afterEmptyReads]), is released, and the next resume that needs one
+ * opens another ([failed]).
  *
  * Belongs to one open decoder (so to the loaded source). [cap] bounds the memory: 12 bytes a sample. [lead]:
  * samples of the file the decoder had fed before the index was there; they are not in it.
@@ -143,8 +143,10 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     private var sInMin = -1
     private var sInMax = -1
     private var wMax = INF  // by [settle], when a landing said nothing: the last place it may be on that is in the index
-    private val emptyT = LongArray(PROBES_MAX)  // the seek times of the last [resume] that read no sample at all
+    private val emptyT = LongArray(PROBES_MAX)  // the seek times of the last [resume] that read fewer than [RUN] samples
     private var emptyN = 0
+    private var pastT = 0L  // the lowest seek time known to be past what was read before the first of those
+    private val meter = Meter()  // the calls of the last [resume]
 
     /**
      * A cursor that read the file in order as far as the end of the index and stands on the sample after its last: what
@@ -319,8 +321,13 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
      */
     fun resume(probe: SampleCursor, main: SampleCursor, frame: Long, rate: Int, from: Long = -1): Long {
         emptyN = 0
-        val at = place(probe, main, frame, rate, from)
-        if (emptyN > 0) afterEmptyReads(probe, at)
+        meter.calls = 0
+        var at = LOST  // what it is where [place] throws
+        try {
+            at = place(probe, main, frame, rate, from)
+        } finally {
+            if (emptyN > 0) afterEmptyReads(probe, at)
+        }
         return at
     }
 
@@ -335,7 +342,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         val low = times[g] - WINDOW_US
         if (low <= 0 || (forward && low < fromUs)) return NOT_KNOWN
         refresh()
-        val meter = Meter()
         crossUsed = 0
         if (provFrom < size && provFrom <= g + RUN) {
             try {
@@ -385,29 +391,48 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     }
 
     /**
-     * A probe read no sample: its seek was past the end of the file, or it failed without throwing (it says -1, for
-     * good or for one seek). The bytes cannot tell these apart, and an anchor that says "past what was read" for a
-     * seek that was not turns the good landings after it into the same: none made from such a read is kept. A resume
-     * that found no place asks the probe for the first sample too: one that has none failed ([failed]).
+     * A probe read fewer than [RUN] samples: its seek was past the end of the file or just before it, or it failed
+     * without throwing (it says -1, for good or for one seek). The bytes of one read cannot tell these apart, and an
+     * anchor that says "past what was read" for a seek that was not turns the good landings after it into the same.
+     * So what was made from such a read goes, and so does every such anchor above the lowest of them that was not
+     * there before the first (a probe that said nothing in a silence is settled to one by it, and the good ones above
+     * turn into one). Unless a resume that found no place (only there is the probe sure not to be the decoder's
+     * extractor) finds that the lowest reads short a second time and the start does not: then they are past the end,
+     * and are kept for the later resumes. A probe that has no [RUN] samples at the start failed ([failed]). Where
+     * the resume has no [CHECK_CALLS] left of its budget, the start is only asked for its first sample, and they go.
      */
     private fun afterEmptyReads(probe: SampleCursor, at: Long) {
+        var low = emptyT[0]
+        for (j in 1 until emptyN) low = minOf(low, emptyT[j])
+        if (at < 0) {
+            val room = meter.calls + CHECK_CALLS <= CURSOR_BUDGET
+            val n = if (room) RUN else 1
+            // The start on both sides of the second read: bad reads in a row that end with it do not pass for the end.
+            val again = room && readable(probe, 0, n) == n && readable(probe, low, n) < n
+            if (readable(probe, 0, n) < n) failed = probe else if (again) return
+        }
         var k = 0
         for (i in 0 until aN) {
-            var empty = false
+            var empty = aLo[i] >= size && aT[i] > low && aT[i] < pastT
             for (j in 0 until emptyN) if (aT[i] == emptyT[j]) empty = true
             if (empty && !aStrong[i]) continue
             if (k != i) copyAnchor(i, k)
             k++
         }
         aN = k
-        if (at >= 0) return
-        val alive = try {
-            probe.seekTo(0)
-            probe.timeUs() >= 0
-        } catch (e: Exception) {
-            false
+    }
+
+    /** The samples, [max] at most, that [probe] reads after a seek to [t]; none where it throws. */
+    private fun readable(probe: SampleCursor, t: Long, max: Int): Int = try {
+        probe.seekTo(t)
+        var n = 0
+        while (n < max && probe.timeUs() >= 0) {
+            probe.advance()
+            n++
         }
-        if (!alive) failed = probe
+        n
+    } catch (e: Exception) {
+        0
     }
 
     /** A probe that fails found nothing, and nothing was moved. It failed where it threw and not the budget. */
@@ -572,8 +597,10 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
      * is kept. A copy longer than that shows by ending at the same sample again: the bar then reaches [DROP_MAX_US]
      * below the lowest landing that went astray, and twice as far each time the same bar is widened again. A seek to a
      * target that far above the bar's low end finds no checkpoint, so the same target does not go astray a third time;
-     * seeks that step down through a long copy can, a few times, until the reach has grown to its length. The price is
-     * that targets below the copy but within the reach find no checkpoint either (the read starts from 0).
+     * seeks that step down through a long copy can, a few times, until the reach has grown to its length. The reach
+     * does not go back over a restart of the times (a step back of more than [RESTART_US]), so neither holds for a
+     * copy that has one in it. The price is that targets below the copy but within the reach find no checkpoint either
+     * (the read starts from 0).
      */
     private fun copied(lo: Int, from: Int, end: Int) {
         var i = 0
@@ -586,8 +613,9 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             wide = xWide[i] + 1
             landing = minOf(from, xFrom[i])
             var r = landing
-            // Not back over a place where the times start again: before it, a smaller time is not nearer.
-            while (r > 0 && times[r - 1] <= times[r] && times[landing] - times[r - 1] <= reach) r--
+            // Not back over a place where the times start again: before it, a smaller time is not nearer. A step back
+            // of less than [RESTART_US] is jitter.
+            while (r > 0 && times[r - 1] - times[r] <= RESTART_US && times[landing] - times[r - 1] <= reach) r--
             low = minOf(lo, xLo[i], r)
         }
         // The entry goes to the end, the newest: the one widened, or the oldest where there is no room for a new one.
@@ -764,7 +792,13 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                 h[n++] = probe.hash()
                 probe.advance()
             }
-            if (n == 0) emptyT[emptyN++] = t
+            if (n < RUN) {
+                if (emptyN == 0) {
+                    pastT = Long.MAX_VALUE
+                    for (i in aN - 1 downTo 0) if (aLo[i] >= size) pastT = aT[i]
+                }
+                emptyT[emptyN++] = t
+            }
             // One sample more, only when the landing is not strong by itself (its first may be a garbage one).
             if (n == RUN && strongAt(h, 0) < 0 && probe.timeUs() >= 0) h[n++] = probe.hash()
             lastR = settle(t, h, n, g)
@@ -1087,6 +1121,9 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         /** The farthest before the target a checkpoint may be. */
         const val DROP_MAX_US = 12_000_000L
 
+        /** A step back of the times by more than this is where they start again (see [copied]). */
+        private const val RESTART_US = 1_000_000L
+
         /** Probes for one resume, and the calls on both cursors it may make. */
         const val PROBES_MAX = 32
         const val CURSOR_BUDGET = 1024
@@ -1102,6 +1139,9 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
 
         /** A probe: the seek, and nine samples of timeUs, hash and advance. */
         private const val PROBE_CALLS = 1 + 3 * (RUN + 1)
+
+        /** The three reads of [afterEmptyReads]. */
+        private const val CHECK_CALLS = 3 * (1 + 2 * RUN)
 
         /** Seek times this near are the same to a seek: a sample is 26 ms of a file. */
         private const val SAME_US = 10_000L

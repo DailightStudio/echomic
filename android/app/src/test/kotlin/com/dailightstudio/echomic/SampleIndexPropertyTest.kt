@@ -436,9 +436,14 @@ class SampleIndexPropertyTest {
                 probe = dropped ?: Fake(s.file, s.map, s.garbage, 0)
                 spare = null
             }
-            // The seek that asks a probe that read nothing for the first sample is not a probe either.
+            // Nor are those that check a probe whose read was short: of the start, and (where the budget has room and the
+            // start reads a run) of the start, the lowest such time again and the start. The search never asks for 0.
             val ends = s.file.size.toLong()
-            if (got < 0 && probeWas.log.lastOrNull()?.get(0) == 0L && probeWas.log.any { it[1] == ends }) probes--
+            val seeks = probeWas.log.map { it[0] }
+            if (got < 0 && seeks.lastOrNull() == 0L && probeWas.log.any { it[1] > ends - SampleIndex.RUN }) {
+                val k = seeks.size - 3
+                probes -= if (k > 0 && seeks[k] == 0L && seeks[k + 1] in seeks.take(k)) 3 else seeks.size - 1 - seeks.indexOfLast { it != 0L }
+            }
             stats.maxCalls = maxOf(stats.maxCalls, calls)
             stats.maxProbes = maxOf(stats.maxProbes, probes)
             val where = "frame $frame from $from -> $got"
