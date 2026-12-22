@@ -1097,5 +1097,24 @@ class SampleIndexTest {
         assertTrue("a sample past the old end of the index is the checkpoint", c.at > 1_000)
     }
 
+    // Fixes 4, step 2. Each resume takes its times from the index; the extractor's microsecond truncation, always the
+    // same way, must not add up over chained resumes (it was 1471 samples a frame off after 30 hops).
+    @Test fun chainedResumesKeepTheTimesOnTheFrameGrid() {
+        val count = 40_000
+        val c = Cursor(count, linear(secondsOf(count), count), bytes = { it * -1640531527 + 7 })
+        val index = SampleIndex(lead = 0)
+        val timesField = SampleIndex::class.java.getDeclaredField("times").also { it.isAccessible = true }
+        c.feed(index, 2_000)
+        for (hop in 1..30) {
+            val got = index.resume(c.probe, c, (index.size - 50).toLong() * au + 17, rate)
+            assertTrue("hop $hop: $got", got >= 0)
+            c.feed(index, c.at + 400)
+            val times = timesField.get(index) as LongArray
+            for (i in 0 until index.size) {
+                assertEquals("hop $hop sample $i", i.toLong() * au, SampleIndex.frameOf(times[i], rate))
+            }
+        }
+    }
+
     private fun sampleBytes(i: Int): ByteBuffer = ByteBuffer.allocate(4).putInt(0, i * -1640531527)
 }

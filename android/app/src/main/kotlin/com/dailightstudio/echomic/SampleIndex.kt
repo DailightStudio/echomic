@@ -86,6 +86,11 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     private var next = 0       // the indexed sample the extractor is on; -1 = it is not known where it is
     private var wait = 0       // after [atStart]: samples still to go by before the first indexed one
     private var offsetUs = 0L  // from the extractor's times to the timeline of the read from the start
+    // After a resume, the times go by whole frames from the checkpoint (not by offsetUs, whose error would add up
+    // over chained resumes): the frame [baseFrame] is at the extractor's time [baseExt]. snapRate 0: not used.
+    private var snapRate = 0
+    private var baseFrame = 0L
+    private var baseExt = 0L
     private var checked = true // the extractor got where it is in order from the start, not from a checkpoint
     // Anchors (see [put]), sorted by the seek time. Strong: lo == hi, a checkpoint. Not strong: the landing is
     // somewhere in lo..hi (hi == INF: or in what was not read), and no more. lo == size: past what was read.
@@ -128,6 +133,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         next = 0
         wait = lead
         offsetUs = 0
+        snapRate = 0
         checked = true
         astray = false
         usedT = -1
@@ -138,6 +144,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     fun lost() {
         next = -1
         offsetUs = 0
+        snapRate = 0
         astray = false
         usedT = -1
         usedP = -1
@@ -148,7 +155,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
      * its time in the timeline of the read from the start.
      */
     fun fed(hash: Int, timeUs: Long): Long {
-        val t = timeUs + offsetUs
+        val t = if (snapRate > 0) (baseFrame + frameOf(timeUs - baseExt, snapRate)) * 1_000_000L / snapRate else timeUs + offsetUs
         if (next < 0) return t
         if (wait > 0) {
             wait--
@@ -261,6 +268,9 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         next = p
         wait = 0
         offsetUs = times[p] - t
+        snapRate = rate
+        baseFrame = frameOf(times[p], rate)
+        baseExt = t
         checked = false
         provArmed = size - p <= PROV_REACH
         usedT = aT[pick]
