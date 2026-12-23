@@ -1043,6 +1043,19 @@ void main() {
     expect(s[2] / 10, about(4));
   });
 
+  testWidgets('a session the engine started takes the re-offer back',
+      (tester) async {
+    RewardedUnlock.available.value = true;
+    await pumpHome(tester);
+    await sessionWithReoffer(tester);
+    await tapStop(tester);
+    expect(find.text(_reoffer), findsOneWidget);
+    sink!.success({'type': 'state', 'running': true});
+    await moved(tester);
+    expect(deckIcon(Icons.stop_rounded), findsOneWidget);
+    expect((await seen(tester, [_reoffer])).single, 0);
+  });
+
   test('only the notice helper shows a snack bar', () {
     final callers = [
       for (final f in Directory('lib').listSync(recursive: true))

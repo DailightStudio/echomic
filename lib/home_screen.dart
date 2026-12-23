@@ -322,6 +322,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               _session ??= EchoSession(sessionClock(), _output, _speakerAec);
               _pitchScorer.reset();
               _mr.setRunning(true);
+              _dropReoffer();
               setState(() {
                 _running = true;
                 _status = _runningStatus();
@@ -474,8 +475,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
   }
 
-  // The ad offer of [_sessionEnded], taken back when the next Start is pressed.
+  // The ad offer of [_sessionEnded].
   VoidCallback? _takeBackReoffer;
+
+  // Takes the offer back, on screen or waiting: a session starts.
+  void _dropReoffer() {
+    _takeBackReoffer?.call();
+    _takeBackReoffer = null;
+  }
 
   // The Premium sheet was closed mid-song without a trial: the session is over, offer the ad once more.
   void _sessionEnded({bool lapsed = false}) {
@@ -1262,8 +1269,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           if (!handedOn) over();
         }
       } else {
-        _takeBackReoffer?.call();
-        _takeBackReoffer = null;
+        _dropReoffer();
         final PermissionStatus mic = await Permission.microphone.request();
         if (!mic.isGranted) {
           Analytics.startFailed(mic.isPermanentlyDenied
