@@ -95,6 +95,10 @@ internal interface SampleCursor {
  * threw or has no [RUN] samples at the start ([afterEmptyReads]), is released, and the next resume that needs one
  * opens another ([failed]).
  *
+ * A seek by the extractor alone, before the length of the file is known, leaves one too ([Checkpoints.holdWitness]):
+ * without it a resume after such a seek has none. And where the target of a resume is past the witness, nothing is
+ * searched for: the decoder reads on with the witness itself ([takeWitness]), which is the read from the start.
+ *
  * Belongs to one open decoder (so to the loaded source). [cap] bounds the memory: 12 bytes a sample. [lead]:
  * samples of the file the decoder had fed before the index was there; they are not in it.
  */
@@ -296,6 +300,36 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     private fun dropFailedWitness(w: SampleCursor) {
         witness = null
         failed = w
+    }
+
+    /**
+     * Where [frame] is past the witness, it is the place to resume from: it read the file in order to the end of the
+     * index, so the decoder reads on with it from there, with nothing to search for and nothing to compare. Returns
+     * the frame to hand out first, [WARM_US] after the witness's sample; the caller gives the decoder that extractor
+     * from now on, and there is no witness then. [NOT_KNOWN], and the witness stays: there is none, it has no sample,
+     * [frame] is not [WARM_US] past it, or that is not past [from] (see [resume]).
+     */
+    fun takeWitness(frame: Long, rate: Int, from: Long = -1): Long {
+        val w = witness ?: return NOT_KNOWN
+        val t = try {
+            w.timeUs()
+        } catch (e: Exception) {
+            dropFailedWitness(w)
+            return NOT_KNOWN
+        }
+        if (t < 0) return NOT_KNOWN
+        val at = frameOf(t, rate) + warmFrames(rate)
+        if (at > frame || (from in 0..frame && at <= from)) return NOT_KNOWN
+        witness = null
+        next = size
+        wait = 0
+        offsetUs = 0
+        snapRate = 0
+        checked = true
+        astray = false
+        usedT = -1
+        usedP = -1
+        return at
     }
 
     private fun goAstray() {
@@ -1202,9 +1236,10 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
  * not there; this can be built, and is, in SampleIndexTest).
  *
  * [main]: the decoder's own extractor at the start; after a [resume] that found a place it may be the one that was the
- * probe (see [SampleIndex.witness]: the one that read in order to the end of the index stays there). [openProbe]:
- * opens the second one, at the first [resume] that has an index, and a third after the first rotation: from then on the
- * one that stayed before is the next probe. Three extractors at most: the decoder's, the witness, the probe. One that
+ * probe (see [SampleIndex.witness]: the one that read in order to the end of the index stays there), and after a
+ * [holdWitness] or a [resume] that reads on with the witness it is another one too. [openProbe]:
+ * opens the second one, at the first [resume] or [holdWitness] that has an index, and a third after the first rotation:
+ * from then on the one that stayed before is the next probe. Three extractors at most: the decoder's, the witness, the probe. One that
  * failed ([SampleIndex.failed]) is released by the next [resume], which opens another where it needs one.
  */
 internal class Checkpoints(main: SampleCursor, private val openProbe: () -> SampleCursor) {
@@ -1243,14 +1278,56 @@ internal class Checkpoints(main: SampleCursor, private val openProbe: () -> Samp
         if (us == 0L) index?.atStart() else index?.lost()
     }
 
-    /** [SampleIndex.resume]; [SampleIndex.NOT_KNOWN] with nothing moved when there is no index or no second extractor. */
+    /**
+     * Before a seek to anywhere while the length is not known (then it is not known either whether a later seek has to
+     * go by decoding). The decoder's extractor, in order at the end of the index, stays there as the witness, and
+     * another is [main] from now on, for the caller to seek. Nothing changes where the decoder's is not at the end of
+     * the index, where there is a witness already, or where no other extractor is to be had.
+     */
+    fun holdWitness() {
+        val ix = index ?: return
+        if (ix.witness != null || !ix.readToEnd) return
+        releaseFailed(ix)
+        var opened: SampleCursor? = null
+        val other = probe ?: try {
+            // One with no sample where it was opened would give the decoder the end of the file.
+            openProbe().also { opened = it; check(it.timeUs() >= 0) }
+        } catch (e: Exception) {
+            opened?.release()
+            return
+        }
+        ix.witness = main
+        probe = witness  // one the index dropped, if any: the next probe (three extractors at most)
+        witness = main
+        main = other
+        ix.lost()
+    }
+
+    private fun releaseFailed(ix: SampleIndex) {
+        val it = ix.failed ?: return  // not the decoder's: the witness or the probe
+        it.release()
+        if (witness === it) witness = null
+        if (probe === it) probe = null
+        ix.failed = null
+    }
+
+    /**
+     * [SampleIndex.takeWitness] where the target is past the witness, else [SampleIndex.resume];
+     * [SampleIndex.NOT_KNOWN] with nothing moved when there is no index or no second extractor.
+     */
     fun resume(frame: Long, rate: Int, from: Long): Long {
         val ix = index ?: return SampleIndex.NOT_KNOWN
-        ix.failed?.let {  // not the decoder's: the witness or the probe
-            it.release()
-            if (witness === it) witness = null
-            if (probe === it) probe = null
-            ix.failed = null
+        releaseFailed(ix)
+        val w = ix.witness
+        if (w != null) {
+            val at = ix.takeWitness(frame, rate, from)
+            if (at >= 0) {
+                if (probe == null) probe = main else main.release()
+                main = w
+                witness = null
+                fedFromStart = -1
+                return at
+            }
         }
         val p = probe ?: try {
             openProbe().also { probe = it }

@@ -40,6 +40,13 @@ interface PcmSource : AutoCloseable {
      */
     fun keepCheckpoints() {}
 
+    /**
+     * Before a [seekTo] made while the length of the file is not known: has a source with checkpoints leave an
+     * extractor where the read from the start got to, for [resumeAt] to read on with or compare with. Only the MR
+     * transport asks.
+     */
+    fun keepWitness() {}
+
     /** Whether [keepCheckpoints] was called: a source that was not asked holds nothing of the kind. */
     val hasCheckpoints: Boolean get() = false
 
@@ -75,7 +82,7 @@ class PcmDecoder private constructor(private val attach: (MediaExtractor) -> Uni
     override var durationUs = 0L
         private set
 
-    private var extractor = MediaExtractor()  // the one the codec is fed from: after a resumeAt it may be the probe
+    private var extractor = MediaExtractor()  // the one the codec is fed from: after resumeAt or keepWitness, maybe another
     private var codec: MediaCodec? = null
     private val info = MediaCodec.BufferInfo()
 
@@ -101,7 +108,7 @@ class PcmDecoder private constructor(private val attach: (MediaExtractor) -> Uni
     private val extractors = arrayListOf(extractor)  // every one opened, for close()
 
     // The index of what was fed to the codec, and a second extractor on the same file, opened by the first
-    // [resumeAt] (the place is looked for with this one, so the decoder's own stays where it is until the place is
+    // [resumeAt] or [keepWitness] (the place is looked for with this one, so the decoder's own stays where it is until the place is
     // found, and then stays there as the witness while the probe becomes the decoder's: see [Checkpoints]).
     // Only when asked for: [keepCheckpoints].
     private val checkpoints = Checkpoints(ExCursor(extractor)) { openProbe() }
@@ -209,6 +216,11 @@ class PcmDecoder private constructor(private val attach: (MediaExtractor) -> Uni
 
     // The samples the codec has had already are not hashed again: the index starts after them.
     override fun keepCheckpoints() = checkpoints.keep()
+
+    override fun keepWitness() {
+        checkpoints.holdWitness()
+        extractor = (checkpoints.main as ExCursor).ex
+    }
 
     override val hasCheckpoints: Boolean get() = checkpoints.hasCheckpoints
 
