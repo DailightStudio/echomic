@@ -791,6 +791,8 @@ final class MrController {
             // recording mix may be misaligned. Until it passes (DEBUG NSLog "echomic: MR spike
             // tap.sampleTime=... diff=..." in AudioEngine.mixMrIntoTap: diff must stay constant) only
             // DEBUG builds offer MR; Dart hides it when unsupported. Then return true unconditionally.
+            // When it returns true unconditionally, restore CFBundleDocumentTypes and
+            // LSSupportsOpeningDocumentsInPlace=false in Info.plist (git history of this commit).
             #if DEBUG
             result(true)
             #else
