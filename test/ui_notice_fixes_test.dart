@@ -47,6 +47,7 @@ void main() {
   var recordStarts = true;
   var lostDuringStop = false;
   var songs = <String, Object?>{};
+  final banners = <int>[]; // ids of the banners asked for
 
   final ump = MethodChannel('plugins.flutter.io/google_mobile_ads/ump',
       StandardMethodCodec(UserMessagingCodec()));
@@ -69,6 +70,7 @@ void main() {
     micStatus = 1;
     recordStarts = true;
     lostDuringStop = false;
+    banners.clear();
     songs = {'granted': false, 'permanentlyDenied': true, 'items': []};
     SharedPreferences.setMockInitialValues({'guideShown': true});
     final messenger =
@@ -135,6 +137,9 @@ void main() {
       switch (call.method) {
         case 'MobileAds#initialize':
           return InitializationStatus({});
+        case 'loadBannerAd':
+          banners.add((call.arguments as Map)['adId'] as int);
+          return null;
         case 'AdSize#getLargeAnchoredAdaptiveBannerAdSize':
           return 112;
         case 'AdSize#getAnchoredAdaptiveBannerAdSize':
@@ -1111,6 +1116,66 @@ void main() {
     expect(find.text('정지됨'), findsOneWidget);
     expect(find.text('시작 못 함'), findsNothing);
     expect(find.textContaining('마이크를 시작하지 못했습니다'), findsNothing);
+  });
+
+  testWidgets('the banner takes no tap under a bar, nor for 1 s after it',
+      (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+        SystemChannels.platform_views, (call) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(
+        SystemChannels.platform_views, null));
+    micStatus = 4;
+    await pumpHome(tester, size: const Size(360, 640));
+    await messenger.handlePlatformMessage(
+        ads.name,
+        ads.codec.encodeMethodCall(MethodCall(
+            'onAdEvent', {'adId': banners.single, 'eventName': 'onAdLoaded'})),
+        (_) {});
+    await moved(tester);
+    final ad = find.byType(AdWidget);
+    final widget = tester.widget(ad);
+    final element = tester.element(ad);
+    final slot = tester.getRect(find.byType(AdBanner));
+
+    /// Whether a tap at [at] gets to the ad.
+    bool reaches(Offset at) {
+      final box = tester.renderObject(ad);
+      return tester.hitTestOnBinding(at).path.any((hit) {
+        for (Object? o = hit.target; o is RenderObject; o = o.parent) {
+          if (identical(o, box)) return true;
+        }
+        return false;
+      });
+    }
+
+    expect(reaches(slot.center), isTrue);
+    await tapStart(tester); // the permission bar
+    final action = tester
+        .getRect(find.widgetWithText(SnackBarAction, '설정 열기'))
+        .intersect(slot);
+    expect(action.height, greaterThan(0), reason: 'the action lies on the ad');
+    expect(reaches(action.center), isFalse, reason: 'while up');
+
+    tester
+        .state<ScaffoldMessengerState>(find.byType(ScaffoldMessenger))
+        .hideCurrentSnackBar();
+    await tester.pump(); // the exit starts
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(reaches(action.center), isFalse, reason: 'while leaving');
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    expect(find.byType(SnackBar), findsNothing);
+    expect(reaches(action.center), isFalse, reason: 'just closed');
+    await tester.pump(const Duration(milliseconds: 800));
+    expect(reaches(action.center), isFalse, reason: 'within 1 s');
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(reaches(action.center), isTrue, reason: 'after 1 s');
+
+    expect(banners, hasLength(1));
+    expect(tester.element(ad), same(element));
+    expect(tester.widget(ad), same(widget), reason: 'not rebuilt');
+    expect(tester.getRect(find.byType(AdBanner)), slot);
   });
 
   test('only the notice helper shows a snack bar', () {

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'home_screen.dart' show kPinnedTextScaleMax;
@@ -54,6 +55,46 @@ class _Routes extends NavigatorObserver {
   void didChangeTop(
           Route<dynamic> topRoute, Route<dynamic>? previousTopRoute) =>
       covered.value = topRoute is PopupRoute;
+}
+
+/// True while a bar is on screen, its way in and out included: what a bar lies
+/// over (the ad banner) listens.
+final ValueListenable<bool> noticeOnScreen = _onScreen;
+
+final _onScreen = ValueNotifier(false);
+
+/// The bar contents that are in the tree.
+int _bars = 0;
+
+class _Counted extends StatefulWidget {
+  const _Counted({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_Counted> createState() => _CountedState();
+}
+
+class _CountedState extends State<_Counted> {
+  @override
+  void initState() {
+    super.initState();
+    _bars++;
+    _tell();
+  }
+
+  @override
+  void dispose() {
+    _bars--;
+    _tell();
+    super.dispose();
+  }
+
+  // Not at once: the tree is being built or torn down.
+  void _tell() => scheduleMicrotask(() => _onScreen.value = _bars > 0);
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }
 
 class _Entry {
@@ -235,14 +276,16 @@ VoidCallback showNotice(
   final queue = _queues[messenger] ??= _Queue(messenger);
   final entry = _Entry(notice, valid, unshown);
   entry.bar = SnackBar(
-    content: MediaQuery.withClampedTextScaling(
-      maxScaleFactor: kPinnedTextScaleMax,
-      child: Builder(builder: (context) {
-        entry.animation =
-            context.findAncestorWidgetOfExactType<SnackBar>()?.animation;
-        entry.shown = true;
-        return content;
-      }),
+    content: _Counted(
+      child: MediaQuery.withClampedTextScaling(
+        maxScaleFactor: kPinnedTextScaleMax,
+        child: Builder(builder: (context) {
+          entry.animation =
+              context.findAncestorWidgetOfExactType<SnackBar>()?.animation;
+          entry.shown = true;
+          return content;
+        }),
+      ),
     ),
     duration: notice.duration,
     persist: false,

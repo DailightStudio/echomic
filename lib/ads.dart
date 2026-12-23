@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'analytics.dart';
 import 'audio_engine.dart';
+import 'notice.dart';
 import 'premium.dart';
 
 /// AdMob setup: consent (UMP) first, then SDK init. A banner while singing and
@@ -193,11 +194,27 @@ class _AdBannerState extends State<AdBanner> {
   bool _loaded = false;
   Timer? _retry;
   int _failures = 0;
+  // A notice's bar lies over the slot: a tap aimed at it, or one just behind
+  // it, must not open the ad.
+  final ValueNotifier<bool> _covered = ValueNotifier(false);
+  Timer? _uncover;
+  static const _afterBar = Duration(seconds: 1);
 
   @override
   void initState() {
     super.initState();
     Ads.removed.addListener(_onEntitlementChanged);
+    noticeOnScreen.addListener(_onNotice);
+    _onNotice();
+  }
+
+  void _onNotice() {
+    _uncover?.cancel();
+    if (noticeOnScreen.value) {
+      _covered.value = true;
+    } else if (_covered.value) {
+      _uncover = Timer(_afterBar, () => _covered.value = false);
+    }
   }
 
   void _onEntitlementChanged() {
@@ -346,6 +363,9 @@ class _AdBannerState extends State<AdBanner> {
   @override
   void dispose() {
     Ads.removed.removeListener(_onEntitlementChanged);
+    noticeOnScreen.removeListener(_onNotice);
+    _uncover?.cancel();
+    _covered.dispose();
     _repick?.cancel();
     _discard();
     super.dispose();
@@ -362,7 +382,12 @@ class _AdBannerState extends State<AdBanner> {
           return SizedBox(
             width: size?.width.toDouble(),
             height: height.toDouble(),
-            child: _loaded && ad != null ? AdWidget(ad: ad) : null,
+            child: ValueListenableBuilder<bool>(
+              valueListenable: _covered,
+              builder: (context, covered, child) =>
+                  AbsorbPointer(absorbing: covered, child: child),
+              child: _loaded && ad != null ? AdWidget(ad: ad) : null,
+            ),
           );
         },
       );
