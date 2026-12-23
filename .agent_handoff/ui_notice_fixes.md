@@ -177,3 +177,33 @@ Tests at fca8359: 1508 passed, analyze clean. Findings, all reproduced by the re
 
 Every fix has a test that fails on fca8359 (say which could not have one). Rules that stay: a lost take and a failed Record are never replaced by a lesser notice, nothing moves the buttons, `마이크 사용 중` always stays on screen.
 Commits: (I) items 1, 2, 4, 5, 6, 7 in `notice.dart` and its callers, (II) items 3 and 8. Full `flutter test` and analyze before each push. Results go below.
+
+### Results (07fa365 items 1, 2, 4-7; e68bed0 items 3, 8)
+
+`flutter test`: 1547 passed after (I), 1555 after (II); analyze clean both times.
+
+Overlap with the main button in px (positive = covered), before -> after:
+
+| window@scale | re-offer | permission | record failed |
+|---|---|---|---|
+| 360x640@2.0 | 101 -> -47 | 101 -> -21 | 21 -> -47 |
+| 360x640@3.0 | 498 -> -47 | 498 -> -21 | 141 -> -47 |
+| 360x800@2.0 | 39 -> -109 | 39 -> -83 | -41 -> -109 |
+| 360x800@3.0 | 596 -> -109 | 596 -> -83 | 79 -> -109 |
+| 411x891@2.0 | 20 -> -88 | 20 -> -88 | -20 -> -88 |
+| 411x891@3.0 | 460 -> -88 | 460 -> -88 | 100 -> -88 |
+
+Left at 360x350: the permission bar covers 22 px of Start at 1.3, 2.0 and 3.0 (at 1.0 clear). Re-offer and record failed are clear at every scale (re-offer at 2.0 was 144). Lost take, lapse, undo and MR bars were not measured there.
+
+Valid checks: re-offer, lapse (`!Premium.entitled`), mic permission (`!_running`), music permission and song list (only the latest ask), MR messages that say to wait (`MrController.stillTrue`).
+None on: lost take, record failed, share failed, purchase messages, the recordings screen's echo-file bar (nothing to go out of date while they can wait), undo (`_dropResetUndo` already takes it back).
+`_whenSeen`/`_afterStop` stay: the interstitial is not a route, so the helper cannot hold for it.
+
+Tests that could not fail on fca8359: those that use the new API (dialog rank order, newer undo, untrue notice, next one follows, `unshown`, a sheet's own messenger, `stillTrue`), and by nature the two mutant killers and "a lapse whose own action opened the sheet" (guards). Every item has at least one test that did fail.
+
+Open:
+- Popup menus (`PopupMenuButton` in the MR card and recordings) are `PopupRoute`s, so they hold bars like a sheet: a plain bar on screen ends when one opens.
+- Interstitial: not checked on a device (callback and lifecycle order, iOS in particular). On iOS, leaving the app and returning while the ad is still up ends the wait early. `Engagement.realSessionEnded` now runs after the ad, so it is not counted if the app is killed during the ad.
+- A banner pick that threw is retried at the next window size change only, not on a timer.
+- Older, unchanged: a throw after `_running = false` in the stop path sets the status to `시작 못 함`.
+- Screen readers and the capped bar text were not checked on a device.
