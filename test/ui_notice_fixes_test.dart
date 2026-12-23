@@ -30,7 +30,7 @@ const _wakelock =
     'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle';
 
 const _lapse = '체험이 끝나 기본 스타일로 돌아왔어요';
-const _reoffer = '노래가 끝났어요. 광고를 보면 15분 동안 프리미엄을 써 볼 수 있어요';
+const _reoffer = '프리미엄을 15분 써 볼 수 있어요';
 const _undo = '고급 설정을 기본값으로 되돌렸어요';
 const _mic = '설정에서 마이크 권한을 허용해 주세요';
 const _music = '설정에서 음악 접근을 허용해 주세요';
@@ -498,8 +498,30 @@ void main() {
     await moved(tester);
     await tapStop(tester);
     expect(find.text(_reoffer), findsOneWidget);
-    await actionOpensSheet(tester, '광고 보고 15분');
+    await actionOpensSheet(tester, '광고 보기');
   });
+
+  // How far the re-offer bar reaches up over the Stop button (a disc of 42 dp
+  // around its centre), in px, in a 360x350 window.
+  for (final scale in [1.0, 1.3, 2.0]) {
+    testWidgets('the re-offer bar over Stop at 360x350@$scale', (tester) async {
+      RewardedUnlock.available.value = true;
+      await pumpHome(tester, size: const Size(360, 350), textScale: scale);
+      await tapStart(tester);
+      await tester.tap(find.byTooltip('프리미엄'));
+      await moved(tester);
+      await tester.tap(find.byTooltip('닫기'));
+      await moved(tester);
+      final stop = deckIcon(Icons.stop_rounded);
+      final disc = Rect.fromCircle(center: tester.getCenter(stop), radius: 42);
+      await tapStop(tester);
+      final bar = tester.getRect(find.byType(SnackBar));
+      final px = (disc.bottom - bar.top) * tester.view.devicePixelRatio;
+      debugPrint('REOFFER overlap @$scale = ${px.round()} px');
+      tester.takeException(); // an overflow elsewhere in a window this short
+      if (scale == 1.0) expect(px, lessThanOrEqualTo(0), reason: 'covers Stop');
+    });
+  }
 
   // The rank lives in the helper: these hold for every call site.
   Future<ScaffoldMessengerState> bare(WidgetTester tester) async {

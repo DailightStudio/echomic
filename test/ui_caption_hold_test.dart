@@ -1121,7 +1121,7 @@ void main() {
     expect(caught(tester), isEmpty);
   });
 
-  const reoffer = '노래가 끝났어요. 광고를 보면 15분 동안 프리미엄을 써 볼 수 있어요';
+  const reoffer = '프리미엄을 15분 써 볼 수 있어요';
 
   /// Runs the entrance of a notice just shown; its time on screen starts here.
   Future<void> noticeIn(WidgetTester tester) async {
@@ -1169,7 +1169,7 @@ void main() {
   // unless told not to, which left their durations dead.
   for (final (name, show, text, action, seconds) in [
     ('lapse', lapseNotice, lapse, '프리미엄', 6),
-    ('re-offer', reofferNotice, reoffer, '광고 보고 15분', 8),
+    ('re-offer', reofferNotice, reoffer, '광고 보기', 8),
   ]) {
     testWidgets('T8 the $name notice closes by itself after ${seconds}s',
         (tester) async {

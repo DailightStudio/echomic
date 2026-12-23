@@ -324,8 +324,8 @@ void main() {
       await openAndCloseSheet(tester);
       expect(find.byType(SnackBar), findsNothing, reason: 'not mid-song');
       await stop(tester);
-      expect(find.textContaining('광고를 보면 15분 동안'), findsOneWidget);
-      expect(find.widgetWithText(SnackBarAction, '광고 보고 15분'), findsOneWidget);
+      expect(find.textContaining('프리미엄을 15분 써 볼 수 있어요'), findsOneWidget);
+      expect(find.widgetWithText(SnackBarAction, '광고 보기'), findsOneWidget);
 
       // once: the next song ends quietly
       ScaffoldMessenger.of(tester.element(find.byType(Scaffold).first))

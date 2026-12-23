@@ -141,3 +141,9 @@ First candidate: `프리미엄을 15분 써 볼 수 있어요`, action `광고 �
 measure the overlap at 1.0, 1.3 and 2.0, old and new, and write the numbers here. If the candidate still covers Stop at 1.0, shorten it further and say what was used.
 
 Done when: full `flutter test` passes, `flutter analyze` clean, both commits pushed to main. Then tag main with `리뷰 요청`; the review covers steps 1 to 3 together.
+
+
+## Step 3 result (12-23, B)
+Item 3 done in e98a869 (the seven old tests updated to the new rule; 3b: `keptBack` slot in the helper, a lapse behind a lost take survives a later message, two new tests, the first fails on the tree before the change). Item 4 in its own commit (below).
+Re-offer wording: old `노래가 끝났어요. 광고를 보면 15분 동안 프리미엄을 써 볼 수 있어요` + action `광고 보고 15분`; new `프리미엄을 15분 써 볼 수 있어요` + action `광고 보기` (the ad stays named in the action).
+Overlap of the bar over the Stop disc (42 dp radius), 360x350, px: old 74 / 136 / 251 at 1.0 / 1.3 / 2.0; new -28 / -4 / 144 (negative = clear). At 2.0 it still covers Stop by 144 px: accepted by the plan (closes within 8 s, can be swiped away). Test: `the re-offer bar over Stop at 360x350@*` in test/ui_notice_fixes_test.dart (fails at 1.0 with the old wording). The 69 px in the plan was measured another way; the old wording gives 74 px here.

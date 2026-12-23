@@ -480,9 +480,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     showNotice(
       ScaffoldMessenger.of(context),
       Notice.choice,
-      const Text('노래가 끝났어요. 광고를 보면 15분 동안 프리미엄을 써 볼 수 있어요'),
+      const Text('프리미엄을 15분 써 볼 수 있어요'),
       action: SnackBarAction(
-        label: '광고 보고 15분',
+        label: '광고 보기',
         onPressed: () => _openPremium('trial_reoffer'),
       ),
     );
