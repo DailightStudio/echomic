@@ -496,7 +496,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           Ads.enabled &&
           !Premium.entitled &&
           RewardedUnlock.available.value,
-      unshown: giveBackTrialReoffer,
+      // Never shown: the next session end offers it, unless the user got the
+      // features meanwhile.
+      unshown: () {
+        if (!Premium.entitled) giveBackTrialReoffer();
+      },
     );
   }
 

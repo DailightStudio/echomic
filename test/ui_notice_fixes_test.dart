@@ -998,6 +998,25 @@ void main() {
     expect(mr.stillTrue('MR을 불러왔어요'), isTrue);
   });
 
+  // Step 5.
+  testWidgets('a re-offer dropped for an entitled user is not given back',
+      (tester) async {
+    RewardedUnlock.available.value = true;
+    await pumpHome(tester);
+    await sessionWithReoffer(tester);
+    // Up before the Stop: the offer is held from the start, never on screen.
+    await loseTake(tester);
+    await moved(tester);
+    await tapStop(tester);
+    await Premium.grantTrial(Premium.trialLength);
+    await moved(tester);
+    expect((await seen(tester, [_reoffer])).single, 0);
+    Premium.reset(); // the trial is over
+    await tapStart(tester);
+    await tapStop(tester);
+    expect((await seen(tester, [_reoffer])).single, 0, reason: 'not asked for');
+  });
+
   test('only the notice helper shows a snack bar', () {
     final callers = [
       for (final f in Directory('lib').listSync(recursive: true))
