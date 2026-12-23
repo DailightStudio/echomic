@@ -331,7 +331,7 @@ void main() {
     await tester.pump();
     await emit(tester, blipEnd('/tmp/c.wav', 300));
     await shown(tester);
-    expect(captions(tester), isNot(reference(1.0, 350)), reason: 'held');
+    expect(captions(tester), reference(1.0, 350), reason: 'no hold');
     await tester.tap(startStop()); // session Stop, trial still on
     await settle(tester);
     await tester.pump(const Duration(milliseconds: 100)); // inside window
@@ -378,7 +378,7 @@ void main() {
     await shown(tester);
     await tester.pump(const Duration(seconds: 1));
     expect(find.text(recordingLostMessage('error')), findsOneWidget);
-    expect(captions(tester), isNot(reference(1.0, 350)), reason: 'held');
+    expect(captions(tester), reference(1.0, 350), reason: 'no hold');
     final at = buttons(tester);
     final finger = await tester.startGesture(recordAt(tester));
     await tester.pump(const Duration(seconds: 5)); // bar times out under it

@@ -440,10 +440,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final why = _saved?.why;
       if (_cutUnsaid && why != null) _say(why);
       _cutUnsaid = false;
-      // Not while a Start is in progress (the permission dialog just closed):
-      // the take buttons are being tapped, the next moment that is no tap
-      // gives the captions back.
-      if (_cutRow.held && _saved == null) setState(_releaseStaleHold);
       Reminder.cancelIfReturned();
       Purchases.init();
       Premium.refresh(); // the trial's expiry timer does not run in deep sleep
@@ -991,11 +987,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               echoRunning: _running,
               autoAddEcho: addEcho,
             )));
-    // Back from the list: a moment that is no tap. The card is where it was
-    // (the list does not clear it), so its hold stays with it.
-    if (mounted && _cutRow.held && _saved == null) {
-      setState(_releaseStaleHold);
-    }
   }
 
   /// How long after a Start/Stop or Record tap (and after its engine call
@@ -1078,7 +1069,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       return;
     }
     _releaseOwed = false;
-    _cutRow.release();
   }
 
   /// The take has run [elapsed] and the MR played in it: without Premium it is cut here, saved as it is.
@@ -1940,7 +1930,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     pageScroll: _pageScroll,
                     row: _cutRow,
                     // Only where Stop stays whole under the row, with the
-                    // captions gone: smaller windows do without it.
+                    // captions gone: smaller windows do without the row.
                     room: liveViewport - _CutNotice.rowHeight(context) >=
                         _ControlDeck.stopFloor,
                     notice: why == null
@@ -1986,24 +1976,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                     onDismiss: () => setState(() {
                                       _saved = null;
                                       _releaseOwed = false;
-                                      _cutRow.release();
                                     }),
                                     onPremium: () =>
                                         requirePremium(context, 'mr_rec'),
                                   )),
                             // The plan draws what is above the buttons. The
                             // buttons themselves are drawn one way whatever the
-                            // state ([_ControlDeck]), or they would move. The
-                            // buttons move in places that are no tap on
-                            // them: where the row of a cut take first takes
-                            // the captions (the cut card arrives: 39 dp at
-                            // 360x350 and 1.0x), where the card is closed,
-                            // and, with no card left, at the next moment that
-                            // is no tap ([_releaseStaleHold]). Nothing moves
-                            // as the row goes, a take begins or ends, the
-                            // card is shared or the list opened, or the
-                            // session starts or stops: the captions stay clear
-                            // of the row until then ([_CutRow.held]).
+                            // state ([_ControlDeck]), and the captions under
+                            // them are chosen by the window, the inset and the
+                            // text scale alone, so the buttons move only when
+                            // one of those changes: not as a cut card comes or
+                            // goes, a take begins or ends, a notice comes, or
+                            // the session starts or stops.
                             deck: Listener(
                               onPointerDown: (e) =>
                                   _deckPointer(e.pointer, down: true),
@@ -2029,6 +2013,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                       : null,
                                   viewport: liveViewport,
                                   row: _cutRow,
+                                  cutNotice: why == null
+                                      ? null
+                                      : _CutNotice(
+                                          why: why,
+                                          premium: _saved!.premiumLink,
+                                          onTap: _onCutNotice),
                                   running: _running,
                                   busy: _busy,
                                   recording: _recording,
@@ -2430,19 +2420,17 @@ class _RenderPinnedBody extends RenderBox
 ///
 /// The row is taken from the top of [page], which is anchored at its bottom
 /// (the page is a reversed scroll view): nothing under the row moves as it
-/// comes or goes. The deck keeps its captions clear of the row only while it
-/// is there ([_CutRow], [_CaptionFit]), which moves the card down by what the
-/// captions give up ([_CutRow.given]): whether the line is whole is judged
-/// where it would be without that, or the row would take itself away and come
-/// back. It is read from where the line really is once a frame is done
-/// (layout may not read what is below it), and the row comes in the frame
-/// after, with the captions: as a card comes, as the window or the text
+/// comes or goes. Where the notice goes ([_CutRow]) is judged from where the
+/// line really is once a frame is done (layout may not read what is below it),
+/// and it comes in the frame after: as a card comes, as the window or the text
 /// changes, as the page scrolls ([pageScroll]: a scroll lays nothing out by
 /// itself). Chrome that is pinned has the card whole on screen, so only a page
 /// that scrolls ever gives up the row.
 ///
 /// There is no row ([room] false) where Stop would not be whole under it even
-/// with the captions gone: a window that small says why on the card, if it
+/// with the captions gone, and none where the captions as drawn leave it no
+/// height ([_CutRow.rowFits]): the notice is then drawn over the captions, in
+/// the deck. A window too small to have captions says why on the card, if it
 /// can, and aloud.
 class _CutNoticeSlot extends MultiChildRenderObjectWidget {
   _CutNoticeSlot({
@@ -2476,42 +2464,24 @@ class _CutNoticeSlot extends MultiChildRenderObjectWidget {
         ..room = room;
 }
 
-/// Whether the notice of a cut take has its row ([_RenderCutNoticeSlot] says,
-/// [_ControlDeck] listens), and what the deck gave up to keep Stop whole under
-/// it.
-///
-/// What the row took from the captions is kept once the row has been shown
-/// ([held]), whether the row is there or not: the row goes when a new take is
-/// started (its card goes), and the buttons it took the room for must not move
-/// under the finger that just pressed Record, Stop or Start. The hold goes with
-/// the card, not with the row: a plain card that replaces a cut card (the
-/// singer's own take) carries it until that card is closed, and sharing the
-/// card or opening the list leaves it, the card being there still. It is given
-/// back ([release]) when the card is closed, or, with no card left (a take
-/// that was lost with no file), at the next moment that is no tap on the take
-/// buttons: a take that ends on its own, back from the list, the app resumed. A restart of the app starts with nothing held.
-class _CutRow extends ValueNotifier<bool> {
-  _CutRow() : super(false);
+/// Where the notice of a cut take is drawn ([_RenderCutNoticeSlot] decides,
+/// [_ControlDeck] listens): on a row of its own above the page, in the box of
+/// the deck's captions, or nowhere.
+enum _CutPlace { none, row, deck }
 
-  /// How much taller the deck would be without the row: the captions that give
-  /// way to it ([_RenderCaptionFit]).
-  double given = 0;
+/// The place of the notice of a cut take, and what the deck's captions
+/// ([_RenderCaptionFit]) publish in layout for that choice. It is a function
+/// of the cut line and of the captions as drawn, which are a function of the
+/// window, the inset and the text scale: no take, tap or notice moves a
+/// button.
+class _CutRow extends ValueNotifier<_CutPlace> {
+  _CutRow() : super(_CutPlace.none);
 
-  bool _held = false;
+  /// The captions as drawn leave the row its height with Stop whole.
+  bool rowFits = false;
 
-  /// Whether the captions keep clear of the row, row or no row: it was shown
-  /// and its card (or a plain one in its place) is there, or nothing but the
-  /// take buttons has acted since.
-  bool get held => _held;
-
-  /// The captions come back (the caller rebuilds the deck).
-  void release() => _held = false;
-
-  @override
-  set value(bool newValue) {
-    if (newValue) _held = true;
-    super.value = newValue;
-  }
+  /// The height of the captions as drawn.
+  double captionBox = 0;
 }
 
 // A notice that is not shown is off stage, like the captions [_CaptionFit]
@@ -2562,7 +2532,7 @@ class _RenderCutNoticeSlot extends RenderBox
   }
 
   /// Whether the last layout gave the notice its row.
-  bool shown = false;
+  bool get shown => _row.value == _CutPlace.row;
 
   @override
   void attach(PipelineOwner owner) {
@@ -2586,7 +2556,9 @@ class _RenderCutNoticeSlot extends RenderBox
   /// the page puts itself inside a new extent while it lays out. One frame
   /// later the row comes or goes, with nothing under it moved.
   void _checkAfterFrame() {
-    if ((_line == null && !shown) || _checking) return;
+    // With no line, only to take back a place given to one: a place left in
+    // the deck would draw the next card's notice there for a frame.
+    if ((_line == null && _row.value == _CutPlace.none) || _checking) return;
     _checking = true;
     SchedulerBinding.instance.addPostFrameCallback((_) {
       _checking = false;
@@ -2596,33 +2568,24 @@ class _RenderCutNoticeSlot extends RenderBox
 
   void _check() {
     final line = _lineIn(lastChild!);
-    var cut = false;
-    if (line != null && _room) {
+    var place = _CutPlace.none;
+    if (line != null) {
       // In this box, where the page's bottom is this box's whether the row is
-      // there or not, and the line where it is without the row's captions.
-      final real = line.localToGlobal(Offset.zero, ancestor: this).dy;
-      final bottom = real + line.size.height;
-      final top = real - (shown ? _row.given : 0);
-      cut = top < -precisionErrorTolerance ||
+      // there or not: the row is taken from the top and moves nothing under
+      // it, and the captions are the same either way.
+      final top = line.localToGlobal(Offset.zero, ancestor: this).dy;
+      final cut = top < -precisionErrorTolerance ||
           top + line.size.height > size.height + precisionErrorTolerance;
-      if (shown && _row.held) {
-        // The captions stay as they are whether the row goes or not, so the
-        // line is where it is and the row goes only where it is whole there:
-        // it would come back at once otherwise. A line that is whole there
-        // but was cut where it would be without the captions keeps the row
-        // (the hysteresis, [cut] as judged above). It is bounded by the
-        // sizes, so no bound is tested here: the captions give up at most 39
-        // dp at 1.0x and 31 dp from 1.3x ([_CutRow.given]) and the row is 24
-        // or 30 dp, so the line is under the row by less than twice the
-        // row's height.
-        final now = real < -precisionErrorTolerance ||
-            bottom > size.height + precisionErrorTolerance;
-        cut = now || cut;
+      if (cut) {
+        place = _room && _row.rowFits
+            ? _CutPlace.row
+            : _row.captionBox > 0
+                ? _CutPlace.deck
+                : _CutPlace.none;
       }
     }
-    if (cut != shown) {
-      shown = cut;
-      _row.value = cut;
+    if (place != _row.value) {
+      _row.value = place;
       markNeedsLayout();
     }
   }
@@ -2773,6 +2736,7 @@ class _ControlDeck extends StatelessWidget {
     this.header,
     required this.viewport,
     required this.row,
+    this.cutNotice,
     required this.running,
     required this.busy,
     required this.recording,
@@ -2794,8 +2758,11 @@ class _ControlDeck extends StatelessWidget {
   /// idle, or the captions picked by it would change on Start.
   final double viewport;
 
-  /// While the notice of a cut take has its row the captions keep clear of it.
+  /// Where the notice of a cut take is drawn ([_CutRow]).
   final _CutRow row;
+
+  /// The notice of a cut take, drawn in the captions' box where [row] says so.
+  final Widget? cutNotice;
 
   final bool running;
   final bool busy;
@@ -3035,30 +3002,48 @@ class _ControlDeck extends StatelessWidget {
                 // are above the captions: in a window too short for both, it
                 // is the captions that give way (smaller, then fewer, then
                 // none), not the top of the Stop button. Under the captions
-                // is the deck's whole bottom inset, border included. While the
-                // notice of a cut take ([_CutNotice]) has its row, taken from
-                // the top of the page, which keeps its bottom, the captions
-                // leave that row too, or Stop would be cut by it. Once it has
-                // been there they keep clear of it until its card is closed,
-                // shared or the list opened ([_CutRow.held]), or the buttons
-                // would move as the row goes, a take starts or it stops.
-                // Otherwise nothing is reserved.
-                ValueListenableBuilder<bool>(
+                // is the deck's whole bottom inset, border included. Which
+                // captions are drawn is decided by the window, the inset and
+                // the text scale alone: no take, tap or notice moves the
+                // buttons. The notice of a cut take ([_CutNotice]) comes
+                // above the page where the captions as drawn leave it a row
+                // there, else it is drawn here, over the captions, in their
+                // own box ([_CutRow]).
+                ValueListenableBuilder<_CutPlace>(
                   valueListenable: row,
-                  builder: (context, rowShown, _) => _CaptionFit(
-                    maxHeight: viewport - _slot - inset.bottom,
-                    reserve: rowShown || row.held
-                        ? _CutNotice.rowHeight(context)
-                        : 0,
-                    row: row,
-                    children: [
-                      captionRow(
-                          maxScale: kPinnedTextScaleMax, lines: 2, subs: true),
-                      captionRow(maxScale: 1, lines: 1, subs: true),
-                      captionRow(maxScale: 1, lines: 1, subs: false),
-                      const SizedBox.shrink(),
-                    ],
-                  ),
+                  builder: (context, place, _) {
+                    final notice = place == _CutPlace.deck ? cutNotice : null;
+                    return Stack(
+                      fit: StackFit.passthrough,
+                      children: [
+                        _CaptionFit(
+                          maxHeight: viewport - _slot - inset.bottom,
+                          rowHeight: _CutNotice.rowHeight(context),
+                          row: row,
+                          covered: notice != null,
+                          children: [
+                            captionRow(
+                                maxScale: kPinnedTextScaleMax,
+                                lines: 2,
+                                subs: true),
+                            captionRow(maxScale: 1, lines: 1, subs: true),
+                            captionRow(maxScale: 1, lines: 1, subs: false),
+                            const SizedBox.shrink(),
+                          ],
+                        ),
+                        if (notice != null)
+                          Positioned.fill(
+                            child: LayoutBuilder(
+                              builder: (context, box) => FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: SizedBox(
+                                    width: box.maxWidth, child: notice),
+                              ),
+                            ),
+                          ),
+                      ],
+                    );
+                  },
                 ),
               ],
             ),
@@ -3069,37 +3054,47 @@ class _ControlDeck extends StatelessWidget {
   }
 }
 
-/// Shows the first of [children] that is at most [maxHeight] less [reserve]
-/// tall, else the last, and takes its size. What [reserve] takes from the
-/// height it would have been without is left in [row]. Which one is decided in layout, from the height
+/// Shows the first of [children] that is at most [maxHeight] tall, else the
+/// last, and takes its size. Which one is decided in layout, from the height
 /// each really takes (text size, wrapping), like the plans of [_FirstFit].
 /// Nothing in it depends on the state of the session, so neither does the
-/// choice.
+/// choice: no take, tap or notice moves the buttons above it.
+///
+/// The cut notice of a take ([_CutRow]) does not take part in the choice. What
+/// the choice leaves in [row] is the height of what is shown and whether the
+/// notice's row ([rowHeight]) would fit with it; where it would not, the
+/// notice is drawn over the captions as [covered], in their own box.
 class _CaptionFit extends MultiChildRenderObjectWidget {
   const _CaptionFit({
     required this.maxHeight,
-    required this.reserve,
+    required this.rowHeight,
     required this.row,
+    required this.covered,
     required super.children,
   });
 
   final double maxHeight;
-  final double reserve;
+  final double rowHeight;
   final _CutRow row;
+
+  /// The notice is drawn over the captions: they are not painted, hit,
+  /// or read by a screen reader, and keep their size.
+  final bool covered;
 
   @override
   MultiChildRenderObjectElement createElement() => _CaptionFitElement(this);
 
   @override
   RenderObject createRenderObject(BuildContext context) =>
-      _RenderCaptionFit(maxHeight, reserve, row);
+      _RenderCaptionFit(maxHeight, rowHeight, row, covered);
 
   @override
   void updateRenderObject(
           BuildContext context, _RenderCaptionFit renderObject) =>
       renderObject
         ..maxHeight = maxHeight
-        ..reserve = reserve;
+        ..rowHeight = rowHeight
+        ..covered = covered;
 }
 
 // The children that are not shown are off stage, as in an IndexedStack.
@@ -3108,9 +3103,10 @@ class _CaptionFitElement extends MultiChildRenderObjectElement {
 
   @override
   void debugVisitOnstageChildren(ElementVisitor visitor) {
-    final shown = (renderObject as _RenderCaptionFit).shown;
+    final render = renderObject as _RenderCaptionFit;
+    if (render.covered) return;
     for (final child in children) {
-      if (child.renderObject == shown) visitor(child);
+      if (child.renderObject == render.shown) visitor(child);
     }
   }
 }
@@ -3121,14 +3117,14 @@ class _RenderCaptionFit extends RenderBox
     with
         ContainerRenderObjectMixin<RenderBox, _CaptionFitParentData>,
         RenderBoxContainerDefaultsMixin<RenderBox, _CaptionFitParentData> {
-  _RenderCaptionFit(this._maxHeight, this._reserve, this._row);
+  _RenderCaptionFit(this._maxHeight, this._rowHeight, this._row, this._covered);
 
   final _CutRow _row;
 
-  double _reserve;
-  set reserve(double value) {
-    if (value == _reserve) return;
-    _reserve = value;
+  double _rowHeight;
+  set rowHeight(double value) {
+    if (value == _rowHeight) return;
+    _rowHeight = value;
     markNeedsLayout();
   }
 
@@ -3137,6 +3133,15 @@ class _RenderCaptionFit extends RenderBox
     if (value == _maxHeight) return;
     _maxHeight = value;
     markNeedsLayout();
+  }
+
+  bool _covered;
+  bool get covered => _covered;
+  set covered(bool value) {
+    if (value == _covered) return;
+    _covered = value;
+    markNeedsPaint();
+    markNeedsSemanticsUpdate();
   }
 
   /// The child the last layout chose. The ones after it were not laid out.
@@ -3152,38 +3157,29 @@ class _RenderCaptionFit extends RenderBox
   @override
   void performLayout() {
     shown = null;
-    RenderBox? plain; // the one that fits without the reserve
     for (var child = firstChild; child != null; child = childAfter(child)) {
       child.layout(constraints, parentUsesSize: true);
       shown = child;
-      if (plain == null &&
-          child.size.height <= _maxHeight + precisionErrorTolerance) {
-        plain = child;
-      }
-      if (child.size.height <=
-          _maxHeight - _reserve + precisionErrorTolerance) {
-        break;
-      }
+      if (child.size.height <= _maxHeight + precisionErrorTolerance) break;
     }
-    // The ones that are laid out are the ones up to the one shown, and that
-    // is never before the one that fits without the reserve.
-    _row.given = (plain ?? shown)?.size.height ?? 0;
-    _row.given -= shown?.size.height ?? 0;
+    final height = shown?.size.height ?? 0;
+    _row.captionBox = height;
+    _row.rowFits = height <= _maxHeight - _rowHeight + precisionErrorTolerance;
     size = constraints.constrain(shown?.size ?? Size.zero);
   }
 
   @override
   bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
-      shown?.hitTest(result, position: position) ?? false;
+      !_covered && (shown?.hitTest(result, position: position) ?? false);
 
   @override
   void paint(PaintingContext context, Offset offset) {
-    if (shown != null) context.paintChild(shown!, offset);
+    if (shown != null && !_covered) context.paintChild(shown!, offset);
   }
 
   @override
   void visitChildrenForSemantics(RenderObjectVisitor visitor) {
-    if (shown != null) visitor(shown!);
+    if (shown != null && !_covered) visitor(shown!);
   }
 }
 
@@ -4117,11 +4113,9 @@ class _SavedCard extends StatelessWidget {
 /// nowhere with a route pushed over the screen and is placed again with every
 /// layout.
 ///
-/// It may stay a little over a line that is whole: the line is judged where it
-/// would be without the captions the row takes, or the row would take itself
-/// away and come back. That is the hysteresis, and it is bounded: in a session
-/// (the captions stay as they are, [_CutRow.held]) the row goes once the line
-/// is whole under it by the row's own height.
+/// Where the captions as drawn leave no room for the row it is drawn in their
+/// own box instead, over them, at that box's size ([_ControlDeck]): nothing
+/// is taken from the captions, so no button moves for it.
 ///
 /// One line that stays whole, drawn like the pill up to [kPinnedTextScaleMax]:
 /// it takes its height from the page under it, so where the line is too long
@@ -4139,8 +4133,8 @@ class _CutNotice extends StatelessWidget {
   static const rowPadding = EdgeInsets.fromLTRB(20, 3, 12, 3);
 
   /// The height the row takes from the page while it is there, at the text
-  /// size of [context]: the deck keeps its captions clear of it then
-  /// ([_ControlDeck]).
+  /// size of [context]: the captions as drawn are tested against it
+  /// ([_CaptionFit]).
   static double rowHeight(BuildContext context) =>
       rowPadding.vertical +
       _MicLivePill.heightAt(MediaQuery.textScalerOf(context)

@@ -302,9 +302,17 @@ void main() {
     expect(find.byKey(const Key('speakerCapNote')), findsOneWidget);
   }
 
+  String captions(WidgetTester tester) {
+    final name = inDeck(find.text('끝내기'));
+    final any = name.evaluate().isNotEmpty ? name : inDeck(find.text('시작'));
+    if (any.evaluate().isEmpty) return 'none';
+    final subs = inDeck(find.text('누르는 동안')).evaluate().isNotEmpty;
+    return '${subs ? 'both' : 'names'} at ${textScale(tester, any)}x';
+  }
+
   /// Why the take was cut can be read, whatever the window: on its card where
-  /// the line is whole in the box, else in the row above the page, whole on
-  /// screen. Returns whether it took the row.
+  /// the line is whole in the box, else in the row above the page or over the
+  /// deck's captions, whole on screen. Returns whether a notice says it.
   bool expectReadable(WidgetTester tester, String says, String when) {
     expect(find.byType(SnackBar), findsNothing, reason: when);
     final a = area(tester);
@@ -318,16 +326,23 @@ void main() {
             .ceilToDouble();
     final live = find.byKey(_pill).evaluate().isNotEmpty;
     final room = a.height - (live ? 0 : row) - row >= 97;
-    expect(find.byKey(notice).evaluate().isNotEmpty, !whole && room,
-        reason: when);
-    if (whole || !room) return false;
+    if (find.byKey(notice).evaluate().isEmpty) {
+      // No notice for a cut line only with no room for a row and no captions
+      // to draw it over.
+      if (!whole) {
+        expect(room, isFalse, reason: when);
+        expect(captions(tester), 'none', reason: when);
+      }
+      return false;
+    }
+    expect(whole, isFalse, reason: when);
+    final inTheDeck = inDeck(find.byKey(notice)).evaluate().isNotEmpty;
     final bar = tester.getRect(find.byKey(notice));
     final text =
         find.descendant(of: find.byKey(notice), matching: find.text(says));
     expect(text, findsOneWidget, reason: when);
     expect(textScale(tester, text), lessThanOrEqualTo(kPinnedTextScaleMax),
         reason: when);
-    expect(bar.top, a.top, reason: when);
     expect(bar.top, greaterThanOrEqualTo(screen.top), reason: when);
     expect(bar.bottom, lessThanOrEqualTo(screen.bottom), reason: when);
     expect(bar.left, greaterThanOrEqualTo(screen.left), reason: when);
@@ -336,11 +351,20 @@ void main() {
     expect(words.left, greaterThanOrEqualTo(bar.left), reason: when);
     expect(words.right, lessThanOrEqualTo(bar.right), reason: when);
     expect(find.byKey(notice).hitTestable(), findsOneWidget, reason: when);
-    // Under the pill, over the page.
-    expect(
-        bar.top, greaterThanOrEqualTo(tester.getRect(find.byKey(_pill)).bottom),
-        reason: when);
-    expect(bar.bottom, tester.getRect(find.byKey(_page)).top, reason: when);
+    if (inTheDeck) {
+      // Over the captions, under Stop.
+      expect(captions(tester), 'none', reason: when);
+      expect(bar.top, greaterThanOrEqualTo(tester.getRect(startStop()).bottom),
+          reason: when);
+    } else {
+      // Under the pill, over the page.
+      expect(room, isTrue, reason: when);
+      expect(bar.top, a.top, reason: when);
+      expect(bar.top,
+          greaterThanOrEqualTo(tester.getRect(find.byKey(_pill)).bottom),
+          reason: when);
+      expect(bar.bottom, tester.getRect(find.byKey(_page)).top, reason: when);
+    }
     expect(find.byKey(_pill).hitTestable(), findsOneWidget, reason: when);
     return true;
   }

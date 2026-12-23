@@ -324,11 +324,9 @@ void main() {
     }
   }
 
-  // 1: the row is judged where the line would be without the captions it
-  // takes (`_CutRow.given`). Without that the row takes its captions, the line
-  // moves, the row is not wanted, the captions return: every frame. A scroll
-  // test with a take whose line is cut, at every pixel, idle (the row is the
-  // only thing that moves the captions there) and live.
+  // 1: the place of the notice does not change from frame to frame at a fixed
+  // offset. A scroll test with a take whose line is cut, at every pixel, idle
+  // and live.
   group('the row does not flip with the scroll, pixel by pixel', () {
     for (final (height, scale) in [(350.0, 1.0), (360.0, 1.0), (380.0, 1.3)]) {
       for (final live in [false, true]) {
@@ -442,10 +440,9 @@ void main() {
     });
   });
 
-  // 2 and 3: the same live, scrolled: the row comes and goes with the page
-  // and nothing under it moves; where it stays over a line that is whole, the
-  // line is whole by less than the row's height. The Stop disc is whole at
-  // every offset.
+  // 2 and 3: the same live, scrolled: the notice comes and goes with the page,
+  // in its row or over the captions, never while the line is whole, and the
+  // buttons do not move. The Stop disc is whole at every offset.
   group('scrolled, the row comes and goes and nothing moves', () {
     for (final (scale, heights) in [
       (1.0, [336, 344, 352, 360, 372]),
@@ -453,42 +450,37 @@ void main() {
     ]) {
       testWidgets('360 wide at ${scale}x, windows $heights', (tester) async {
         final rowH = rowDp(scale);
-        var over = 0, comes = 0;
+        var comes = 0;
         for (final h in heights) {
           final when = '360x$h at ${scale}x';
           window(tester, Size(360, h.toDouble()), scale);
           await pumpHome(tester);
           await start(tester);
+          final caps = captions(tester);
           await saveTake(tester, reason: kMrFreeCapReason);
           await shown(tester);
           // Cut at the bottom of the page, the row is there from the start.
           expect(rowShown(), isTrue, reason: when);
           // The deck is on the page: it goes with it, and with nothing else.
           final record = recordAt(tester), stopB = stopAt(tester);
-          final caps = captions(tester);
           var before = true;
           await everyPixel(tester, 3, (at) async {
             Offset unscrolled(Offset o) => o.translate(0, -at);
             final here = '$when at $at';
             final now = rowShown();
+            final deck = inDeck(find.byKey(notice)).evaluate().isNotEmpty;
             if (now != before) comes++;
             before = now;
             expect(unscrolled(recordAt(tester)), record, reason: here);
             expect(unscrolled(stopAt(tester)), stopB, reason: here);
-            expect(captions(tester), caps, reason: here);
+            expect(captions(tester), deck ? 'none' : caps, reason: here);
             if (at == 0) expect(discWhole(tester), isTrue, reason: here);
             if (now) {
               expect(find.byKey(card), findsOneWidget, reason: here);
-              expect(pageRect(tester).top, area(tester).top + rowH,
+              expect(pageRect(tester).top, area(tester).top + (deck ? 0 : rowH),
                   reason: here);
-              final p = pageRect(tester);
-              final l = tester.getRect(line(kMrFreeCapMessage));
-              if (onPage(tester, line(kMrFreeCapMessage))) {
-                over++;
-                // Whole under the row: by less than the row's height.
-                expect(min(l.top - p.top, p.bottom - l.bottom), lessThan(rowH),
-                    reason: here);
-              }
+              expect(onPage(tester, line(kMrFreeCapMessage)), isFalse,
+                  reason: '$here: the notice, and the line is whole');
             } else {
               expect(onPage(tester, line(kMrFreeCapMessage)), isTrue,
                   reason: '$here: no row, and the line is cut');
@@ -498,8 +490,6 @@ void main() {
           await tester.pumpWidget(const SizedBox());
         }
         expect(comes, greaterThan(heights.length), reason: 'the row moved');
-        // The hysteresis is there, and bounded.
-        expect(over, greaterThan(0));
       }, timeout: const Timeout(Duration(minutes: 5)));
     }
   });

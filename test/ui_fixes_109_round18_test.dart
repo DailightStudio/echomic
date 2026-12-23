@@ -347,7 +347,7 @@ void main() {
       await emit(tester, blipEnd('/tmp/c.wav', 300));
       await shown(tester);
       final held = captions(tester);
-      expect(held, isNot(reference(1.0, 350)), reason: 'held');
+      expect(held, reference(1.0, 350), reason: 'no hold');
       expect(find.byType(SnackBar), findsOneWidget);
       if (via == 'start') {
         // Stop first (a tap, no lapse yet), the bar still up.
@@ -415,7 +415,7 @@ void main() {
     final moves = <String>[];
     var most = 0.0;
     var taps = 0;
-    var held = 0;
+    var covered = 0;
     for (final scale in [1.0, 1.3]) {
       for (final w in [320.0, 360.0, 430.0]) {
         for (var h = 336; h <= 400; h += 16) {
@@ -427,12 +427,14 @@ void main() {
             await Premium.grantTrial(Premium.trialLength);
             window(tester, Size(w, h.toDouble()), scale);
             await pumpHome(tester);
+            final empty = captions(tester);
             await holdAndRecording(tester);
             await tester.tap(recordIcon());
             await tester.pump();
             await emit(tester, blipEnd('/tmp/c.wav', 300));
             await shown(tester);
-            if (captions(tester) != reference(scale, h)) held++;
+            // No card is left: the captions are as before the take.
+            if (captions(tester) != empty) covered++;
             if (find.byType(SnackBar).evaluate().isEmpty) {
               await tester.pumpWidget(const SizedBox());
               continue;
@@ -469,10 +471,10 @@ void main() {
     Premium.reset();
     Premium.now = DateTime.now;
     // ignore: avoid_print
-    print('lapse sweep: taps=$taps held=$held max move=$most\n'
+    print('lapse sweep: taps=$taps covered=$covered max move=$most\n'
         '${moves.take(40).join('\n')}');
     expect(taps, greaterThan(20));
-    expect(held, greaterThan(10));
+    expect(covered, 0);
     expect(moves, isEmpty);
   }, timeout: const Timeout(Duration(minutes: 30)));
 }

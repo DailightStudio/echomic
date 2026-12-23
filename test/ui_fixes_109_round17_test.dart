@@ -413,14 +413,11 @@ void main() {
     await tester.tap(startStop());
     await settle(tester);
     await tester.pump(const Duration(seconds: 3));
+    final at = buttons(tester);
     await emit(tester, blipEnd());
     await shown(tester);
-    // The Stop tap owns its take's end however late the reply is (round 18),
-    // and up to 4 s ([_kStopEndBound], round 19) after it: this end, 3 s after
-    // the reply, is still the tap's, and the hold waits for a moment that is
-    // no tap. An end that never comes stops owning anything after those 4 s
-    // (round 19, L3).
-    expect(captions(tester), isNot(reference(1.0, 350)));
+    expect(captions(tester), reference(1.0, 350), reason: 'no hold');
+    expect(buttons(tester), at);
     await tester.pump(const Duration(seconds: 12));
     caught(tester);
   });
@@ -436,7 +433,7 @@ void main() {
     await tester.pump();
     await emit(tester, blipEnd('/tmp/c.wav', 300));
     await shown(tester);
-    expect(captions(tester), isNot(reference(1.0, 350)), reason: 'held');
+    expect(captions(tester), reference(1.0, 350), reason: 'no hold');
     expect(find.byType(SnackBar), findsOneWidget);
     await emit(tester, {'type': 'state', 'running': false, 'reason': 'unplug'});
     await tester.pump(const Duration(milliseconds: 800));
@@ -468,7 +465,7 @@ void main() {
     await tester.pump();
     await emit(tester, blipEnd('/tmp/c.wav', 300));
     await shown(tester);
-    expect(captions(tester), isNot(reference(1.0, 350)), reason: 'held');
+    expect(captions(tester), reference(1.0, 350), reason: 'no hold');
     await tester.pump(const Duration(seconds: 8));
     await shown(tester);
     expect(find.byType(SnackBar), findsNothing);
@@ -493,8 +490,8 @@ void main() {
   });
 
   // 3: a resume while a Start is in progress (the permission dialog closed)
-  // is a tap's: the next moment that is no tap gives the captions back.
-  testWidgets('Z resume while a Start is in progress keeps the hold',
+  // moves nothing.
+  testWidgets('Z resume while a Start is in progress moves nothing',
       (tester) async {
     window(tester, const Size(360, 350), 1.0);
     await pumpHome(tester);
@@ -507,7 +504,7 @@ void main() {
     await settle(tester);
     await shown(tester);
     final held = captions(tester);
-    expect(held, isNot(reference(1.0, 350)));
+    expect(held, reference(1.0, 350));
     final at = buttons(tester);
     startGate = Completer<void>();
     await tester.tap(startStop()); // Start, held at the engine

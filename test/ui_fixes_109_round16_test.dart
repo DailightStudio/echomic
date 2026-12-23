@@ -265,13 +265,6 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
   }
 
-  /// The height of the row: 6 dp and a line of the pill, at most at 1.3x.
-  double rowDp(double scale) =>
-      6 +
-      TextScaler.linear(min(scale, kPinnedTextScaleMax))
-          .scale(18)
-          .ceilToDouble();
-
   String captions(WidgetTester tester) {
     final name = inDeck(find.text('끝내기'));
     final any = name.evaluate().isNotEmpty ? name : inDeck(find.text('시작'));
@@ -480,9 +473,8 @@ void main() {
     });
   });
 
-  // 2: a hold with no card is given back at the next moment that is no tap on
-  // the take buttons, and not under one.
-  group('a hold with no card does not outlive the moment', () {
+  // 2: with no card nothing holds the captions, and nothing moves later.
+  group('a take with no card leaves the captions', () {
     /// A cut take, Record, then a take that is dropped with no card (a blip).
     /// [byTap] ends it on a tap of the Record button.
     Future<void> blip(WidgetTester tester, {required bool byTap}) async {
@@ -522,15 +514,13 @@ void main() {
       caught(tester);
     });
 
-    testWidgets(
-        'a blip that ends on a tap keeps the hold until the app resumes',
+    testWidgets('a blip that ends on a tap: a resume moves nothing',
         (tester) async {
       window(tester, const Size(360, 350), 1.0);
       await pumpHome(tester);
       await blip(tester, byTap: true);
       final at = buttons(tester);
-      expect(captions(tester), isNot(reference(1.0, 350)),
-          reason: 'held under the tap');
+      expect(captions(tester), reference(1.0, 350), reason: 'no hold');
       lifecycle(tester, [
         AppLifecycleState.inactive,
         AppLifecycleState.paused,
@@ -540,35 +530,35 @@ void main() {
       ]);
       await shown(tester);
       expect(captions(tester), reference(1.0, 350));
-      expect(buttons(tester), isNot(at), reason: 'a moment that is no tap');
+      expect(buttons(tester), at);
       await tester.pump(const Duration(seconds: 10));
       caught(tester);
     });
 
-    testWidgets(
-        'a blip that ends on a tap keeps the hold until back from the list',
+    testWidgets('a blip that ends on a tap: the list and back moves nothing',
         (tester) async {
       window(tester, const Size(360, 350), 1.0);
       await pumpHome(tester);
       await blip(tester, byTap: true);
-      // The list opens while idle: Stop is the button's (a session that ended
-      // on its own gives the hold back, round 17).
+      // The list opens while idle.
       await tester.tap(find.byIcon(Icons.stop_rounded).first);
       await tester.pump(const Duration(milliseconds: 800));
       await shown(tester);
-      expect(captions(tester), isNot(reference(1.0, 350)));
+      expect(captions(tester), reference(1.0, 350));
+      final at = buttons(tester);
       await tester.tap(find.byIcon(Icons.queue_music_rounded).first);
       await frames(tester);
       tester.state<NavigatorState>(find.byType(Navigator).first).pop();
       await frames(tester);
       await shown(tester);
       expect(captions(tester), reference(1.0, 350));
+      expect(buttons(tester), at);
       caught(tester);
     });
   });
 
-  // 3: a plain card that replaces a cut card carries the hold until closed.
-  testWidgets('a plain card carries the hold of the cut card it replaced',
+  // 3: a plain card that replaces a cut card has no notice over the captions.
+  testWidgets('a plain card leaves the captions of the cut card it replaced',
       (tester) async {
     window(tester, const Size(360, 350), 1.0);
     await pumpHome(tester);
@@ -580,49 +570,16 @@ void main() {
     await saveTake(tester);
     await shown(tester);
     expect(rowShown(), isFalse, reason: 'a plain card has no notice');
-    expect(captions(tester), isNot(empty));
+    expect(captions(tester), empty);
     press(tester, cardButton(Icons.ios_share_rounded));
     await stop(tester);
     await listAndBack(tester);
-    expect(captions(tester), isNot(empty));
+    expect(captions(tester), empty);
     press(tester, cardButton(Icons.close_rounded));
     await shown(tester);
     expect(captions(tester), empty);
     caught(tester);
   });
-
-  // 4: the row's bound follows from the sizes: what the captions give up
-  // (`_CutRow.given`) is less than twice the row, at every width.
-  testWidgets('the captions give up less than twice the row', (tester) async {
-    var rows = 0;
-    var most = 0.0;
-    for (final scale in [1.0, 1.3, 2.0]) {
-      final rowH = rowDp(scale);
-      for (final width in [320.0, 360.0, 393.0, 430.0]) {
-        for (var h = 330; h <= 420; h += 6) {
-          window(tester, Size(width, h.toDouble()), scale);
-          await pumpHome(tester);
-          await start(tester);
-          final whole = tester.getSize(find.byKey(_deck)).height;
-          await saveTake(tester, reason: kMrFreeCapReason);
-          await shown(tester);
-          final given = whole - tester.getSize(find.byKey(_deck)).height;
-          if (rowShown()) {
-            rows++;
-            most = max(most, given);
-          }
-          expect(given, lessThan(2 * rowH),
-              reason: '${width}x$h at ${scale}x gave up $given, row $rowH');
-          expect(given, greaterThanOrEqualTo(0));
-          await tester.pumpWidget(const SizedBox());
-        }
-      }
-    }
-    expect(rows, greaterThan(10), reason: 'the sweep has rows in it');
-    expect(most, greaterThan(0));
-    // ignore: avoid_print
-    print('captions gave up at most $most dp over $rows rows');
-  }, timeout: const Timeout(Duration(minutes: 10)));
 
   // 5: the take buttons never move on a tap of themselves, with Share and the
   // list in between at every step.

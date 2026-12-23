@@ -329,31 +329,38 @@ void main() {
     return d.top >= p.top - 0.01 && d.bottom <= p.bottom + 0.01;
   }
 
-  /// Where the reason of a cut take is, live: `row`, `card` or `limit` (no
-  /// room for a row, the line not whole on the card). Every window is one.
-  String where(WidgetTester tester, String says, double scale, String when) {
-    final shown = find.byKey(notice).evaluate().isNotEmpty;
-    final whole = onPage(tester, line(says));
-    expect(find.byType(SnackBar), findsNothing, reason: when);
-    if (shown) {
-      expect(room(tester, scale), isTrue, reason: '$when: a row without room');
-      expect(whole, isFalse, reason: '$when: the row and the line on the page');
-      expect(discWhole(tester), isTrue, reason: '$when: Stop cut by the row');
-      expect(pageRect(tester).top, area(tester).top + rowDp(scale),
-          reason: when);
-      return 'row';
-    }
-    if (whole) return 'card';
-    expect(room(tester, scale), isFalse, reason: '$when: no row, and room');
-    return 'limit';
-  }
-
   String captions(WidgetTester tester) {
     final name = inDeck(find.text('끝내기'));
     final any = name.evaluate().isNotEmpty ? name : inDeck(find.text('시작'));
     if (any.evaluate().isEmpty) return 'none';
     final subs = inDeck(find.text('누르는 동안')).evaluate().isNotEmpty;
     return '${subs ? 'both' : 'names'} at ${textScale(tester, any)}x';
+  }
+
+  /// Where the reason of a cut take is, live: `row`, `deck` (over the
+  /// captions), `card` or `limit` (no room for a row and no captions to draw
+  /// it over, the line not whole on the card). Every window is one.
+  String where(WidgetTester tester, String says, double scale, String when) {
+    final shown = find.byKey(notice).evaluate().isNotEmpty;
+    final whole = onPage(tester, line(says));
+    expect(find.byType(SnackBar), findsNothing, reason: when);
+    if (shown) {
+      expect(whole, isFalse, reason: '$when: the notice and the line');
+      expect(discWhole(tester), isTrue, reason: '$when: Stop cut');
+      if (inDeck(find.byKey(notice)).evaluate().isNotEmpty) {
+        expect(captions(tester), 'none', reason: '$when: under the notice');
+        expect(pageRect(tester).top, area(tester).top, reason: when);
+        return 'deck';
+      }
+      expect(room(tester, scale), isTrue, reason: '$when: a row without room');
+      expect(pageRect(tester).top, area(tester).top + rowDp(scale),
+          reason: when);
+      return 'row';
+    }
+    if (whole) return 'card';
+    expect(room(tester, scale), isFalse, reason: '$when: no row, and room');
+    expect(captions(tester), 'none', reason: '$when: no notice over captions');
+    return 'limit';
   }
 
   // 1 and 3: the captions made room for the row whether it was there or not:
@@ -410,29 +417,52 @@ void main() {
     }
   });
 
-  // 1 and 3: Stop is whole at every dp with the row, and the row is not given
-  // where it could not be (the disclosed limit): a window whose page, less the
-  // row, is under 97 dp says why on the card, if it can, and aloud.
-  group('Stop is whole under the row at every dp from 300 to 600', () {
-    for (final (scale, limit, card) in [
-      (1.0, 331, 476),
-      (1.3, 343, 513),
-      (2.0, 343, 513),
-      (3.1, 343, 513),
+  // 1 and 3: Stop is whole at every dp with the notice. The row is not given
+  // where it could not be (under 97 dp of page less the row) or where the
+  // captions as drawn leave it no height; the notice is then over the
+  // captions. A window with neither says why on the card, if it can, and
+  // aloud (the disclosed limit).
+  group('Stop is whole with the notice at every dp from 300 to 600', () {
+    const large = [
+      ('limit', 300, 340),
+      ('deck', 341, 382),
+      ('row', 383, 383),
+      ('deck', 384, 413),
+      ('row', 414, 512),
+      ('card', 513, 600),
+    ];
+    for (final (scale, runs) in [
+      (
+        1.0,
+        const [
+          ('limit', 300, 331),
+          ('row', 332, 334),
+          ('deck', 335, 370),
+          ('row', 371, 475),
+          ('card', 476, 600),
+        ]
+      ),
+      (1.3, large),
+      (2.0, large),
+      (3.1, large),
     ]) {
       testWidgets('360 wide at ${scale}x', (tester) async {
         window(tester, const Size(360, 600), scale);
         await pumpHome(tester);
         await start(tester);
         await saveTake(tester, reason: kMrFreeCapReason);
-        final seen = <String, List<int>>{};
+        final seen = <(String, int, int)>[];
         for (var h = 300; h <= 600; h++) {
           final when = '360x$h at ${scale}x';
           tester.view.physicalSize = Size(360, h.toDouble());
           await tester.pump();
           await shown(tester);
           final at = where(tester, kMrFreeCapMessage, scale, when);
-          seen.putIfAbsent(at, () => []).add(h);
+          if (seen.isNotEmpty && seen.last.$1 == at) {
+            seen.last = (at, seen.last.$2, h);
+          } else {
+            seen.add((at, h, h));
+          }
           if (area(tester).height >= 97) {
             expect(discWhole(tester), isTrue, reason: when);
           }
@@ -448,13 +478,8 @@ void main() {
           expect(position(tester, _page).pixels, 0, reason: when);
           expect(caught(tester), isEmpty, reason: when);
         }
-        // The windows that do not show the row (the limit), the windows
-        // that do, and those where the card says it.
-        expect(seen.map((k, v) => MapEntry(k, (v.first, v.last, v.length))), {
-          'limit': (300, limit, limit - 299),
-          'row': (limit + 1, card - 1, card - 1 - limit),
-          'card': (card, 600, 600 - card + 1),
-        });
+        // Where the notice is, window by window.
+        expect(seen, runs);
       });
     }
   });
@@ -485,56 +510,58 @@ void main() {
           expect(find.byKey(notice).evaluate().length, before, reason: when);
           expect(caught(tester), isEmpty, reason: when);
         }
-        expect(seen, containsAll(['row', 'limit']));
+        expect(seen, containsAll(['row', 'deck', 'limit']));
       });
     }
   });
 
   // 2: the every-dp sweep of round 8 (the captions change where the page has
-  // 1 dp too little for a row of them), with the row shown: `inset.bottom - 1`
-  // in the caption budget cut the top of the Stop disc by 1 dp at those
-  // heights. Live, the page less the row is 97 dp from the window `from` up
-  // by the row's height; under it the row is not given (the limit).
+  // 1 dp too little for a row of them), with the notice shown:
+  // `inset.bottom - 1` in the caption budget cut the top of the Stop disc by 1
+  // dp at those heights. Live, the page less the row is 97 dp from the window
+  // `from` up by the row's height; the notice comes there, or from the first
+  // height that has captions to draw it over, whichever is lower.
   group(
       'the Stop disc is whole at every height the captions change at, '
-      'with the row', () {
-    for (final (scale, from) in [(1.0, 308.0), (1.3, 314.0)]) {
+      'with the notice', () {
+    for (final (scale, from, without) in [(1.0, 308.0, 24), (1.3, 314.0, 27)]) {
       final row = rowDp(scale);
       for (final (width, part) in [(360.0, 0.0), (360.57, 0.43)]) {
         testWidgets(
             'every dp from ${from + part} to ${390 + row + part} at ${scale}x, '
             '$width dp wide', (tester) async {
           final seen = <String>{};
-          var rows = 0, limit = 0;
+          final at = {'row': 0, 'deck': 0, 'limit': 0};
           for (var height = from + part; height <= 390 + row + part; height++) {
             final when = '${width}x$height at ${scale}x';
             window(tester, Size(width, height), scale);
             Ads.resetForTesting();
             await pumpHome(tester);
             await start(tester);
+            // The captions as drawn, before a notice may cover them.
+            seen.add(captions(tester));
             await saveTake(tester, reason: kMrFreeCapReason);
             await shown(tester);
             expect(area(tester).height, moreOrLessEquals(97 + height - from),
                 reason: when);
             expect(discWhole(tester), isTrue, reason: when);
-            // The row from the window that has 97 dp under it, and only then.
-            final has = find.byKey(notice).evaluate().isNotEmpty;
-            expect(has, height - from >= row, reason: when);
-            expect(where(tester, kMrFreeCapMessage, scale, when),
-                has ? 'row' : 'limit',
+            expect(find.byKey(notice).evaluate().isNotEmpty,
+                height - from >= without,
                 reason: when);
-            has ? rows++ : limit++;
-            if (has) {
+            final place = where(tester, kMrFreeCapMessage, scale, when);
+            at[place] = at[place]! + 1;
+            if (place == 'row') {
               expect(pageRect(tester).height,
                   moreOrLessEquals(area(tester).height - row),
                   reason: when);
             }
-            seen.add(captions(tester));
             expect(caught(tester), isEmpty, reason: when);
             await tester.pumpWidget(const SizedBox());
           }
-          expect(limit, row.round(), reason: 'windows without the row');
-          expect(rows, greaterThan(70));
+          expect(at['limit'], without, reason: 'windows without the notice');
+          expect(at['row']! + at['deck']!, greaterThan(70));
+          expect(at['row'], greaterThan(0));
+          expect(at['deck'], greaterThan(0));
           expect(seen.containsAll(['none', 'names at 1.0x', 'both at 1.0x']),
               isTrue);
         });
@@ -633,10 +660,10 @@ void main() {
   });
 
   // 5: the split the commit claims, exactly: of the 450 cases under 480 dp
-  // that used to be dropped, how many are said in the row, how many on the
-  // card, how many by neither (the limit: the 430 dp wide phone with 59 and 34
-  // dp of bars, 360 dp tall, from 1.3x up).
-  testWidgets('450 cut takes under 480 dp: the row, the card, the limit',
+  // that used to be dropped, how many are said in the row, how many over the
+  // captions, how many on the card, how many by none (the limit: the 430 dp
+  // wide phone with 59 and 34 dp of bars, 360 dp tall, from 1.3x up).
+  testWidgets('450 cut takes under 480 dp: row, deck, card, the limit',
       (tester) async {
     const scales = [1.0, 1.15, 1.3, 2.0, 3.1];
     const heights = [360.0, 400.0, 440.0, 465.0, 479.0];
@@ -648,7 +675,12 @@ void main() {
     final got = <String, Map<String, int>>{};
     final limited = <String>[];
     for (final (width, top, bottom) in phones) {
-      final of = got['${width.round()}'] = {'row': 0, 'card': 0, 'limit': 0};
+      final of = got['${width.round()}'] = {
+        'row': 0,
+        'deck': 0,
+        'card': 0,
+        'limit': 0
+      };
       for (final scale in scales) {
         for (final height in heights) {
           final when = '${width.round()}x${height.round()} at ${scale}x';
@@ -668,12 +700,12 @@ void main() {
       }
     }
     expect(got, {
-      '320': {'row': 71, 'card': 4, 'limit': 0},
-      '360': {'row': 68, 'card': 7, 'limit': 0},
-      '375': {'row': 30, 'card': 45, 'limit': 0},
-      '390': {'row': 71, 'card': 4, 'limit': 0},
-      '411': {'row': 62, 'card': 13, 'limit': 0},
-      '430': {'row': 66, 'card': 0, 'limit': 9},
+      '320': {'row': 47, 'deck': 24, 'card': 4, 'limit': 0},
+      '360': {'row': 44, 'deck': 24, 'card': 7, 'limit': 0},
+      '375': {'row': 30, 'deck': 0, 'card': 45, 'limit': 0},
+      '390': {'row': 47, 'deck': 24, 'card': 4, 'limit': 0},
+      '411': {'row': 47, 'deck': 15, 'card': 13, 'limit': 0},
+      '430': {'row': 48, 'deck': 18, 'card': 0, 'limit': 9},
     });
     expect(limited.length, 9);
     expect(limited.every((c) => c.contains('430x360 at')), isTrue,

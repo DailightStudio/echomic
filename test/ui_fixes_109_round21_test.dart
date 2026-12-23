@@ -375,7 +375,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     expect(find.text(recordingLostMessage('error')), findsNothing);
     expect(find.text(tooLarge), findsOneWidget);
-    expect(captions(tester), isNot(reference(1.0, 350)), reason: 'held');
+    expect(captions(tester), reference(1.0, 350), reason: 'no hold');
   }
 
   // B1: the debt waits on the MR's notice. The next Record stop's own late end
@@ -459,7 +459,7 @@ void main() {
         {'guideShown': true, 'echoTone': 0.5});
     await lapseWait(tester); // 2.4 s after the tap
     expect(find.text(lapse), findsOneWidget);
-    expect(captions(tester), isNot(reference(1.0, 350)), reason: 'not yet');
+    expect(captions(tester), reference(1.0, 350), reason: 'no hold');
     await tester.pump(const Duration(seconds: 5)); // past its 6 s
     await shown(tester);
     expect(find.text(lapse), findsOneWidget, reason: 'still up: not swiped');

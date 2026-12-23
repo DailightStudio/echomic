@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:math';
 
 import 'package:echomic/ads.dart';
 import 'package:echomic/home_screen.dart';
@@ -249,13 +248,6 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
   }
 
-  /// The height of the row: 6 dp and a line of the pill, at most at 1.3x.
-  double rowDp(double scale) =>
-      6 +
-      TextScaler.linear(min(scale, kPinnedTextScaleMax))
-          .scale(18)
-          .ceilToDouble();
-
   String captions(WidgetTester tester) {
     final name = inDeck(find.text('끝내기'));
     final any = name.evaluate().isNotEmpty ? name : inDeck(find.text('시작'));
@@ -390,14 +382,16 @@ void main() {
           await shown(tester);
           expect(rowShown(), isTrue);
           expect(captions(tester), isNot(empty),
-              reason: 'the row took captions');
-          // Record, a take of the singer's own, Stop: held through all.
+              reason: 'the notice covers the captions');
+          // Record, a take of the singer's own, Stop: a plain card has no
+          // notice, the captions are back.
           await emit(tester, {'type': 'record', 'recording': true});
           await saveTake(tester);
           await shown(tester);
           if (!live) await stop(tester);
           await shown(tester);
-          expect(captions(tester), isNot(empty));
+          expect(captions(tester),
+              live ? empty : reference(scale, height.round()));
           press(tester, cardButton(Icons.close_rounded));
           await shown(tester);
           expect(find.byKey(card), findsNothing);
@@ -425,9 +419,9 @@ void main() {
       expect(captions(tester), empty);
     });
 
-    // Round 16: the card is still there after Share, so is the hold (the next
-    // Record would move the buttons otherwise); closing it gives them back.
-    testWidgets('sharing the card keeps the hold until it is closed',
+    // A plain card has no notice: the captions are as without a take through
+    // Share and close.
+    testWidgets('sharing and closing a plain card leaves the captions',
         (tester) async {
       window(tester, const Size(360, 350), 1.0);
       await pumpHome(tester);
@@ -438,10 +432,10 @@ void main() {
       await saveTake(tester);
       await stop(tester);
       await shown(tester);
-      expect(captions(tester), isNot(reference(1.0, 350)));
+      expect(captions(tester), reference(1.0, 350));
       press(tester, cardButton(Icons.ios_share_rounded));
       await shown(tester);
-      expect(captions(tester), isNot(reference(1.0, 350)));
+      expect(captions(tester), reference(1.0, 350));
       press(tester, cardButton(Icons.close_rounded));
       await shown(tester);
       expect(captions(tester), reference(1.0, 350));
@@ -449,36 +443,6 @@ void main() {
       caught(tester);
     });
   });
-
-  // 2: the row's bound follows from the sizes: what the captions give up
-  // (`_CutRow.given`) is at most twice the row. The deck is as much shorter
-  // than that of the same window with no take as the captions gave up.
-  testWidgets('the captions give up at most twice the row', (tester) async {
-    var rows = 0;
-    var most = 0.0;
-    for (final scale in [1.0, 1.3, 2.0]) {
-      final rowH = rowDp(scale);
-      for (var h = 330; h <= 420; h += 6) {
-        window(tester, Size(360, h.toDouble()), scale);
-        await pumpHome(tester);
-        await start(tester);
-        final whole = tester.getSize(find.byKey(_deck)).height;
-        await saveTake(tester, reason: kMrFreeCapReason);
-        await shown(tester);
-        final given = whole - tester.getSize(find.byKey(_deck)).height;
-        if (rowShown()) {
-          rows++;
-          most = max(most, given);
-        }
-        expect(given, lessThanOrEqualTo(2 * rowH),
-            reason: '360x$h at ${scale}x gave up $given, row $rowH');
-        expect(given, greaterThanOrEqualTo(0));
-        await tester.pumpWidget(const SizedBox());
-      }
-    }
-    expect(rows, greaterThan(10), reason: 'the sweep has rows in it');
-    expect(most, greaterThan(0));
-  }, timeout: const Timeout(Duration(minutes: 5)));
 
   // 3: a cut take that arrives while the app is inactive (not paused: a
   // dialog, the shade) is not announced then, and once when it is back.
