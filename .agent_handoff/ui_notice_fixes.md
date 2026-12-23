@@ -82,3 +82,21 @@ Left as it is: no notice at all in windows of 331 dp or less @1.0 and 340 or les
 - Step 1: part 2, items 1-5 (one commit).
 - Step 2: part 1 (one commit). Also check that no snack bar covers Stop at 360x350@2.0; at eed7974 the lapse notice spanned y 99-302.
 - Step 3: part 2, item 6 (one commit).
+
+# Results and changes to the steps (12-23)
+Step 1 done in 8ad2d6a (1465 tests): part 2 items 1, 3, 4, 5. Text over the captions at 360 wide: 0.78 -> 1.00 @1.0, 0.55 -> 0.90 @1.3.
+Still under 0.7: 280 wide at 1.3 and 2.0 (0.69); accepted. Widths use the test font.
+
+Item 2 as decided above is dropped: the row would cover the Stop disc by up to 10 dp @1.0 and 16 dp @1.3.
+**Item 2, new decision:** say it in `_MicLivePill`, the fixed row that is on screen for the whole session and moves nothing. While a session runs,
+nothing records and the last take was cut, its second text (now '녹음 버튼을 누를 때만 저장됩니다') is the short reason
+of the cut (`_SavedTake._why`). '마이크 사용 중' and its icon stay (App Review 2.5.14); height and row stay. It lasts as long as
+the cut notice does (card closed or a new take started). No scroll listening: show it whether or not the notice is on
+screen; this also covers the small windows that have no notice at all. The pill's semantics label stays as it is, so the reason is not
+announced twice. Do it in step 2 as a commit of its own. Tests: scrolled at 360x350@1.0 and 360x400@1.3, and at 360x325@1.0, the reason is
+visible on screen after a cut; gone after closing the card and after a new take; the pill's rect never changes.
+Strengthen round12 and round14 to accept the pill as the place where a scrolled user reads the reason, and to
+stop counting an off-screen notice as shown.
+
+**Step 3 also:** recordings_screen.dart:492, the empty recordings list overflows in short windows (seen in the test log). Make it scroll or
+fit; a test at 360x350@2.0 with no overflow.
