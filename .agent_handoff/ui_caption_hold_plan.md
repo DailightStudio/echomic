@@ -119,6 +119,22 @@ before the lost-take notice, which shows it at once but silently drops a queued 
    notice in the band) or D (keep the layout and rule L2 versus X3).
 2. **Lapse and re-offer notices time out** (`persist: false`), or the lost-take notice clears the queue.
 
+## 4b. Decisions taken (owner, 12-23) and delivery
+
+A2 and `persist: false` on the lapse and re-offer notices are both accepted. `lib/` and `test/` have not changed since b31b55a,
+so every line number here still holds for the first delivery; later ones go by name.
+
+Three deliveries, one commit each, pushed to main, each with the full `flutter test` green and `flutter analyze` clean:
+
+- **Delivery A** = steps 1, 2 and 3. Run step 1's tests at HEAD first and report how they fail; do not push them red alone.
+- **Delivery B** = step 4.
+- **Delivery C** = step 5.
+
+Also in delivery A, for the risk at the end of section 6: a tap that started on Start/Stop or Record, or that lands in the deck notice
+in the same place within the moment it appears under the finger, must not open what the notice opens. Test: double tap at the lower
+edge of Record while the first tap's take end brings the notice. If the layout already makes this impossible, show it with the
+test and add no code.
+
 ## 5. Implementation steps (assuming A2 and `persist: false`)
 
 Flutter is not on Git Bash's PATH here: run `/c/dev/flutter/bin/flutter test <file>` from the project root.
