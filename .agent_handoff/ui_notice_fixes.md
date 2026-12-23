@@ -100,3 +100,16 @@ stop counting an off-screen notice as shown.
 
 **Step 3 also:** recordings_screen.dart:492, the empty recordings list overflows in short windows (seen in the test log). Make it scroll or
 fit; a test at 360x350@2.0 with no overflow.
+
+Step 2 done in 65c63d8 (mic row) and 0c41a01 (lib/notice.dart, `showNotice`); 1486 tests.
+
+**Step 3, final scope** (one commit per item):
+1. Part 2 item 6, the ad slot height.
+2. recordings_screen.dart, the empty list overflow (above).
+3. notice.dart: plain messages (MR messages, "share failed", permission bars, lapse, re-offer) replace whatever is on screen, an unread lost take or
+   record-start failure included. A less important notice must never replace one of those two: it waits behind it, like the undo bar
+   does. Put the rank in the helper, not at the call sites. This includes a lapse notice shown just before a late loss report: the lost take
+   still comes first, but the lapse then waits behind it instead of being dropped.
+4. The re-offer bar covers Stop by 69 px at 360x350@1.0. Shorten its wording so that it does not at 1.0 (same offer, same price
+   facts, no new claims). Report old and new wording and the overlap at 1.0, 1.3, 2.0.
+Accepted: other bars over Stop at 360x350@2.0 (up to 84 px); they close within 8 s and can be swiped away.
