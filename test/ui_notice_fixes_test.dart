@@ -1264,6 +1264,33 @@ void main() {
     });
   }
 
+  testWidgets('a lapse already on its way out does not come again',
+      (tester) async {
+    final messenger = await bare(tester);
+    showNotice(messenger, Notice.lapse, const Text('lapse notice'));
+    await moved(tester);
+    messenger.hideCurrentSnackBar(); // its time is up
+    await tester.pump(const Duration(milliseconds: 50));
+    showNotice(messenger, Notice.lostTake, const Text('urgent notice'));
+    final s = await seen(tester, ['lapse notice', 'urgent notice']);
+    expect(s[0], lessThan(0.5));
+    expect(s[1], about(5));
+  });
+
+  testWidgets('a lapse taken back before it was drawn does not come again',
+      (tester) async {
+    final messenger = await bare(tester);
+    showNotice(messenger, Notice.message, const Text('first notice'));
+    await moved(tester);
+    // Queued behind the one that is leaving: its content is not built yet, and
+    // a queued bar that is cleared never reports closed.
+    showNotice(messenger, Notice.lapse, const Text('lapse notice'))();
+    showNotice(messenger, Notice.lostTake, const Text('urgent notice'));
+    final s = await seen(tester, ['lapse notice', 'urgent notice']);
+    expect(s[0], 0);
+    expect(s[1], about(5));
+  });
+
   test('only the notice helper shows a snack bar', () {
     final callers = [
       for (final f in Directory('lib').listSync(recursive: true))
