@@ -43,6 +43,7 @@ final _lost = recordingLostMessage('error');
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   MockStreamHandlerEventSink? sink;
+  MockStreamHandlerEventSink? importSink;
   var micStatus = 1;
   var recordStarts = true;
   var lostDuringStop = false;
@@ -111,8 +112,10 @@ void main() {
         MockStreamHandler.inline(onListen: (args, events) {
       sink = events;
     }));
-    messenger.setMockStreamHandler(
-        _importEvents, MockStreamHandler.inline(onListen: (args, events) {}));
+    messenger.setMockStreamHandler(_importEvents,
+        MockStreamHandler.inline(onListen: (args, events) {
+      importSink = events;
+    }));
     // The recordings page makes a player of its own.
     for (final channel in [_player, _players]) {
       messenger.setMockMethodCallHandler(channel, (call) async {
@@ -1176,6 +1179,42 @@ void main() {
     expect(tester.element(ad), same(element));
     expect(tester.widget(ad), same(widget), reason: 'not rebuilt');
     expect(tester.getRect(find.byType(AdBanner)), slot);
+  });
+
+  testWidgets('a waiting MR message says only what is still true',
+      (tester) async {
+    const listed = 'MR을 목록에 담았어요';
+    const full = '$listed. 녹음이 끝나면 불러올 수 있어요';
+    await pumpHome(tester);
+    await tapStart(tester);
+    sink!.success({'type': 'record', 'recording': true});
+    await settle(tester);
+    await openPremium(tester);
+    // Shared in during the take: said under the sheet, so it waits.
+    importSink!.success({
+      'type': 'imported',
+      'id': 'a',
+      'file': 'a.mp3',
+      'title': 'a',
+      'durationMs': 60000,
+      'bytes': 1000,
+    });
+    await moved(tester);
+    sink!.success({
+      'type': 'record',
+      'recording': false,
+      'reason': 'user',
+      'path': '/tmp/none.wav',
+      'durationMs': 3000,
+    });
+    await settle(tester);
+    // The saved take has a 닫기 of its own.
+    Navigator.of(tester.element(find.byType(PremiumSheet))).pop();
+    await moved(tester);
+    final s = await seen(tester, [full, listed]);
+    expect(s[0], 0, reason: 'the take is over');
+    expect(s[1], about(4), reason: 'the MR is in the list');
+    await tester.pump(const Duration(seconds: 12)); // the price lookup
   });
 
   test('only the notice helper shows a snack bar', () {

@@ -226,8 +226,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
     _mr.onMessage = (m) {
       if (!mounted) return;
-      showNotice(ScaffoldMessenger.of(context), Notice.message, Text(m),
-          valid: () => _mr.stillTrue(m));
+      showNotice(
+          ScaffoldMessenger.of(context),
+          Notice.message,
+          // Read when the bar is built: what it says to wait for may be over.
+          Builder(builder: (_) => Text(_mr.stillTrue(m) ? m : kMrListed)));
     };
     _mrInit =
         _mr.init().catchError((Object e) => debugPrint('mr init failed: $e'));

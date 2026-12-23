@@ -282,9 +282,12 @@ class MrLibrary {
 /// Where an import came from (analytics `mr_src`).
 enum MrSrc { pick, device, share, open }
 
+/// What stays true of the messages below once there is nothing to wait for.
+const kMrListed = 'MR을 목록에 담았어요';
+
 /// Messages of an import that waits, see [MrController.stillTrue].
-const _kLoadAfterTake = 'MR을 목록에 담았어요. 녹음이 끝나면 불러올 수 있어요';
-const _kLoadLater = 'MR을 목록에 담았어요. 지금 하는 일이 끝나면 불러올 수 있어요';
+const _kLoadAfterTake = '$kMrListed. 녹음이 끝나면 불러올 수 있어요';
+const _kLoadLater = '$kMrListed. 지금 하는 일이 끝나면 불러올 수 있어요';
 
 /// The MR card's state: library, the loaded file, live transport and imports.
 /// Position and state arrive in the engine's `level` events ([onLevel]); other
