@@ -17,3 +17,20 @@ The owner wants every known defect fixed (12-23). This is the last known way to 
 
 Accept: `:app:testDebugUnitTest` green; both 60000-seed halves and longSeeds=15000 with unsound 0 in the witness mode and the counts
 of fixes 11 not worse. Append a "Results" section here.
+
+## Decision after the measurement (12-23)
+
+The design above (leave the witness, seek a second extractor, compare on the way) is dropped: once the length is known,
+the seek would wait for up to the whole gap in extra witness reads (4 min MP3, JVM sample counts: 4095 extra reads for a
+target at 120 s, 8651 at 239 s; about 38.3 samples per second of audio, on `mr-decode`).
+
+Build the **takeover** instead: when the target is past the index end, the decoder reads on with the witness itself.
+
+| Option | Unsound of 60000 shapes | Unsound of 15000 long copies | Extra reads during the seek |
+|---|---|---|---|
+| Before | 6 | 27 (29 in the fixes 6 count) | none |
+| Compare on the way | 0 | 0 | up to the whole gap |
+| Takeover | 0 | 0 | none when the target is past the index end |
+
+Harness prototype of `SampleIndex` only; the wiring still has to be written and tested. The first plain seek opens one more
+`MediaExtractor` (the first decode seek pays this today); its time on a device is not measured, so it is a device check.
