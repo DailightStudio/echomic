@@ -35,6 +35,9 @@ const String kMrFreeCapReason = 'mr_free_cap';
 const String kMrFreeCapMessage =
     '반주가 들어간 녹음은 무료로 $kMrFreeRecordSeconds초까지 저장돼요';
 
+/// [kMrFreeCapMessage] for where it would be drawn small.
+const String kMrFreeCapShort = '반주 녹음 무료 $kMrFreeRecordSeconds초까지';
+
 /// The one line on the MR card that tells a free user about [kMrFreeRecordSeconds] before it is reached.
 const String kMrFreeCapNote = '무료 녹음은 $kMrFreeRecordSeconds초까지';
 

@@ -8,6 +8,7 @@ import 'package:echomic/mr.dart';
 import 'package:echomic/premium.dart';
 import 'package:echomic/premium_sheet.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_mobile_ads/google_mobile_ads.dart';
@@ -651,6 +652,448 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 12));
     expect(caught(tester), isEmpty);
+  });
+
+  Rect captionBox(WidgetTester tester) => tester.getRect(
+      find.byWidgetPredicate((w) => w.runtimeType.toString() == '_CaptionFit'));
+
+  double pageAt(WidgetTester tester) => tester
+      .state<ScrollableState>(find
+          .descendant(
+              of: find.byKey(const Key('homePage')),
+              matching: find.byType(Scrollable))
+          .first)
+      .position
+      .pixels;
+
+  /// The Start/Stop disc ([startStop] is the icon in its middle).
+  Rect disc(WidgetTester tester) =>
+      Rect.fromCircle(center: stopAt(tester), radius: 42);
+
+  /// The point of the notice nearest to the Start/Stop disc: where a press
+  /// aimed at the disc's edge (or just under it) lands.
+  Offset aimed(WidgetTester tester) {
+    final r = tester.getRect(find.byKey(noticeKey));
+    final x = stopAt(tester).dx;
+    return Offset(x, placeNow(tester) == 'deck' ? r.top + 1 : r.bottom - 1);
+  }
+
+  /// A take ends and its notice comes, one frame after the card.
+  Future<void> noticeComes(
+      WidgetTester tester, Map<String, Object?> end) async {
+    await emit(tester, end);
+    await tester.pump();
+    expect(find.byKey(noticeKey), findsOneWidget);
+  }
+
+  Future<void> expectOpens(WidgetTester tester, bool premium) async {
+    await tester.pump(const Duration(milliseconds: 600));
+    if (premium) {
+      expect(find.byType(PremiumSheet), findsOneWidget);
+    } else {
+      expect(pageAt(tester), greaterThan(0), reason: 'the card was not shown');
+    }
+  }
+
+  Future<void> expectNothingOpened(WidgetTester tester) async {
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.byType(PremiumSheet), findsNothing);
+    expect(pageAt(tester), 0, reason: 'the page scrolled: Stop left');
+  }
+
+  Future<void> done(WidgetTester tester) async {
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 12));
+    expect(caught(tester), isEmpty);
+  }
+
+  /// T6b: the points of the review: the captions' box just under the Stop disc,
+  /// and the row just above it. A press aimed at Stop within 50 ms of the
+  /// notice does nothing; the same press later is the notice's.
+  for (final (w, h, scale, place) in [
+    (360.0, 350.0, 1.3, 'deck'),
+    (360.0, 340.0, 1.0, 'deck'),
+    (360.0, 360.0, 1.0, 'deck'),
+    (360.0, 371.0, 1.0, 'row'),
+    (360.0, 375.0, 1.0, 'row'),
+    (360.0, 333.0, 1.0, 'row'),
+    (360.0, 383.0, 1.3, 'row'),
+    (360.0, 414.0, 1.3, 'row'),
+  ]) {
+    for (final premium in [true, false]) {
+      testWidgets(
+          'T6b a press as the notice comes: ${w.toInt()}x${h.toInt()} at '
+          '${scale}x, ${premium ? 'free limit' : 'error'}', (tester) async {
+        window(tester, Size(w, h), scale);
+        await pumpHome(tester);
+        await recording(tester);
+        await noticeComes(tester, premium ? capEnd() : errorEnd());
+        expect(placeNow(tester), place);
+        await tester.pump(const Duration(milliseconds: 50));
+        final at = aimed(tester);
+        final d = disc(tester);
+        expect(at.dy < d.top ? d.top - at.dy : at.dy - d.bottom, lessThan(12),
+            reason: 'the point is by the disc');
+        await tester.tapAt(at);
+        await settle(tester);
+        await expectNothingOpened(tester);
+        await tester.tapAt(at); // 650 ms after it came
+        await settle(tester);
+        await expectOpens(tester, premium);
+        await done(tester);
+      });
+    }
+  }
+
+  /// T9: judged by the down, not by the up.
+  testWidgets('T9 a press is judged by where in time it went down',
+      (tester) async {
+    window(tester, const Size(360, 350), 1.0);
+    await pumpHome(tester);
+    await recording(tester);
+    await noticeComes(tester, capEnd());
+    await tester.pump(const Duration(milliseconds: 590));
+    final held = await tester.startGesture(aimed(tester));
+    await tester.pump(const Duration(milliseconds: 200));
+    await held.up(); // 790 ms: down too early
+    await settle(tester);
+    await expectNothingOpened(tester);
+    await tester.tapAt(aimed(tester));
+    await settle(tester);
+    await expectOpens(tester, true);
+    await done(tester);
+  });
+
+  testWidgets('T9b a press that goes down after 600 ms opens', (tester) async {
+    window(tester, const Size(360, 350), 1.0);
+    await pumpHome(tester);
+    await recording(tester);
+    await noticeComes(tester, capEnd());
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.tapAt(aimed(tester));
+    await settle(tester);
+    await expectOpens(tester, true);
+    await done(tester);
+  });
+
+  testWidgets('T9c a screen reader is never held off', (tester) async {
+    final semantics = tester.ensureSemantics();
+    window(tester, const Size(360, 350), 1.0);
+    await pumpHome(tester);
+    await recording(tester);
+    await noticeComes(tester, capEnd());
+    final node = tester.getSemantics(find.byKey(noticeKey));
+    node.owner!.performAction(node.id, SemanticsAction.tap);
+    await settle(tester);
+    await expectOpens(tester, true);
+    semantics.dispose();
+    await done(tester);
+  });
+
+  testWidgets('T9d new words hold presses off again', (tester) async {
+    window(tester, const Size(360, 350), 1.0);
+    await pumpHome(tester);
+    await start(tester);
+    await saveTake(tester, reason: 'low_space');
+    await shown(tester);
+    await tester.pump(const Duration(seconds: 1));
+    // Another take, whole, between two frames: the notice stays where it is and
+    // only its words change.
+    sink!.success({'type': 'record', 'recording': true});
+    await emit(tester, capEnd());
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tapAt(aimed(tester));
+    await settle(tester);
+    await expectNothingOpened(tester);
+    await done(tester);
+  });
+
+  testWidgets('T9e a new place holds presses off again', (tester) async {
+    window(tester, const Size(360, 334), 1.0);
+    await pumpHome(tester);
+    await start(tester);
+    await saveTake(tester, reason: kMrFreeCapReason);
+    await shown(tester);
+    await tester.pump(const Duration(seconds: 1));
+    expect(placeNow(tester), 'row');
+    window(tester, const Size(360, 335), 1.0);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(placeNow(tester), 'deck');
+    await tester.tapAt(aimed(tester));
+    await settle(tester);
+    await expectNothingOpened(tester);
+    await done(tester);
+  });
+
+  /// What the last layout took from the top of the page for the row. A
+  /// finder cannot tell: it reads the state the frame's end has left.
+  double rowTaken(WidgetTester tester) =>
+      tester.getRect(find.byKey(const Key('homePage'))).top -
+      tester.getRect(find.byKey(const Key('homeBox'))).top;
+
+  /// How much of the Stop disc is above the page: under the row, or cut off.
+  double stopCut(WidgetTester tester) => max(0,
+      tester.getRect(find.byKey(const Key('homePage'))).top - disc(tester).top);
+
+  /// T10: row or captions is decided in the frame that resizes the window.
+  for (final (from, to, scale, row) in [
+    (334.0, 335.0, 1.0, false),
+    (335.0, 334.0, 1.0, true),
+    (383.0, 384.0, 1.3, false),
+    (384.0, 383.0, 1.3, true),
+  ]) {
+    testWidgets('T10 resize ${from.toInt()} to ${to.toInt()} at ${scale}x',
+        (tester) async {
+      window(tester, Size(360, from), scale);
+      await pumpHome(tester);
+      await start(tester);
+      await saveTake(tester, reason: kMrFreeCapReason);
+      await shown(tester);
+      window(tester, Size(360, to), scale);
+      await tester.pump(); // one frame
+      expect(rowTaken(tester), row ? greaterThan(0) : 0);
+      expect(stopCut(tester), 0);
+      expect(caught(tester), isEmpty);
+    });
+  }
+
+  /// T10b: the window grows and shrinks 1 dp a frame with the notice up.
+  for (final width in [320.0, 360.0]) {
+    for (final scale in [1.0, 1.3, 2.0]) {
+      testWidgets('T10b 1 dp a frame, ${width.toInt()} wide at ${scale}x',
+          (tester) async {
+        final heights = [
+          for (var h = 330; h <= 420; h++) h,
+          for (var h = 419; h >= 330; h--) h,
+        ];
+        final bad = <String>[];
+        final none = <((Offset, Offset), double)>[];
+        for (final take in [false, true]) {
+          window(tester, Size(width, 330), scale);
+          await tester.pumpWidget(const SizedBox());
+          await pumpHome(tester);
+          await start(tester);
+          if (take) {
+            await saveTake(tester, reason: kMrFreeCapReason);
+            await shown(tester);
+          }
+          for (var i = 0; i < heights.length; i++) {
+            window(tester, Size(width, heights[i].toDouble()), scale);
+            await tester.pump();
+            final when = '${heights[i]} (frame $i)';
+            if (!take) {
+              none.add((buttons(tester), stopCut(tester)));
+              continue;
+            }
+            if (buttons(tester) != none[i].$1) bad.add('$when: a button moved');
+            if (stopCut(tester) > none[i].$2 + 0.01) {
+              bad.add('$when: the row is over ${stopCut(tester)} dp of Stop');
+            }
+          }
+        }
+        expect(bad, isEmpty, reason: bad.join('\n'));
+        expect(caught(tester), isEmpty);
+      });
+    }
+  }
+
+  /// T10c: the page scrolls a few dp a frame with the notice up. The buttons
+  /// are where they are with no take, moved by the scroll alone.
+  for (final width in [320.0, 360.0]) {
+    for (final scale in [1.0, 1.3, 2.0]) {
+      testWidgets('T10c scroll, ${width.toInt()} wide at ${scale}x',
+          (tester) async {
+        final bad = <String>[];
+        for (final h in [330, 335, 350, 371, 383, 400, 420]) {
+          window(tester, Size(width, h.toDouble()), scale);
+          await tester.pumpWidget(const SizedBox());
+          await pumpHome(tester);
+          await start(tester);
+          final at0 = buttons(tester);
+          await saveTake(tester, reason: kMrFreeCapReason);
+          await shown(tester);
+          final page = tester
+              .state<ScrollableState>(find
+                  .descendant(
+                      of: find.byKey(const Key('homePage')),
+                      matching: find.byType(Scrollable))
+                  .first)
+              .position;
+          for (var s = 0.0; s <= min(150, page.maxScrollExtent); s += 3) {
+            page.jumpTo(s);
+            await tester.pump();
+            final moved = (
+              buttons(tester).$1 - Offset(0, s) - at0.$1,
+              buttons(tester).$2 - Offset(0, s) - at0.$2
+            );
+            if (moved.$1.distance > 0.01 || moved.$2.distance > 0.01) {
+              bad.add('$h at $s: $moved');
+            }
+          }
+        }
+        expect(bad, isEmpty, reason: bad.join('\n'));
+        expect(caught(tester), isEmpty);
+      });
+    }
+  }
+
+  /// T11: over the captions the notice is inside their box, and they are not
+  /// painted under it.
+  for (final (w, scale) in [(360.0, 1.0), (360.0, 1.3), (320.0, 2.0)]) {
+    testWidgets('T11 the deck notice fits the box, ${w.toInt()} at ${scale}x',
+        (tester) async {
+      window(tester, Size(w, 350), scale);
+      await pumpHome(tester);
+      await start(tester);
+      final fit = find.byWidgetPredicate(
+          (widget) => widget.runtimeType.toString() == '_CaptionFit');
+      expect(tester.renderObject(fit), isNot(paintsNothing));
+      await saveTake(tester, reason: kMrFreeCapReason);
+      await shown(tester);
+      expect(placeNow(tester), 'deck');
+      final box = captionBox(tester);
+      final notice = tester.getRect(find.byKey(noticeKey));
+      expect(notice.top, greaterThanOrEqualTo(box.top - 0.01));
+      expect(notice.bottom, lessThanOrEqualTo(box.bottom + 0.01));
+      expect(notice.left, greaterThanOrEqualTo(box.left - 0.01));
+      expect(notice.right, lessThanOrEqualTo(box.right + 0.01));
+      expect(tester.renderObject(fit), paintsNothing);
+      await done(tester);
+    });
+  }
+
+  Finder noticeText() =>
+      find.descendant(of: find.byKey(noticeKey), matching: find.byType(Text));
+
+  /// How large the notice's text is drawn, against its own size.
+  double drawnScale(WidgetTester tester) =>
+      tester.getRect(noticeText()).height / tester.getSize(noticeText()).height;
+
+  const full = {
+    'mr_free_cap': kMrFreeCapMessage,
+    'low_space': kLowSpaceMessage,
+    'no_space': '저장 공간이 부족해 중단됐어요',
+    'cap': '최대 시간에 도달해 저장했어요',
+    'error': '오류로 중단됐어요',
+  };
+  const short = {
+    'mr_free_cap': '반주 녹음 무료 60초까지',
+    'low_space': '공간 부족, 여기까지 저장',
+    'no_space': '저장 공간 부족으로 중단',
+    'cap': '최대 시간까지 저장',
+  };
+
+  Map<String, Object?> endOf(String why) => switch (why) {
+        'no_space' => {...errorEnd(), 'reason': 'no_space'},
+        'error' => errorEnd(),
+        _ => {...userEnd(), 'reason': why},
+      };
+
+  /// T12: the short words over the captions where the full ones would be drawn
+  /// under 0.85 of their size; the card and a screen reader keep the full ones.
+  for (final why in full.keys) {
+    for (final (w, h, scale, place) in [
+      (360.0, 350.0, 1.0, 'deck'),
+      (600.0, 350.0, 1.0, 'deck'),
+      (360.0, 375.0, 1.0, 'row'),
+      (280.0, 350.0, 1.0, 'deck'),
+      (320.0, 350.0, 1.3, 'deck'),
+    ]) {
+      testWidgets(
+          'T12 the words of $why at ${w.toInt()}x${h.toInt()} at ${scale}x',
+          (tester) async {
+        final semantics = tester.ensureSemantics();
+        window(tester, Size(w, h), scale);
+        await pumpHome(tester);
+        await start(tester);
+        await emit(tester, {'type': 'record', 'recording': true});
+        await emit(tester, endOf(why));
+        await shown(tester);
+        expect(placeNow(tester), place);
+        final drawn = tester.widget<Text>(noticeText()).data!;
+        // The card keeps the full reason, and so does a screen reader.
+        expect(
+            find.descendant(
+                of: find.byKey(card), matching: find.text(full[why]!)),
+            findsOneWidget);
+        expect(tester.getSemantics(find.byKey(noticeKey)).label, full[why]);
+        if (drawn == full[why]) {
+          if (place == 'deck' && short[why] != null) {
+            expect(drawnScale(tester), greaterThanOrEqualTo(0.85));
+          }
+        } else {
+          expect(place, 'deck', reason: 'the row keeps the full words');
+          expect(drawn, short[why]);
+          expect(drawnScale(tester), greaterThanOrEqualTo(0.7));
+        }
+        if (w == 600) expect(drawn, full[why]);
+        if (w <= 360 && place == 'deck' && why == 'mr_free_cap') {
+          expect(drawn, short[why], reason: 'the full words are drawn small');
+        }
+        semantics.dispose();
+        await done(tester);
+      });
+    }
+  }
+
+  /// T13: back from the recordings list.
+  for (final (size, shownIn) in [
+    (const Size(360, 350), 'deck'),
+    (const Size(360, 375), 'row'),
+  ]) {
+    testWidgets(
+        'T14 the keyboard reaches only the notice shown, in the $shownIn',
+        (tester) async {
+      window(tester, size, 1.0);
+      await pumpHome(tester);
+      await recording(tester);
+      await noticeComes(tester, capEnd());
+      expect(placeNow(tester), shownIn);
+      // The row's instance and the captions' one are both built.
+      final all = find.byKey(noticeKey, skipOffstage: false);
+      expect(all, findsNWidgets(2));
+      var reached = 0;
+      for (final e in all.evaluate()) {
+        final inside = find.descendant(
+            of: find.byElementPredicate((x) => x == e, skipOffstage: false),
+            matching: find.byType(Padding, skipOffstage: false),
+            skipOffstage: false);
+        if (Focus.of(tester.element(inside.first)).canRequestFocus) reached++;
+      }
+      expect(reached, 1);
+      await done(tester);
+    });
+  }
+
+  testWidgets('T13 back from the list: notice and buttons as they were',
+      (tester) async {
+    window(tester, const Size(360, 350), 1.0);
+    await pumpHome(tester);
+    await start(tester);
+    await saveTake(tester, reason: kMrFreeCapReason);
+    await emit(tester, {'type': 'state', 'running': false});
+    await tester.pump(const Duration(milliseconds: 800));
+    await shown(tester);
+    final at = buttons(tester);
+    final was = (placeNow(tester), captions(tester));
+    tester
+        .widget<IconButton>(find.descendant(
+            of: find.byKey(card),
+            matching:
+                find.widgetWithIcon(IconButton, Icons.queue_music_rounded)))
+        .onPressed!();
+    await frames(tester);
+    expect(find.byKey(noticeKey), findsNothing);
+    tester.state<NavigatorState>(find.byType(Navigator).first).pop();
+    await frames(tester);
+    await shown(tester);
+    expect(find.byKey(card), findsOneWidget);
+    expect(buttons(tester), at);
+    expect((placeNow(tester), captions(tester)), was);
+    // Each player of the list listens on a channel of its own, which no mock
+    // can name: its missing plugin is thrown, and is not what is tested.
+    caught(tester);
   });
 
   /// T7: the place is judged anew once the card has gone: a later cut card in

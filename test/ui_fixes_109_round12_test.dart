@@ -273,6 +273,8 @@ void main() {
   Future<void> shown(WidgetTester tester) async {
     await tester.pump(const Duration(milliseconds: 300));
     await tester.pump(const Duration(milliseconds: 300));
+    // A notice just come swallows presses for a moment (ui_caption_hold_test).
+    await tester.pump(const Duration(milliseconds: 600));
   }
 
   /// What the home screen has below the pill: the notice's row, and the page.
@@ -338,9 +340,13 @@ void main() {
     expect(whole, isFalse, reason: when);
     final inTheDeck = inDeck(find.byKey(notice)).evaluate().isNotEmpty;
     final bar = tester.getRect(find.byKey(notice));
-    final text =
-        find.descendant(of: find.byKey(notice), matching: find.text(says));
+    // Over the captions the words may be short, and then are labelled in full.
+    final text = find.descendant(
+        of: find.byKey(notice),
+        matching: find.byWidgetPredicate(
+            (w) => w is Text && (w.semanticsLabel ?? w.data) == says));
     expect(text, findsOneWidget, reason: when);
+    if (!inTheDeck) expect(tester.widget<Text>(text).data, says, reason: when);
     expect(textScale(tester, text), lessThanOrEqualTo(kPinnedTextScaleMax),
         reason: when);
     expect(bar.top, greaterThanOrEqualTo(screen.top), reason: when);

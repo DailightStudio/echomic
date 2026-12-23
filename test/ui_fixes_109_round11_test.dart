@@ -301,6 +301,8 @@ void main() {
   Future<void> shown(WidgetTester tester) async {
     await tester.pump(const Duration(milliseconds: 300));
     await tester.pump(const Duration(milliseconds: 300));
+    // A notice just come swallows presses for a moment (ui_caption_hold_test).
+    await tester.pump(const Duration(milliseconds: 600));
   }
 
   /// What the home screen has below the pill: the row of the notice, when
