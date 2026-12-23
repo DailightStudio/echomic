@@ -228,3 +228,26 @@ Line numbers are those of e68bed0. Touch lib/ and test/ only (android/ belongs t
 Accepted, not to change: late notices when an ad never reports being dismissed (2 min limit).
 
 Commit in small commits (each fix: `Root cause:` and a test), push. Write results here under `### Results of step 5`.
+
+### Results of step 5
+
+Commits, oldest first: 285eaae (item 1), 4e62a46 (2), f0b1970 (6), 97bb074 (7), 12d9a74 (4), 6c7b575 (5), 4b4319c (8 and 3a), 96c582f (3b and one more defect), 130a49d (3c, 3d).
+
+`flutter analyze` clean; `flutter test` 1568 passed.
+
+Every new test was seen red without its fix or guard. Item 3: all four guards are needed, none was removed. `up = null` covers a bar taken back before it was drawn
+(queued behind a leaving one), which `leaving` cannot see.
+
+Differences from the plan:
+- One defect the plan does not list (96c582f): Start pressed while the last stop still waits for an interstitial that has not come up. With nothing holding it, the re-offer
+  went up during that Start and stayed 8.2 s in the live session. The offer's `valid` now asks `!_busy` as well. The held variant of the same race is what holds `!_running`.
+- Item 3a: the MR `valid` is gone (item 8). The bar reads `stillTrue` when it is built and shows the whole sentence or `kMrListed`.
+- Item 6: the shared function is `_dropReoffer`, called at the Start press and on the engine's `running: true`.
+- Item 7: an offer that was on screen when taken back is not given back (once per trial, as before); one never shown is, unless the user is entitled.
+- Item 5: `noticeOnScreen` (notice.dart) says a bar is in the tree; the 1 s is timed by `AdBanner`, so it dies with the banner. The banner absorbs while the bar is up too.
+  In the test (320x50 banner) the bar's own margin already refuses taps while it is up, so what was seen red without the fix is the time after the bar is gone.
+
+Not verified:
+- No device or emulator run. That `AbsorbPointer` keeps touches from the native ad view (Android, iOS) is shown only by the Flutter hit test.
+- Screen readers over the absorbed banner.
+- Unchanged: a throw in the stop path between `_engine.stop()` and the `setState` still leaves `_running` true and shows `연결 오류`.
