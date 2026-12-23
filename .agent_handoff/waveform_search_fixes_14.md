@@ -33,3 +33,48 @@ Time to open the second extractor at the first seek of every indexed track (also
 One commit, `fix(waveform): search fixes 14, ...`, with `Root cause:` and the regression test file. The invariant of fixes 13 stays. All JVM tests pass. No more than 3 extractors.
 
 ## Results
+
+All four done. 2^21 is kept. Regression tests: `SampleIndexFixes14Test.kt`.
+
+### 1. Past the cap
+- `MAX_SAMPLES` = 2^21. `grow()` catches `OutOfMemoryError` and sets `cap = size`.
+- A full index gives no place (`place()`), `resume()` needs a witness or `readToEnd` also when full, and a placed decoder that reaches the cap is astray (redo from 0). The witness is still taken (`takeWitness`). No place was kept
+  as "proven safe".
+- Red before (only the `cap` and `grownTimes` parameters added): 5 of 6 tests. A full index gave a place (553518); the reproduction at cap 2^18 had 25 seeks playing another part (e.g. before 200, over 0, gap 8,200, past: 700
+  samples wrong); a placed decoder was not astray; the OOM was thrown. The sixth test is item 4.
+- The reproduction needs a claimed length of 97% (the seek lands about 8,000 samples further at the cap) and a decoder moved back before the seek.
+
+Cost, desktop JVM, index of cap - 1 samples, 6 file kinds x 6 seek factors x 6 targets = 216 resumes, anchors reset before each:
+
+| | 2^20 | 2^21 |
+|---|---|---|
+| scan, ms (median of 41), all-distinct / periodic | 0.49 / 0.49 | 1.01 / 0.97 |
+| scan, ms, all one hash / mostly silence | 8.5 / 9.0 | 18.0 / 17.3 |
+| scan, ms, gaps / three values | 4.6 / 3.6 | 1.0 / 7.4 |
+| resume, ms, median / p95 / worst | 361 / 1,135 / 1,840 | 757 / 2,424 / 3,810 |
+| largest growth of the times array, ms | 2.8 | 6.1 |
+| feeding the whole file, ms | 20 | 45 |
+
+About 2.0 to 2.2 times, so linear and not clearly worse than twice. The worst resume is the file of one hash with the target past its end; it is 1.7 to 1.8 s at 2^20 already, above the reviewer's 0.5 s (other data). Memory,
+computed and not measured: 24 MiB full, 32 MiB at the last growth.
+
+### 2. Sweeps
+`flows(..., repeated = true)` adds the class of the pinned seeds (`repeatedShape`, 12 seeds a group), and every flow group and both session groups assert `Found.caught > 0`. With the comparison disabled
+(`w != null && !checked && size < 0`) 7 of the 8 sweep tests fail; the eighth, `lifecycleFuzz`, is not about the comparison. The class takes about 290 s (about 160 s before).
+
+### 3. The two tests
+- Control: a blind witness (the comparison and `takeWitness` both disabled, by a stand-in) plays another part on all six seeds. Blinding the comparison alone does not: `takeWitness` covers these six.
+- Short index: fixed (frames, calls) per offset, measured on the present code: 0: (122,880, 223); warm - 1 and warm: (8,192, 39); 100,000: (94,208, 189). Red with `takeWitness` off under 1,000 samples.
+
+### 4. `probe = witness`
+It matters, so it stays. With `probe = null` only the new test fails ("extractor 0 is open and nothing refers to it"). Deleting the line fails many fixes 13 tests (double release).
+
+### Mutants on the new code
+Killed: astray never / always, a full index gives a place, the old `&& !ix.full` in `resume()`, `cap` not set on OOM, no witness taken when full, `>` for `>=`. Survivors: `&& size < cap` dropped from the growth
+condition (same behaviour, but the arrays are copied on every sample past the cap), and `MAX_SAMPLES` set back to 2^18 (the constant is not pinned).
+
+### Open
+- A placed decoder that reaches the cap reads from 0 again in the middle of playback (files over about 15 h). Smallest alternative: give the decoder the witness at the cap; `PcmDecoder` would have to change its extractor
+  after `advance`, which the JVM tests cannot reach.
+- A first read that passes the cap without a seek leaves no witness, so every later seek by decoding goes from 0 or stays forward.
+- Not verified: a device (times, memory, OOM on ART), `PcmDecoder` itself, and the items left for the device check.

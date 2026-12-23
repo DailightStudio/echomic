@@ -26,6 +26,7 @@ internal class Found {
     var maxOpen = 0
     var opens = 0
     var redone = 0
+    var caught = 0  // placed extractors the witness comparison found on another part
     var same = 0  // events where the place is another and the audio is the same
     var seekOps = 0
     var seekCalls = 0L
@@ -46,6 +47,7 @@ internal class Found {
         maxOpen = maxOf(maxOpen, s.mostOpen)
         opens += s.all.size - 1
         same += s.sameEvents
+        caught += s.caught
         seekOps += s.seekOps
         seekCalls += s.seekCalls
         maxSeekCalls = maxOf(maxSeekCalls, s.maxSeekCalls)
@@ -56,7 +58,7 @@ internal class Found {
     }
 
     override fun toString() = "shapes=$shapes userSeeks=$userSeeks resumes=$resumes takeovers=$takeovers holds=$holds " +
-        "opens=$opens maxOpen=$maxOpen undetected=${undetected.size} redone=$redone noWitness=${noWitness.size} same=$same " +
+        "opens=$opens maxOpen=$maxOpen undetected=${undetected.size} redone=$redone caught=$caught noWitness=${noWitness.size} same=$same " +
         "seekOps=$seekOps seekCalls=$seekCalls maxSeekCalls=$maxSeekCalls witnessCalls=$witnessCalls fed=$fed " +
         "violations=${violations.size} kinds=$kinds"
 }
@@ -69,6 +71,7 @@ internal class FlowSource(
     val garbage: (Long) -> Boolean,
     claimedUs: Long,
     val lead: Int = 0,
+    cap: Int = SampleIndex.MAX_SAMPLES,
 ) : PcmSource {
     override val sampleRate = 44100
     override val channels = 2
@@ -97,6 +100,7 @@ internal class FlowSource(
     @Volatile var resumes = 0
     @Volatile var holds = 0
     @Volatile var sameEvents = 0
+    @Volatile var caught = 0
     @Volatile var seekOps = 0
     @Volatile var seekCalls = 0L
     @Volatile var maxSeekCalls = 0
@@ -169,7 +173,7 @@ internal class FlowSource(
     }
 
     private var cursor = Ex()
-    val checkpoints = Checkpoints(cursor) {
+    val checkpoints = Checkpoints(cursor, cap) {
         if (openFails) throw java.io.IOException("no second extractor")
         Ex().also { it.empty = openEmpty; it.broken = openBroken }
     }
@@ -222,9 +226,12 @@ internal class FlowSource(
         }
         val t = cursor.timeUs()
         val buf = cursor.bytes()
+        // The sample is about to be appended after a placed decoder: the comparison with the witness.
+        val compared = ix != null && ix.witness != null && !checkedField.getBoolean(ix) && nextField.getInt(ix) == ix.size
         val before = calls
         checkpoints.fed(buf, 4, t)
         witnessCalls += calls - before
+        if (compared && astray) caught++
         fedSamples++
         cursor.advance()
         return true
@@ -446,15 +453,36 @@ private fun sourceOf(name: String, s: SampleIndexPropertyTest.Shape) =
     FlowSource(name, s.file, { us -> if (us <= 0L) 0L else s.map(us) }, s.garbage, s.claimedUs, s.lead)
 
 /**
+ * The class of the pinned seeds (D1 of fixes 13), where the witness comparison has something to find: the read stops
+ * inside a part that is in the file again further on, unread, at the place a linear map lands on for a time of the
+ * first (the container claims about half the length).
+ */
+internal fun repeatedShape(seed: Int): SampleIndexPropertyTest.Shape {
+    val rnd = Random(seed * 7919L + 1)
+    val n = 3000 + rnd.nextInt(3000)
+    val percent = 45 + rnd.nextInt(11)
+    val len = 200 + rnd.nextInt(300)
+    val src = n / 5 + rnd.nextInt((n - len) * percent / 100 - n / 5)
+    val dst = src * 100 / percent
+    val file = IntArray(n) { it * -1640531527 }
+    System.arraycopy(file, src, file, dst, len)
+    val claimedUs = n * AU * 1_000_000L / 44100 * percent / 100
+    return SampleIndexPropertyTest.Shape(
+        seed, n, 0, src + len / 2 + rnd.nextInt(len / 2), file, emptyList(), listOf(intArrayOf(src, dst, len)),
+        percent, "linear", "none", { us -> us * n / claimedUs }, { false }, claimedUs,
+    )
+}
+
+/**
  * The flows of a song through [MrTransport], of [mode]: "early", a seek before the length is known, then the length,
  * then seeks; "late", the length arrives before any seek; "known", the length is stored with the song; "restart", two
  * seeks ahead, the start again, then seeks; "tk", back, past the witness, the start, below the end of what was read.
  */
-internal fun flows(mode: String, seeds: Iterable<Int>, rounds: Int = 8): Found {
+internal fun flows(mode: String, seeds: Iterable<Int>, rounds: Int = 8, repeated: Boolean = false): Found {
     val r = Found()
     for (seed in seeds) {
-        val s = SampleIndexPropertyTest().shapeOf(seed, Random(seed.toLong()))
-        val name = "$mode seed $seed"
+        val s = if (repeated) repeatedShape(seed) else SampleIndexPropertyTest().shapeOf(seed, Random(seed.toLong()))
+        val name = "$mode seed $seed${if (repeated) " repeated" else ""}"
         val src = sourceOf(name, s)
         val trueMs = src.total * 1000L / 44100
         val claimedMs = s.claimedUs / 1000
@@ -469,7 +497,7 @@ internal fun flows(mode: String, seeds: Iterable<Int>, rounds: Int = 8): Found {
             p.load(decoded = mode == "known" || mode == "restart" || mode == "tk")
             ok = p.playTo(s.read.toLong() * AU)
             if (mode == "early") {
-                val ms0 = 1 + sim.nextInt(maxOf(1, minOf(claimedMs, trueMs).toInt() - 1))
+                val ms0 = 1 + sim.nextInt(maxOf(1, minOf(claimedMs, trueMs, if (repeated) s.read * AU * 1000L / 44100 else trueMs).toInt() - 1))
                 ok = ok && p.seek(ms0.toLong())
                 if (sim.nextBoolean()) ok = ok && p.playTo(src.pos + sim.nextInt(600).toLong() * AU)
                 if (sim.nextInt(4) == 0) ok = ok && p.seek(1L + sim.nextInt(maxOf(1, claimedMs.toInt() - 1)))
@@ -484,29 +512,37 @@ internal fun flows(mode: String, seeds: Iterable<Int>, rounds: Int = 8): Found {
                 ok = ok && p.seek(frame * 1000 / 44100)
                 ok = ok && p.playTo(src.pos + play * AU)
             }
+            // In the class of [repeatedShape] what goes ahead stops inside the first copy: the index is to end there.
+            val stop = if (repeated) (s.copies[0][0] + s.copies[0][2] - 20).toLong() * AU else null
+            fun on(k: Int) = if (repeated) 0L else k.toLong()
+            // A frame of what was read of the first copy: a seek for its own time can land in the second.
+            fun first() = (s.copies[0][0] + sim.nextInt(s.read - s.copies[0][0])).toLong() * AU
             if (mode == "restart") {
                 // A seek ahead of what was read (a place is found at the end, the decoder's stays as the witness), a
                 // second one further ahead (read on with the witness), then the song from its start again.
-                val f1 = minOf(span - 400L * AU, (s.read + 300 + sim.nextInt(600)).toLong() * AU).coerceAtLeast(0)
-                userSeek(f1, sim.nextInt(300).toLong())
-                val f2 = minOf(span - 200L * AU, src.pos + (300 + sim.nextInt(600)).toLong() * AU).coerceAtLeast(0)
-                userSeek(f2, sim.nextInt(300).toLong())
+                val f1 = minOf(stop ?: (span - 400L * AU), (s.read + 300 + sim.nextInt(600)).toLong() * AU).coerceAtLeast(0)
+                userSeek(f1, on(sim.nextInt(300)))
+                val f2 = minOf(stop ?: (span - 200L * AU), src.pos + (300 + sim.nextInt(600)).toLong() * AU).coerceAtLeast(0)
+                userSeek(f2, on(sim.nextInt(300)))
                 user += nat.seeks + 1
                 ok = ok && p.seek(0)
                 ok = ok && p.playTo(sim.nextInt(300).toLong() * AU)
             }
             if (mode == "tk") {
                 val back = (50 + sim.nextInt(maxOf(1, s.read - 100))).toLong() * AU
-                userSeek(back, sim.nextInt(100).toLong())
-                val ahead = minOf(span - 300L * AU, (s.read + 30 + sim.nextInt(500)).toLong() * AU).coerceAtLeast(0)
-                userSeek(ahead, sim.nextInt(200).toLong())
+                // Not in the class: a search here learns the map, and the next one goes to the right place.
+                if (!repeated) userSeek(back, sim.nextInt(100).toLong())
+                val past = minOf(stop ?: (span - 300L * AU), (s.read + 30 + sim.nextInt(500)).toLong() * AU).coerceAtLeast(0)
+                userSeek(past, on(sim.nextInt(200)))
                 val end = src.pos.toLong()
                 user += nat.seeks + 1
                 ok = ok && p.seek(0)
                 ok = ok && p.playTo(sim.nextInt(200).toLong() * AU)
                 val below = (end - (20 + sim.nextInt(250)).toLong() * AU).coerceAtLeast(0)
-                userSeek(below, 700L)
+                userSeek(if (repeated) (end - (20 + sim.nextInt(60)).toLong() * AU).coerceAtLeast(0) else below, 700L)
             }
+            // The class: into the first copy, and on past its end.
+            if (repeated && mode != "tk") userSeek(first(), 700L)
             var frame = 0L
             for (round in 1..rounds) {
                 if (!ok || p.errors.isNotEmpty()) break

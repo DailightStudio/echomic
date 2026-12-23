@@ -72,6 +72,7 @@ class SampleIndexFixes12Test {
         claimedUs: Long,
         lead: Int = 0,
         second: Boolean = true,
+        private val blind: Boolean = false,  // the witness is there and does nothing: nothing to read on, all the same
     ) : PcmSource {
         override val sampleRate = 44100
         override val channels = 2
@@ -84,6 +85,7 @@ class SampleIndexFixes12Test {
         @Volatile var wall = 0      // a read does not go past it (0: none)
         @Volatile var placed = 0    // the sample the last resume put the decoder on
         @Volatile var framesRead = 0L
+        @Volatile var calls = 0     // on all extractors
         @Volatile var failRead = false
         @Volatile var openFails = !second
         @Volatile var openEmpty = false
@@ -111,6 +113,7 @@ class SampleIndexFixes12Test {
             }
 
             private fun alive() {
+                calls++
                 if (releases > 0) used += "extractor ${all.indexOf(this)}"
                 if (broken) throw IllegalStateException("broken")
             }
@@ -140,6 +143,7 @@ class SampleIndexFixes12Test {
             }
         }
 
+        private val indexField = Checkpoints::class.java.getDeclaredField("index").apply { isAccessible = true }
         private var cursor = Ex()
         val checkpoints = Checkpoints(cursor) {
             if (openFails) throw java.io.IOException("no second extractor")
@@ -151,8 +155,21 @@ class SampleIndexFixes12Test {
             repeat(lead) { feed() }  // what the codec was given before the index was there
         }
 
+        /** [block], where [blind] with [stand] of the witness in its stead. */
+        private fun <T> standIn(stand: (SampleCursor) -> SampleCursor, block: () -> T): T {
+            val ix = if (blind) indexField.get(checkpoints) as SampleIndex? else null
+            val witness = ix?.witness ?: return block()
+            val other = stand(witness)
+            ix.witness = other
+            return block().also { if (ix.witness === other) ix.witness = witness }
+        }
+
         private fun feed() {
-            checkpoints.fed(cursor.bytes(), 4, cursor.timeUs())
+            val fed = SampleIndex.hashOf(cursor.bytes(), 4)
+            // It says it holds the sample fed, and moves on as the witness does.
+            standIn({ w -> object : SampleCursor by w { override fun hash() = fed } }) {
+                checkpoints.fed(cursor.bytes(), 4, cursor.timeUs())
+            }
             cursor.advance()
         }
 
@@ -187,7 +204,10 @@ class SampleIndexFixes12Test {
         override val astray: Boolean get() = checkpoints.astray
 
         override fun resumeAt(frame: Long, from: Long): Long {
-            val at = checkpoints.resume(frame, sampleRate, from)
+            // It has no sample to read on from, so it is not taken: a place is searched for.
+            val at = standIn({ w -> object : SampleCursor by w { override fun timeUs() = -1L } }) {
+                checkpoints.resume(frame, sampleRate, from)
+            }
             cursor = main
             check()
             if (at == SampleIndex.NOT_KNOWN) return -1
@@ -313,9 +333,9 @@ class SampleIndexFixes12Test {
     )
 
     /** The frames asked and the values the ring got first. */
-    private fun play(seed: Int, second: Boolean): List<Pair<Long, Long>> {
+    private fun play(seed: Int, second: Boolean, blind: Boolean = false): List<Pair<Long, Long>> {
         val s = SampleIndexPropertyTest().shapeOf(seed, Random(seed.toLong()))
-        val src = Source(s.file, s.map, s.garbage, s.claimedUs, s.lead, second)
+        val src = Source(s.file, s.map, s.garbage, s.claimedUs, s.lead, second, blind)
         val p = Player(src)
         p.load()
         p.playTo(s.read.toLong() * AU)
@@ -342,6 +362,14 @@ class SampleIndexFixes12Test {
     @Test fun theSixShapesPlayTheFrameAskedForWithNoSecondExtractor() {
         for (seed in SEEDS.keys) {
             for ((i, r) in play(seed, second = false).withIndex()) assertEquals("seed $seed, seek $i", r.first, r.second)
+        }
+    }
+
+    /** The control: with a witness that does nothing, each of the six plays another part of the file somewhere. */
+    @Test fun withABlindWitnessTheSixShapesPlayAnotherPart() {
+        for (seed in SEEDS.keys) {
+            val r = play(seed, second = true, blind = true); val wrong = r.count { it.first != it.second }
+            assertTrue("seed $seed plays right without the witness: the seeks prove nothing", wrong > 0)
         }
     }
 
@@ -385,17 +413,17 @@ class SampleIndexFixes12Test {
 
     /** An index too short for a search (under 4 s): the witness reads on, where the code before read from 0. */
     @Test fun aShortIndexIsNotSlowerThanBefore() {
-        for (offset in listOf(0L, warm - 1, warm, 100_000L)) {
-            val read = listOf(true, false).map { second ->
-                val p = early(100, plain(second = second), ms = 1_000)
-                p.seek(msOf(100L * AU + offset))  // where the length known is to put it
-                val before = p.src.framesRead
-                val got = p.lengthKnown()
-                assertEquals("offset $offset, second $second", p.want(msOf(100L * AU + offset)), got)
-                p.src.framesRead - before
-            }
-            assertTrue("offset $offset: ${read[0]} frames read, ${read[1]} before", read[0] <= read[1])
-            if (offset > warm) assertTrue("offset $offset: ${read[0]} frames read, ${read[1]} before", read[0] < read[1])
+        // The frames read and the extractor calls made once the length is known, as measured on the present code.
+        for ((offset, most) in listOf(
+            0L to (122_880L to 223), warm - 1 to (8_192L to 39), warm to (8_192L to 39), 100_000L to (94_208L to 189),
+        )) {
+            val p = early(100, plain(), ms = 1_000)
+            p.seek(msOf(100L * AU + offset))  // where the length known is to put it
+            val frames = p.src.framesRead
+            val calls = p.src.calls
+            assertEquals("offset $offset", p.want(msOf(100L * AU + offset)), p.lengthKnown())
+            assertTrue("offset $offset: ${p.src.framesRead - frames} frames read", p.src.framesRead - frames <= most.first)
+            assertTrue("offset $offset: ${p.src.calls - calls} calls", p.src.calls - calls <= most.second)
         }
     }
 

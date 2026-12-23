@@ -1,6 +1,7 @@
 package com.dailightstudio.echomic
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -26,19 +27,31 @@ class SampleIndexSweepTest {
         assertEquals("extractors and lifecycle: ${r.violations.size}", emptyList<String>(), r.violations.take(5))
     }
 
-    @Test fun aSeekBeforeTheLengthIsKnown() = sweep("early", flows("early", seeds(60)))
+    /** A sweep in which the comparison with the witness has something to find: without it, a sweep cannot fail on it. */
+    private fun sweepThatFinds(what: String, r: Found) {
+        sweep(what, r)
+        assertTrue("$what: the comparison with the witness found nothing", r.caught > 0)
+    }
 
-    @Test fun theLengthBeforeAnySeek() = sweep("late", flows("late", seeds(60)))
+    /** The shapes at random, then the class where a seek lands on an unread copy ([repeatedShape]). */
+    private fun flow(mode: String, to: Int) {
+        sweep(mode, flows(mode, seeds(to)))
+        sweepThatFinds("$mode repeated", flows(mode, seeds(12), repeated = true))
+    }
 
-    @Test fun aStoredLength() = sweep("known", flows("known", seeds(200)))
+    @Test fun aSeekBeforeTheLengthIsKnown() = flow("early", 60)
 
-    @Test fun aheadTwiceAndTheStartAgain() = sweep("restart", flows("restart", seeds(100)))
+    @Test fun theLengthBeforeAnySeek() = flow("late", 60)
 
-    @Test fun aTakeoverAndTheStartAgain() = sweep("tk", flows("tk", seeds(100)))
+    @Test fun aStoredLength() = flow("known", 200)
 
-    @Test fun theSessionWithShortPlay() = sweep("session", session(seeds(1500), toTarget = false))
+    @Test fun aheadTwiceAndTheStartAgain() = flow("restart", 100)
 
-    @Test fun theSessionReadingToTheTarget() = sweep("sessionToTarget", session(seeds(600), toTarget = true))
+    @Test fun aTakeoverAndTheStartAgain() = flow("tk", 100)
+
+    @Test fun theSessionWithShortPlay() = sweepThatFinds("session", session(seeds(1500), toTarget = false))
+
+    @Test fun theSessionReadingToTheTarget() = sweepThatFinds("sessionToTarget", session(seeds(600), toTarget = true))
 
     /** At most three extractors, each released once, none left open and unreferenced, under faults and endings. */
     @Test fun lifecycleFuzz() {

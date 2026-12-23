@@ -393,17 +393,16 @@ class SampleIndexTest {
         assertOnTheFrameItSays(c, index.resume(c.probe, c, 60L * rate, rate), 60L * rate)
     }
 
-    // Past the cap nothing is added: the last checkpoint is where the index ends.
+    // Past the cap nothing is added, and nothing there could tell a wrong place: a full index gives none.
     @Test fun theIndexIsBounded() {
         val c = Cursor(10_000, linear(secondsOf(10_000), 10_000))
         val index = SampleIndex(cap = 4_000)
         c.feed(index, 10_000)
         assertEquals(4_000, index.size)
-        assertOnTheFrameItSays(c, index.resume(c.probe, c, 60L * rate, rate), 60L * rate)
-        val got = index.resume(c.probe, c, 200L * rate, rate)
-        assertEquals(c.at.toLong() * au + SampleIndex.warmFrames(rate), got)
-        assertTrue("sample ${c.at}", c.at in 4_000 - 8 - 4 * rate / au - 1..4_000 - 8)
-        assertEquals(SampleIndex.NOT_KNOWN, index.resume(c.probe, c, 200L * rate, rate, 150L * rate))
+        val at = c.at
+        assertEquals(SampleIndex.NOT_KNOWN, index.resume(c.probe, c, 60L * rate, rate))
+        assertEquals(SampleIndex.NOT_KNOWN, index.resume(c.probe, c, 200L * rate, rate))
+        assertEquals("the decoder's was not moved", at, c.at)
     }
 
     // Round 9, item 5. What a decoder does when it is not asked: [Checkpoints] is the part of PcmDecoder that holds

@@ -100,10 +100,16 @@ internal interface SampleCursor {
  * such a one to compare with ([Checkpoints.resume]). And where the target of a resume is past the witness, nothing is
  * searched for: the decoder reads on with the witness itself ([takeWitness]), which is the read from the start.
  *
- * Belongs to one open decoder (so to the loaded source). [cap] bounds the memory: 12 bytes a sample. [lead]:
+ * Belongs to one open decoder (so to the loaded source). [cap] bounds the memory: 12 bytes a sample. Past it
+ * nothing is followed, so nothing could say that a place is wrong: a [full] index gives none, and a decoder on a
+ * place that gets there is [astray]. Only [takeWitness] is left, which is a read from the start. [lead]:
  * samples of the file the decoder had fed before the index was there; they are not in it.
  */
-internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead: Int = 0) {
+internal class SampleIndex(
+    private var cap: Int = MAX_SAMPLES,
+    private val lead: Int = 0,
+    private val grownTimes: (LongArray, Int) -> LongArray = LongArray::copyOf,  // for a test to run out of memory
+) {
     private var hashes = IntArray(0)
     private var times = LongArray(0)
     var size = 0
@@ -174,7 +180,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     /** Nothing was appended: there is no index end for a witness to stand at. */
     val isEmpty: Boolean get() = size == 0
 
-    /** The index is at its [cap]: what is read past it is not followed. */
+    /** The index is at its [cap], or there was no memory to grow it: what is read past it is not followed. */
     val full: Boolean get() = size >= cap
 
     /**
@@ -262,8 +268,9 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
             }
         }
         if (next == size) {
+            if (size == hashes.size && size < cap) grow()
             if (size >= cap) {  // past the cap: no longer followed
-                next = -1
+                if (checked) next = -1 else goAstray()  // a place cannot be checked any further
                 return t
             }
             val w = witness
@@ -281,11 +288,6 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
                     goAstray()
                     return t
                 }
-            }
-            if (size == hashes.size) {
-                val n = minOf(cap, maxOf(1024, size * 2))
-                hashes = hashes.copyOf(n)
-                times = times.copyOf(n)
             }
             hashes[size] = hash
             times[size] = t
@@ -309,6 +311,17 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         }
         next++
         return t
+    }
+
+    /** Room for more samples; where there is no memory for it, the index is [full] where it stands. */
+    private fun grow() {
+        val n = minOf(cap, maxOf(1024, size * 2))
+        try {
+            hashes = hashes.copyOf(n)
+            times = grownTimes(times, n)
+        } catch (e: OutOfMemoryError) {
+            cap = size
+        }
     }
 
     private fun dropFailedWitness(w: SampleCursor) {
@@ -376,7 +389,7 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
     }
 
     private fun place(probe: SampleCursor, main: SampleCursor, frame: Long, rate: Int, from: Long): Long {
-        if (size < RUN) return NOT_KNOWN
+        if (size < RUN || full) return NOT_KNOWN
         val targetUs = frame * 1_000_000L / rate
         var g = size - RUN  // the last sample a checkpoint may be
         while (g >= 0 && times[g] > targetUs - WARM_US) g--
@@ -1180,8 +1193,8 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
         /** An anchor's upper bound where the seek may be on what was not read. */
         private const val INF = Int.MAX_VALUE
 
-        /** 2^18 samples: 1.9 h of MP3 at 44.1 kHz, 3 MB. Past it the last checkpoint is where the index ends. */
-        const val MAX_SAMPLES = 1 shl 18
+        /** 2^21 samples: 15 h of MP3 at 44.1 kHz, 24 MB (32 MB while it grows the last time). */
+        const val MAX_SAMPLES = 1 shl 21
 
         /** Samples in a row that have to match. */
         const val RUN = 8
@@ -1251,7 +1264,11 @@ internal class SampleIndex(private val cap: Int = MAX_SAMPLES, private val lead:
  * from then on the one that stayed before is the next probe. Three extractors at most: the decoder's, the witness, the probe. One that
  * failed ([SampleIndex.failed]) is released by the next [resume] or [seekTo], which opens another where it needs one.
  */
-internal class Checkpoints(main: SampleCursor, private val openProbe: () -> SampleCursor) {
+internal class Checkpoints(
+    main: SampleCursor,
+    private val cap: Int = SampleIndex.MAX_SAMPLES,
+    private val openProbe: () -> SampleCursor,
+) {
     /** The cursor of the extractor the decoder reads: after a [seekTo] or a [resume] it may be another than before. */
     var main: SampleCursor = main
         private set
@@ -1267,7 +1284,7 @@ internal class Checkpoints(main: SampleCursor, private val openProbe: () -> Samp
 
     /** From the sample the extractor is on: the ones the codec had before are not in the index ([lead]). */
     fun keep() {
-        if (index == null && fedFromStart >= 0) index = SampleIndex(lead = fedFromStart)
+        if (index == null && fedFromStart >= 0) index = SampleIndex(cap, fedFromStart)
     }
 
     /**
@@ -1361,8 +1378,7 @@ internal class Checkpoints(main: SampleCursor, private val openProbe: () -> Samp
             releaseFailed(ix)  // the witness itself may have failed
         }
         // Only where an extractor failed or could not be opened; the caller reads in order, which needs no witness.
-        // Past the cap nothing is followed, with a witness or without.
-        if (ix.witness == null && !ix.readToEnd && !ix.full) return SampleIndex.NOT_KNOWN
+        if (ix.witness == null && !ix.readToEnd) return SampleIndex.NOT_KNOWN
         val p = probe ?: try {
             openProbe().also { probe = it }
         } catch (e: Exception) {

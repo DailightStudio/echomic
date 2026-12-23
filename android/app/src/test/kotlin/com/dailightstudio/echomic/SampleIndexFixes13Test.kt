@@ -297,18 +297,6 @@ class SampleIndexFixes13Test {
         src.done()
     }
 
-    /** Past the cap of the index nothing is followed, so there is nothing to leave: places are taken as before. */
-    @Test fun pastTheCapAPlaceIsStillTaken() {
-        val file = IntArray(SampleIndex.MAX_SAMPLES + 2000) { it * -1640531527 }
-        val src = source(file)
-        src.keepCheckpoints()
-        src.playTo(SampleIndex.MAX_SAMPLES + 1000)
-        src.seekTo(0)
-        assertNull(src.ixWitness)
-        assertTrue(src.resumeAt(frame(5000), -1) > 0)
-        src.done()
-    }
-
     /** LOST: the decoder's extractor was not moved (the probe was), so it is still the one to keep. */
     @Test fun aPlaceThatIsLostLeavesAWitness() {
         val src = source()
