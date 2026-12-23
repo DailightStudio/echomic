@@ -52,7 +52,7 @@ iOS 는 ATT 를 묻지 않고 비맞춤 광고만 요청합니다. 문의: wjs92
 - 보상형 광고: 광고 시청 시 프리미엄 기능(광고 제거 제외) 15분. 구매자에게는 제안하지 않음. AdMob 보상형 광고 단위 echomic_rewarded_trial(리워드 15 minutes)을 12-21 Android·iOS 둘 다 만들어 lib/ads.dart 에 넣음
 - MR 가져오기: 파일 선택, 공유·열기, 기기 음악 목록. 가져온 파일은 앱 전용 폴더에만 복사, 전송 없음. 권한: Android READ_MEDIA_AUDIO(Android 12 이하는 READ_EXTERNAL_STORAGE, 음악 목록을 열 때만 요청), iOS NSAppleMusicUsageDescription("내 기기 음악 라이브러리에서 반주(MR)로 쓸 곡을 골라 가져오기 위해 접근합니다.", ios/Runner/Info.plist)
 - iOS MR 은 기기 확인 전까지 릴리스 빌드에서 숨김. iOS 제출 시점에 MR 이 켜져 있지 않으면 ios 설명·출시 노트·심사 메모에서 MR 문장을 빼고 제출할 것(listing.json 은 두 스토어 공용이라 Android 기준으로 MR 을 적었음)
-- 12-23: iOS 1.0.9 는 MR 문장을 뺀 글과 MR 없는 스크린샷(assets/screenshots/raw/ios)으로 등록. 앱스토어 상품 이름은 승인된 뒤라 API 로 못 바꿔 "광고 제거" 그대로(409 UNMODIFIABLE)
+- 12-23: iOS 1.0.9 는 MR 문장을 뺀 글과 MR 없는 스크린샷(assets/screenshots/raw/ios)으로 등록. 앱스토어 상품 이름은 승인된 뒤라 API 로 못 바꿔 "광고 제거" 그대로(409 UNMODIFIABLE). iOS 글 원본은 store/listing_ios.json(MR 을 켜면 지우고 listing.json 으로 합칠 것). 12-23 21:57 빌드 287 심사 제출
 - MR 녹음 무료 상한(12-21 사장님 결정): 프리미엄(체험 포함)이 없으면 MR 이 재생된 녹음은 60초에서 멈추고 그때까지 저장, 안내 + 프리미엄 버튼. 상한에 걸린 횟수는 record_stop reason mr_free_cap 으로 센다(premium_gate {feature: mr_rec} 은 안내의 프리미엄 버튼을 누를 때만 기록 = 게이트를 연 횟수). iOS MR 이 꺼진 채 제출하면 이 문장도 ios 설명·심사 메모에서 뺄 것(앱 안 프리미엄 시트도 MR 이 없는 기기에서는 이 항목을 숨김)
 - 파일에 에코 넣기: 고른 파일은 기기 안에서만 처리, 결과는 녹음 목록에 echo_ 접두로 저장, 임시 파일은 완료·취소 시 삭제
 - 저장 공간 부족: 녹음·파일 에코 모두 원인을 안내하고 `save_fail {source, reason}` 기록

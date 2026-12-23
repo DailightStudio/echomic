@@ -1,0 +1,49 @@
+{
+ "ios_bundle": "com.dailightstudio.echomic",
+ "android_package": "com.dailightstudio.echomic",
+ "ios_locale": "ko",
+ "play_language": "ko-KR",
+ "name": "에코마이크 - 노래방 에코 마이크",
+ "subtitle": "내 폰이 노래방 에코 마이크로",
+ "short_description": "이어폰 끼고 MR 틀고 노래하면 내 목소리에 노래방 에코가 걸립니다.",
+ "description": "에코마이크는 휴대폰을 노래방 마이크로 바꿔 줍니다.\n\n이어폰을 끼고 에코마이크를 켜고 노래하면 에코와 리버브가 입혀진 내 목소리가 실시간으로 들립니다. 유튜브나 멜론으로 MR을 틀어 두고 불러 보세요.\n\n- 노래방, 콘서트홀, 동굴, 원음 프리셋으로 바로 노래방 소리\n- 이미 가지고 있는 오디오 파일에 에코를 입혀 새 파일로 저장하고 공유 (파일에 에코 넣기)\n- 효과가 들어간 내 노래를 그대로 녹음하고 다시 듣기, 공유\n- 노래를 마치면 음정 점수, 음역, 최고 기록 확인\n- 누르는 동안만 켜지는 오토튠 패드\n- 에코 길이, 반복, 리버브, 5밴드 EQ 직접 조절\n- 목소리 증폭 켜기/끄기\n- 하울링 억제와 노이즈 게이트 내장\n- 낮은 지연시간 오디오 처리\n\n프리미엄 (한 번 결제, 구독 아님)\n- 모든 광고 제거\n- 추가 에코 스타일 3종(빈티지, 터널, 우주)과 에코 음색 조절\n- 파일에 에코 넣기 최대 10분 (무료는 처음 1분)\n광고를 시청하면 15분 동안 프리미엄 기능(광고 제거 제외)을 써 볼 수 있습니다.\n\n스피커 모드로 켜면 발표, 강의, 행사 안내용 확성기로도 쓸 수 있습니다.\n\n회원가입 없이 바로 씁니다.\n\n유선 이어폰 사용을 권장합니다. 블루투스 이어폰은 소리가 늦게 들릴 수 있습니다.\n\n마이크 소리는 기기 안에서만 처리되며 서버로 전송하지 않습니다. 녹음 버튼을 누른 경우에만 이 기기 안에 저장되고, 앱에서 언제든 지울 수 있습니다. 에코를 넣은 파일도 이 기기 안에서만 처리·저장되며 서버로 전송하지 않습니다. 앱에는 Google AdMob 광고(하단 배너, 노래를 끝낸 뒤의 광고, 선택해서 보는 보상형 광고)가 표시되며, 프리미엄을 구매하면 모두 제거됩니다.",
+ "keywords": "노래방,에코,마이크,카라오케,노래,MR,리버브,보컬,에코마이크,코인노래방,확성기,발표,목소리증폭,karaoke,echo,mic",
+ "promotional_text": "이어폰 끼고 MR 틀고 노래하면 내 목소리에 노래방 에코가 걸립니다.",
+ "support_url": "https://dailightstudio.github.io/echomic/",
+ "marketing_url": "https://dailightstudio.github.io/",
+ "privacy_url": "https://dailightstudio.github.io/echomic/privacy.html",
+ "contact_email": "wjs9280@gmail.com",
+ "copyright": "2026 Dailight Studio",
+ "version": "1.0.9",
+ "release_notes": "MR 파일을 앱으로 가져와 앱 안에서 틀고, MR과 내 목소리를 함께 녹음할 수 있습니다. 이미 가지고 있는 오디오 파일에 에코를 입혀 새 파일로 저장하는 '파일에 에코 넣기'가 추가되었습니다. 노래를 마치면 음정 점수와 음역을 보여 주고, 최고 기록을 넘으면 축하 효과가 나옵니다. 프리미엄(한 번 결제)에서는 에코 스타일 3종과 에코 음색 조절을 쓸 수 있으며, MR이 들어간 녹음은 무료로 60초까지 저장되고 프리미엄에서는 더 길게 저장할 수 있습니다. 광고를 시청하면 15분 동안 써 볼 수 있습니다. 저장 공간이 부족할 때 원인을 안내하도록 개선했습니다.",
+ "ios_whats_new": "이미 가지고 있는 오디오 파일에 에코를 입혀 새 파일로 저장하는 '파일에 에코 넣기'가 추가되었습니다. 노래를 마치면 음정 점수와 음역을 보여 주고, 최고 기록을 넘으면 축하 효과가 나옵니다. 프리미엄(한 번 결제)에서는 에코 스타일 3종과 에코 음색 조절을 쓸 수 있고, 파일에 에코 넣기를 최대 10분까지 할 수 있습니다. 광고를 시청하면 15분 동안 써 볼 수 있습니다. 저장 공간이 부족할 때 원인을 안내하도록 개선했습니다.",
+ "ios_category": "MUSIC",
+ "territories": [
+  "KOR"
+ ],
+ "review": {
+  "notes": "에코마이크는 마이크 입력에 에코와 리버브를 입혀 실시간으로 이어폰이나 스피커로 들려주는 노래방 마이크 앱입니다. 시작 버튼을 누르고 마이크 권한을 허용하면 바로 동작하며, 로그인이나 계정이 필요 없습니다. 마이크가 켜져 있는 동안 화면 상단에 빨간색 '마이크 사용 중' 표시가 항상 나타나며 끌 수 없고, 화면은 꺼지지 않습니다(가이드라인 2.5.14). 사용자가 녹음 버튼을 직접 눌렀을 때만 노래를 녹음하며, 녹음 중에는 화면에 녹음 표시가 나타납니다. 녹음 파일은 기기 안(앱 문서 폴더)에만 저장되고 서버로 보내지 않습니다. 녹음 목록 화면에서 재생, 이름 바꾸기, 삭제, 공유(시스템 공유 시트)를 할 수 있습니다. 스피커에서는 하울링이 날 수 있어 이어폰 사용을 권장합니다. 녹음 목록의 '파일에 에코 넣기'는 고른 파일을 기기 안에서 처리해 녹음 목록에 새 파일로 저장합니다. 홈 화면 오른쪽 위 프리미엄 아이콘에서 프리미엄(한 번 결제)을 구매하거나 복원할 수 있고, 구매하지 않은 사용자는 선택적으로 보상형 광고를 시청해 15분 동안 프리미엄 기능을 써 볼 수 있습니다. Live echo playback is never stored. Audio is recorded only when the user taps the record button; recordings stay on the device and are never uploaded. A red 'mic in use' bar is shown for the entire time the mic is active. Files processed with 'Add echo to a file' and recordings all stay on the device; nothing is uploaded. Premium is a one-time purchase (see the in-app purchase review note); an optional rewarded video unlocks premium features for 15 minutes.",
+  "demo_account_required": false
+ },
+ "screenshots": {
+  "ios": {
+   "APP_IPHONE_67": [
+    "../assets/screenshots/ios69_1.png",
+    "../assets/screenshots/ios69_2.png",
+    "../assets/screenshots/ios69_3.png",
+    "../assets/screenshots/ios69_4.png"
+   ]
+  },
+  "play_phone": [
+   "../assets/play/phone_1_v104.png",
+   "../assets/play/phone_2_v104.png",
+   "../assets/play/phone_3_v104.png",
+   "../assets/play/phone_4_v104.png"
+  ],
+  "play_icon": "../assets/icon/play_icon_512.png",
+  "play_feature": "../assets/play/feature_1024x500.png"
+ },
+ "age_rating": {
+  "advertising": true
+ }
+}
