@@ -22,10 +22,15 @@ class Ads {
   static final ValueNotifier<bool> removed = ValueNotifier(false);
   static bool get enabled => !removed.value;
 
+  /// Set by [loadEntitlement], so a remembered slot is read in the first frame.
+  static SharedPreferences? _prefs;
+  static const _slotPrefix = 'adSlot.';
+
   /// Call before runApp so entitled users never start ad initialization.
   static Future<void> loadEntitlement() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      _prefs = prefs;
       removed.value = prefs.getBool(_removedKey) ?? false;
     } catch (e) {
       debugPrint('loading ad entitlement failed: $e');
@@ -45,6 +50,35 @@ class Ads {
     }
   }
 
+  static String _slotKey((int, bool) window) =>
+      '$_slotPrefix${window.$1}.${window.$2}';
+
+  /// The banner slot's height the last time it was sized for [window].
+  static int? _slotHeight((int, bool) window) =>
+      _prefs?.getInt(_slotKey(window));
+
+  /// A null [height] (no banner size for this window) forgets it.
+  static Future<void> _rememberSlot((int, bool) window, int? height) async {
+    try {
+      height == null
+          ? await _prefs?.remove(_slotKey(window))
+          : await _prefs?.setInt(_slotKey(window), height);
+    } catch (e) {
+      debugPrint('saving ad slot failed: $e');
+    }
+  }
+
+  /// Consent is not per window: without it no window gets a slot.
+  static Future<void> _forgetSlots() async {
+    try {
+      for (final key in [...?_prefs?.getKeys()]) {
+        if (key.startsWith(_slotPrefix)) await _prefs?.remove(key);
+      }
+    } catch (e) {
+      debugPrint('forgetting ad slots failed: $e');
+    }
+  }
+
   // AdMob account pub-3035772295627652, apps "에코마이크 Android/iOS".
   static const _bannerAndroid = 'ca-app-pub-3035772295627652/2012207743';
   static const _bannerIos = 'ca-app-pub-3035772295627652/1888170381';
@@ -53,7 +87,8 @@ class Ads {
   // Google's public test units — debug builds must never request live ads.
   static const _testBannerAndroid = 'ca-app-pub-3940256099942544/9214589741';
   static const _testBannerIos = 'ca-app-pub-3940256099942544/2435281174';
-  static const _testInterstitialAndroid = 'ca-app-pub-3940256099942544/1033173712';
+  static const _testInterstitialAndroid =
+      'ca-app-pub-3940256099942544/1033173712';
   static const _testInterstitialIos = 'ca-app-pub-3940256099942544/4411468910';
   // AdMob rewarded units "echomic_rewarded_trial" (reward 15 minutes),
   // created 2026-12-21. Never ship a test id in release.
@@ -63,15 +98,18 @@ class Ads {
   static const _testRewardedAndroid = 'ca-app-pub-3940256099942544/5224354917';
   static const _testRewardedIos = 'ca-app-pub-3940256099942544/1712485313';
 
-  static String _pick(String ios, String android, String testIos, String testAndroid) =>
-      kReleaseMode ? (Platform.isIOS ? ios : android) : (Platform.isIOS ? testIos : testAndroid);
+  static String _pick(
+          String ios, String android, String testIos, String testAndroid) =>
+      kReleaseMode
+          ? (Platform.isIOS ? ios : android)
+          : (Platform.isIOS ? testIos : testAndroid);
 
   static String get bannerUnitId =>
       _pick(_bannerIos, _bannerAndroid, _testBannerIos, _testBannerAndroid);
-  static String get interstitialUnitId => _pick(
-      _interstitialIos, _interstitialAndroid, _testInterstitialIos, _testInterstitialAndroid);
-  static String get rewardedUnitId =>
-      _pick(_rewardedIos, _rewardedAndroid, _testRewardedIos, _testRewardedAndroid);
+  static String get interstitialUnitId => _pick(_interstitialIos,
+      _interstitialAndroid, _testInterstitialIos, _testInterstitialAndroid);
+  static String get rewardedUnitId => _pick(
+      _rewardedIos, _rewardedAndroid, _testRewardedIos, _testRewardedAndroid);
 
   /// iOS never shows the ATT prompt, so ads are requested non-personalized
   /// there (no tracking to declare in the App Store privacy label).
@@ -81,7 +119,10 @@ class Ads {
 
   /// A later test must not await a future from an earlier test's fake-async zone.
   @visibleForTesting
-  static void resetForTesting() => _ready = null;
+  static void resetForTesting() {
+    _ready = null;
+    _prefs = null;
+  }
 
   /// Idempotent. Resolves once ads may be requested (consent gathered or not
   /// required). Never throws — a consent/SDK failure just means no banner.
@@ -127,6 +168,8 @@ const double kLargeBannerMinScreenHeight = 700;
 /// load, the Start button would jump up under a thumb already on its way and the
 /// tap would land on the ad. It keeps the slot for the screen's life; only a
 /// resized window gets a new size, and a new banner only if the size changed.
+/// The size is known only after consent, so its height is remembered per window
+/// and reserved from the first frame of the next launch.
 class AdBanner extends StatefulWidget {
   const AdBanner({super.key});
 
@@ -137,6 +180,8 @@ class AdBanner extends StatefulWidget {
 class _AdBannerState extends State<AdBanner> {
   BannerAd? _ad;
   AdSize? _size;
+  // The remembered height, holding the slot until the first pick answers.
+  int? _reserved;
   // What the size was picked for: window width (dp) and whether it is tall
   // enough for the large banner. Null until the first request.
   (int, bool)? _pickedFor;
@@ -179,6 +224,7 @@ class _AdBannerState extends State<AdBanner> {
       return;
     }
     if (_pickedFor == null) {
+      _reserved = Ads._slotHeight(want);
       _load(want);
       return;
     }
@@ -197,7 +243,11 @@ class _AdBannerState extends State<AdBanner> {
     bool stale() => !mounted || !Ads.enabled || pick != _pick;
     await Ads.init();
     if (stale()) return;
-    if (!await ConsentInformation.instance.canRequestAds()) return;
+    if (!await ConsentInformation.instance.canRequestAds()) {
+      Ads._forgetSlots();
+      if (!stale()) _release();
+      return;
+    }
     if (stale()) return;
     // The large anchored banner (twice the height of the standard one, so it earns more),
     // but only where the screen can spare it: on a short phone the live card, the
@@ -212,8 +262,11 @@ class _AdBannerState extends State<AdBanner> {
             // Deprecated in favour of the large one, which is the size a short
             // window cannot spare; nothing else gives a 50 dp class adaptive banner.
             // ignore: deprecated_member_use
-            : await AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(width);
-    if (stale() || (first && size == null)) return;
+            : await AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(
+                width);
+    if (stale()) return;
+    Ads._rememberSlot(want, size?.height);
+    if (first && size == null) return _release();
     // The same size again (the fixed banner in a wider window, say): the banner
     // on screen still fits. Dropping it would cost a request and blank the slot.
     if (size == _size && _ad != null) return;
@@ -222,9 +275,15 @@ class _AdBannerState extends State<AdBanner> {
     _failures = 0;
     setState(() {
       _size = size;
+      _reserved = null;
       _loaded = false;
     });
     if (size != null) _request(size);
+  }
+
+  /// No banner for this window: give the reserved slot back.
+  void _release() {
+    if (_reserved != null) setState(() => _reserved = null);
   }
 
   static const _resizeSettle = Duration(milliseconds: 300);
@@ -252,7 +311,8 @@ class _AdBannerState extends State<AdBanner> {
           ad.dispose();
           _ad = null;
           if (mounted && Ads.enabled && _failures < _maxRetries) {
-            _retry = Timer(_retryBase * (1 << _failures++), () => _retryWhenVisible(size));
+            _retry = Timer(
+                _retryBase * (1 << _failures++), () => _retryWhenVisible(size));
           }
         },
       ),
@@ -281,18 +341,19 @@ class _AdBannerState extends State<AdBanner> {
 
   @override
   Widget build(BuildContext context) => ValueListenableBuilder<bool>(
-    valueListenable: Ads.removed,
-    builder: (context, removed, child) {
-      final size = _size;
-      if (removed || size == null) return const SizedBox.shrink();
-      final ad = _ad;
-      return SizedBox(
-        width: size.width.toDouble(),
-        height: size.height.toDouble(),
-        child: _loaded && ad != null ? AdWidget(ad: ad) : null,
+        valueListenable: Ads.removed,
+        builder: (context, removed, child) {
+          final size = _size;
+          final height = size?.height ?? _reserved;
+          if (removed || height == null) return const SizedBox.shrink();
+          final ad = _ad;
+          return SizedBox(
+            width: size?.width.toDouble(),
+            height: height.toDouble(),
+            child: _loaded && ad != null ? AdWidget(ad: ad) : null,
+          );
+        },
       );
-    },
-  );
 }
 
 /// Full-screen ad at a natural break: right after the user stops singing.
@@ -514,7 +575,9 @@ class RewardedRound {
     if (_earned) return;
     _earned = true;
     try {
-      if (await Premium.grantTrial(Premium.trialLength)) Analytics.rewardedEarned();
+      if (await Premium.grantTrial(Premium.trialLength)) {
+        Analytics.rewardedEarned();
+      }
     } finally {
       _granted.complete();
     }

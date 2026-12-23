@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:echomic/ads.dart';
 import 'package:echomic/analytics.dart';
+import 'package:echomic/main.dart';
 import 'package:echomic/premium.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,6 +11,8 @@ import 'package:google_mobile_ads/google_mobile_ads.dart';
 import 'package:google_mobile_ads/src/ad_instance_manager.dart';
 import 'package:google_mobile_ads/src/ump/user_messaging_codec.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+const _deck = Key('controlDeck');
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -127,7 +130,7 @@ void main() {
   /// The ad plugin and consent mocked so a banner can be sized and "requested".
   /// Returns the ids requested so far; [sizeCalls] collects the size lookups.
   List<int> mockBannerPlugin(WidgetTester tester, List<String> sizeCalls,
-      {List<int>? disposed}) {
+      {List<int>? disposed, bool consent = true, bool noSize = false}) {
     final consentChannel = MethodChannel(
       'plugins.flutter.io/google_mobile_ads/ump',
       StandardMethodCodec(UserMessagingCodec()),
@@ -148,7 +151,7 @@ void main() {
         case 'UserMessagingPlatform#loadAndShowConsentFormIfRequired':
           return null;
         case 'ConsentInformation#canRequestAds':
-          return true;
+          return consent;
         default:
           throw MissingPluginException(call.method);
       }
@@ -165,12 +168,15 @@ void main() {
         // only for windows narrower than the fixed 320 dp banner.
         case 'AdSize#getLargeAnchoredAdaptiveBannerAdSize':
           sizeCalls.add(call.method);
-          return 200;
+          return noSize ? null : 200;
         case 'AdSize#getAnchoredAdaptiveBannerAdSize':
           sizeCalls.add(call.method);
           return 100;
         case 'loadBannerAd':
           requestedIds.add(call.arguments['adId'] as int);
+          return null;
+        case 'loadInterstitialAd':
+        case 'loadRewardedAd':
           return null;
         case 'disposeAd':
           disposed?.add(call.arguments['adId'] as int);
@@ -293,5 +299,138 @@ void main() {
     await tester.pump();
     expect(tester.getSize(banner), Size.zero);
     expect(disposedIds, requestedIds);
+  });
+
+  // The slot's height is known only after consent and the size pick, so every
+  // launch moved the buttons once. It is now remembered for the next one.
+  const banner = Center(child: AdBanner());
+
+  void window(WidgetTester tester, double width, double height) {
+    tester.view.physicalSize = Size(width, height);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+  }
+
+  /// A new process over the same prefs, as main() starts one. Returns after the
+  /// first frame: nothing asynchronous has answered yet.
+  Future<void> launch(WidgetTester tester,
+      [Widget app = const MaterialApp(home: banner)]) async {
+    await tester.pumpWidget(const SizedBox());
+    Ads.resetForTesting();
+    await Ads.loadEntitlement();
+    await tester.pumpWidget(app);
+  }
+
+  double slot(WidgetTester tester) =>
+      tester.getSize(find.byType(AdBanner)).height;
+
+  for (final (size, height) in [
+    (const Size(411, 891), 200.0),
+    (const Size(360, 640), 50.0),
+  ]) {
+    testWidgets(
+        'a second launch reserves the $height dp slot from frame one and no '
+        'button moves at $size', (tester) async {
+      SharedPreferences.setMockInitialValues({'guideShown': true});
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const audio = MethodChannel('com.dailightstudio.echomic/audio');
+      const events = EventChannel('com.dailightstudio.echomic/events');
+      messenger.setMockMethodCallHandler(
+          audio,
+          (call) async =>
+              call.method == 'routeInfo' ? <String, Object?>{} : null);
+      messenger.setMockStreamHandler(
+          events, MockStreamHandler.inline(onListen: (args, sink) {}));
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(audio, null);
+        messenger.setMockStreamHandler(events, null);
+      });
+      window(tester, size.width, size.height);
+      mockBannerPlugin(tester, <String>[]);
+
+      await launch(tester, const EchomicApp());
+      expect(slot(tester), 0, reason: 'a first launch has nothing to go by');
+      await tester.pumpAndSettle();
+      expect(slot(tester), height);
+      final settled = tester.getRect(find.byKey(_deck));
+
+      await launch(tester, const EchomicApp());
+      expect(slot(tester), height);
+      expect(tester.getRect(find.byKey(_deck)), settled);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(find.byKey(_deck)), settled);
+    });
+  }
+
+  testWidgets('no slot is reserved for a premium user', (tester) async {
+    window(tester, 411, 891);
+    mockBannerPlugin(tester, <String>[]);
+    await launch(tester);
+    await tester.pumpAndSettle();
+    await launch(tester);
+    expect(slot(tester), 200);
+    await Ads.grantRemoveAds();
+    await launch(tester);
+    expect(slot(tester), 0);
+    await tester.pumpAndSettle();
+    expect(slot(tester), 0);
+  });
+
+  testWidgets('without consent the slot is given up and forgotten',
+      (tester) async {
+    window(tester, 411, 891);
+    mockBannerPlugin(tester, <String>[]);
+    await launch(tester);
+    await tester.pumpAndSettle();
+    mockBannerPlugin(tester, <String>[], consent: false);
+    await launch(tester);
+    expect(slot(tester), 200, reason: 'consent has not answered yet');
+    await tester.pumpAndSettle();
+    expect(slot(tester), 0);
+    await launch(tester);
+    expect(slot(tester), 0);
+    await tester.pumpAndSettle();
+    expect(slot(tester), 0);
+  });
+
+  testWidgets('a pick that returns no size forgets the slot', (tester) async {
+    window(tester, 411, 891);
+    mockBannerPlugin(tester, <String>[]);
+    await launch(tester);
+    await tester.pumpAndSettle();
+    mockBannerPlugin(tester, <String>[], noSize: true);
+    await launch(tester);
+    expect(slot(tester), 200);
+    await tester.pumpAndSettle();
+    expect(slot(tester), 0);
+    await launch(tester);
+    expect(slot(tester), 0);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('the slot is remembered per window width and height class',
+      (tester) async {
+    window(tester, 411, 891);
+    mockBannerPlugin(tester, <String>[]);
+    await launch(tester);
+    await tester.pumpAndSettle();
+
+    for (final other in [const Size(360, 891), const Size(411, 640)]) {
+      tester.view.physicalSize = other;
+      await launch(tester);
+      expect(slot(tester), 0, reason: '$other was never seen');
+      await tester.pumpAndSettle();
+      expect(slot(tester), other.height < 700 ? 50 : 200);
+    }
+
+    tester.view.physicalSize = const Size(411, 891);
+    await launch(tester);
+    expect(slot(tester), 200);
+    await tester.pumpAndSettle();
+    tester.view.physicalSize = const Size(411, 640);
+    await launch(tester);
+    expect(slot(tester), 50);
+    await tester.pumpAndSettle();
+    expect(slot(tester), 50);
   });
 }
