@@ -102,7 +102,10 @@ class _Queue {
     final blocked = held ||
         (old == null
             ? waiting.any((w) => w.notice.rank < of.rank)
-            : old.notice.urgent && !of.urgent);
+            : old.notice.urgent
+                ? !of.urgent
+                // A plain one must not get between a kept one and those behind.
+                : old.notice.kept && of.rank == _plain && waiting.isNotEmpty);
     if (blocked) {
       _wait(entry);
       pump();
@@ -211,6 +214,7 @@ final _queues = Expando<_Queue>();
 ///   unread: it waits for that one, and for the urgent ones after it, to close;
 /// * a [Notice.kept] one waits like that too if an urgent one replaces it, and
 ///   is not replaced by a later one while it waits;
+/// * while a [Notice.kept] one is up and another waits, a plain one waits too;
 /// * under a sheet or a dialog ([noticeRoutes]) they all wait, and one already
 ///   up that is urgent or kept comes again;
 /// * the waiting ones come in the order of [Notice.rank], the latest of each.

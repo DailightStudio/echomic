@@ -1017,6 +1017,32 @@ void main() {
     expect((await seen(tester, [_reoffer])).single, 0, reason: 'not asked for');
   });
 
+  testWidgets('a plain bar does not go ahead of a waiting undo', (tester) async {
+    final messenger = await bare(tester);
+    showNotice(messenger, Notice.lostTake, const Text('urgent notice'));
+    await moved(tester);
+    showNotice(messenger, Notice.lapse, const Text('lapse notice'));
+    showNotice(messenger, Notice.undo, const Text('undo notice'));
+    const all = ['lapse notice', 'undo notice', 'plain notice'];
+    await seen(tester, ['urgent notice'], seconds: 6); // the lapse is up
+    showNotice(messenger, Notice.message, const Text('plain notice'));
+    final order = <String>[];
+    final s = List.filled(all.length, 0);
+    for (var i = 0; i < 300; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+      for (var t = 0; t < all.length; t++) {
+        if (find.text(all[t]).hitTestable().evaluate().isEmpty) continue;
+        s[t]++;
+        if (!order.contains(all[t])) order.add(all[t]);
+      }
+    }
+    expect(order, all);
+    // About a second and a half of the lapse went by before the plain one came.
+    expect(s[0], greaterThan(30), reason: 'the lapse is not cut short');
+    expect(s[1] / 10, about(8));
+    expect(s[2] / 10, about(4));
+  });
+
   test('only the notice helper shows a snack bar', () {
     final callers = [
       for (final f in Directory('lib').listSync(recursive: true))
