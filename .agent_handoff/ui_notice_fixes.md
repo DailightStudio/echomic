@@ -147,3 +147,33 @@ Done when: full `flutter test` passes, `flutter analyze` clean, both commits pus
 Item 3 done in e98a869 (the seven old tests updated to the new rule; 3b: `keptBack` slot in the helper, a lapse behind a lost take survives a later message, two new tests, the first fails on the tree before the change). Item 4 in its own commit (below).
 Re-offer wording: old `노래가 끝났어요. 광고를 보면 15분 동안 프리미엄을 써 볼 수 있어요` + action `광고 보고 15분`; new `프리미엄을 15분 써 볼 수 있어요` + action `광고 보기` (the ad stays named in the action).
 Overlap of the bar over the Stop disc (42 dp radius), 360x350, px: old 74 / 136 / 251 at 1.0 / 1.3 / 2.0; new -28 / -4 / 144 (negative = clear). At 2.0 it still covers Stop by 144 px: accepted by the plan (closes within 8 s, can be swiped away). Test: `the re-offer bar over Stop at 360x350@*` in test/ui_notice_fixes_test.dart (fails at 1.0 with the old wording). The 69 px in the plan was measured another way; the old wording gives 74 px here.
+
+## Step 4: review of steps 1-3 (12-23), verdict "fix". All of it is to be fixed
+
+Tests at fca8359: 1508 passed, analyze clean. Findings, all reproduced by the reviewer with scratch widget tests, and what is decided:
+
+1. **A waiting re-offer comes up inside the next session** (e98a869; `_sessionEnded`, `notice.dart` waiting). Close the Premium sheet mid-song, Record fails or a take is lost,
+   Stop, Start again within the bar's time: the ad offer appears 2.4 to 4.4 s after Start, and at 360x350@2.0 a press on the middle of Stop opens Premium.
+   Decided: `showNotice` takes an optional "still valid" check, run when the bar is really put up (at once or after waiting); invalid means not shown and the next waiting one follows.
+   The re-offer is valid only while no session runs, and if it was never shown its once-per-trial flag is given back so the next session end offers it. A re-offer already on
+   screen when Start is pressed is taken back too. Go through every other `showNotice` call and give the check to each whose action or text can be out of date after waiting (undo, permission, MR).
+2. **A lost take or a lapse under any sheet but the score sheet is never seen** (older; `_whenSeen` knows only `_afterStop`). Premium sheet or MR sheet open: the bar runs out underneath.
+   Decided: the rule goes in the helper. While a modal (sheet, dialog) lies over the page the bar belongs to, bars wait; they come up when the last modal closes, in the usual rank.
+   Full pages with their own Scaffold (recordings) still show bars at once. A bar already up when a sheet opens and not yet closed: an urgent or kept one is shown again after the sheet
+   unless it had been visible for its whole time; a plain one just ends. A messenger that belongs to the sheet itself is not held. If this makes `_whenSeen` or `_afterStop` partly redundant, remove what is redundant.
+3. **The remembered ad slot is never released when the pick throws** (2236928; `ads.dart` `_load`: init, `canRequestAds`, the size call). Decided: catch, release the slot, allow a later pick to try
+   again. Do not forget the remembered height for a passing error.
+4. **An undo bar waiting behind a lost take is dropped by any later notice** (e98a869; lost take, reset settings, then a permission bar: the reset cannot be undone).
+   Decided: a waiting undo is kept like a lapse. Waiting order: lapse, undo, then the latest plain one. A newer undo replaces an older one. Prefer one ordered list over a third slot.
+5. **Bars cover the main button on ordinary phones at 2.0** (older): 360x640@2.0 re-offer 99 dp, permission 101 dp over Start, record failed 19 dp over Stop; 360x800 39 dp; 411x891 20 dp.
+   Decided: `showNotice` caps the text scale of every bar, content and action, at `kPinnedTextScaleMax` as the lost-take bar does; the cap at that call site goes. Goal: no overlap with
+   the main button at 360x640 and larger at any scale. Report what is left at 360x350.
+6. **Take-back of a kept bar is undone by an urgent notice within 250 ms** (e98a869, not reachable from the app today): `up` still points at the leaving bar. Decided: taking back clears it at once.
+7. **Test gaps** in `test/ui_notice_fixes_test.dart`: `:521` swallows exceptions (drop it); `:522` asserts the overlap at 1.0 only (also 1.3); `:413` does not assert the undo bar that follows; two
+   mutants of `notice.dart` survive the helper tests (kept before waiting at line 46, and removing line 98). Add tests that kill both.
+8. **Two from the unverified list, cheap to close.** (a) `StopInterstitial.maybeShow` returns right after `ad.show()`, so held notices run out under the ad: it completes when the ad is dismissed or fails to show,
+   with no way to hang the stop flow if neither callback comes (the app being back in front after the ad counts as dismissed). Ad timing, frequency and requests do not change. (b) a throw between `_engine.stop()` and `over()` leaves `_afterStop` pending
+   for ever: use `finally`.
+
+Every fix has a test that fails on fca8359 (say which could not have one). Rules that stay: a lost take and a failed Record are never replaced by a lesser notice, nothing moves the buttons, `마이크 사용 중` always stays on screen.
+Commits: (I) items 1, 2, 4, 5, 6, 7 in `notice.dart` and its callers, (II) items 3 and 8. Full `flutter test` and analyze before each push. Results go below.
