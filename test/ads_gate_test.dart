@@ -129,8 +129,13 @@ void main() {
 
   /// The ad plugin and consent mocked so a banner can be sized and "requested".
   /// Returns the ids requested so far; [sizeCalls] collects the size lookups.
+  /// The method named [fails] throws; [interstitials] collects their ids.
   List<int> mockBannerPlugin(WidgetTester tester, List<String> sizeCalls,
-      {List<int>? disposed, bool consent = true, bool noSize = false}) {
+      {List<int>? disposed,
+      bool consent = true,
+      bool noSize = false,
+      String? fails,
+      List<int>? interstitials}) {
     final consentChannel = MethodChannel(
       'plugins.flutter.io/google_mobile_ads/ump',
       StandardMethodCodec(UserMessagingCodec()),
@@ -146,6 +151,7 @@ void main() {
       messenger.setMockMethodCallHandler(adChannel, null);
     });
     messenger.setMockMethodCallHandler(consentChannel, (call) async {
+      if (call.method == fails) throw PlatformException(code: 'failed');
       switch (call.method) {
         case 'ConsentInformation#requestConsentInfoUpdate':
         case 'UserMessagingPlatform#loadAndShowConsentFormIfRequired':
@@ -157,6 +163,7 @@ void main() {
       }
     });
     messenger.setMockMethodCallHandler(adChannel, (call) async {
+      if (call.method == fails) throw PlatformException(code: 'failed');
       switch (call.method) {
         case '_init':
           return null;
@@ -176,7 +183,10 @@ void main() {
           requestedIds.add(call.arguments['adId'] as int);
           return null;
         case 'loadInterstitialAd':
+          interstitials?.add(call.arguments['adId'] as int);
+          return null;
         case 'loadRewardedAd':
+        case 'showAdWithoutView':
           return null;
         case 'disposeAd':
           disposed?.add(call.arguments['adId'] as int);
@@ -406,6 +416,115 @@ void main() {
     await launch(tester);
     expect(slot(tester), 0);
     await tester.pumpAndSettle();
+  });
+
+  for (final step in [
+    'ConsentInformation#canRequestAds',
+    'AdSize#getLargeAnchoredAdaptiveBannerAdSize',
+  ]) {
+    testWidgets('a pick that throws at $step gives the slot back and retries',
+        (tester) async {
+      window(tester, 411, 891);
+      mockBannerPlugin(tester, <String>[]);
+      await launch(tester);
+      await tester.pumpAndSettle();
+
+      mockBannerPlugin(tester, <String>[], fails: step);
+      await launch(tester);
+      expect(slot(tester), 200);
+      await tester.pumpAndSettle();
+      expect(slot(tester), 0);
+      await launch(tester);
+      expect(slot(tester), 200, reason: 'a passing error forgets nothing');
+      await tester.pumpAndSettle();
+
+      final requested = mockBannerPlugin(tester, <String>[]);
+      tester.view.physicalSize = const Size(411, 890);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(requested, hasLength(1));
+      expect(slot(tester), 200);
+    });
+  }
+
+  /// An interstitial loaded and handed to the SDK: [send] reports its events,
+  /// [over] turns true when [StopInterstitial.maybeShow] completes.
+  Future<({Future<void> Function(String) send, bool Function() over})>
+      showInterstitial(WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({'adSessions': 3});
+    final ids = <int>[];
+    mockBannerPlugin(tester, <String>[], interstitials: ids);
+    unawaited(StopInterstitial.preload());
+    await tester.pump();
+
+    Future<void> send(String event) async {
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+          'plugins.flutter.io/google_mobile_ads',
+          StandardMethodCodec(AdMessageCodec())
+              .encodeMethodCall(MethodCall('onAdEvent', {
+            'adId': ids.first,
+            'eventName': event,
+            // ignore: invalid_use_of_protected_member
+            'error': AdError(0, 'test', 'test'),
+          })),
+          null);
+      await tester.pump();
+    }
+
+    await send('onAdLoaded');
+    var over = false;
+    unawaited(StopInterstitial.maybeShow(const Duration(minutes: 5))
+        .then((shown) => over = shown));
+    await tester.pump();
+    return (send: send, over: () => over);
+  }
+
+  testWidgets('the stop flow waits for the interstitial to be dismissed',
+      (tester) async {
+    final ad = await showInterstitial(tester);
+    await ad.send('onAdShowedFullScreenContent');
+    await tester.pump(const Duration(minutes: 1));
+    expect(ad.over(), isFalse);
+    await ad.send('onAdDismissedFullScreenContent');
+    expect(ad.over(), isTrue);
+  });
+
+  testWidgets('an interstitial that fails to show ends the wait',
+      (tester) async {
+    final ad = await showInterstitial(tester);
+    expect(ad.over(), isFalse);
+    await ad.send('onFailedToShowFullScreenContent');
+    expect(ad.over(), isTrue);
+  });
+
+  testWidgets('back in front after the ad counts as dismissed', (tester) async {
+    final ad = await showInterstitial(tester);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump(const Duration(minutes: 5));
+    expect(ad.over(), isFalse, reason: 'the ad still has the screen');
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(ad.over(), isTrue);
+  });
+
+  testWidgets('an interstitial nothing is heard of ends the wait after 5 s',
+      (tester) async {
+    final ad = await showInterstitial(tester);
+    await tester.pump(const Duration(seconds: 4));
+    expect(ad.over(), isFalse);
+    await tester.pump(const Duration(seconds: 2));
+    expect(ad.over(), isTrue);
+  });
+
+  testWidgets('a shown interstitial never reported dismissed ends after 2 min',
+      (tester) async {
+    final ad = await showInterstitial(tester);
+    await ad.send('onAdShowedFullScreenContent');
+    await tester.pump(const Duration(seconds: 119));
+    expect(ad.over(), isFalse);
+    await tester.pump(const Duration(seconds: 2));
+    expect(ad.over(), isTrue);
   });
 
   testWidgets('the slot is remembered per window width and height class',

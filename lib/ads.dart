@@ -122,6 +122,9 @@ class Ads {
   static void resetForTesting() {
     _ready = null;
     _prefs = null;
+    StopInterstitial._ad = null;
+    StopInterstitial._loading = false;
+    StopInterstitial._lastShown = null;
   }
 
   /// Idempotent. Resolves once ads may be requested (consent gathered or not
@@ -241,44 +244,53 @@ class _AdBannerState extends State<AdBanner> {
     final first = _pickedFor == null;
     _pickedFor = want;
     bool stale() => !mounted || !Ads.enabled || pick != _pick;
-    await Ads.init();
-    if (stale()) return;
-    if (!await ConsentInformation.instance.canRequestAds()) {
-      Ads._forgetSlots();
-      if (!stale()) _release();
-      return;
+    try {
+      await Ads.init();
+      if (stale()) return;
+      if (!await ConsentInformation.instance.canRequestAds()) {
+        Ads._forgetSlots();
+        if (!stale()) _release();
+        return;
+      }
+      if (stale()) return;
+      // The large anchored banner (twice the height of the standard one, so it earns more),
+      // but only where the screen can spare it: on a short phone the live card, the
+      // volume/echo sliders and the Start button leave the settings no room beside it.
+      // (google_mobile_ads 9.1 ignored "large" natively and left a dead band; fixed in 9.2.)
+      // The fixed 320 dp banner does not fit a narrower window (no ad at all);
+      // there the standard anchored adaptive banner takes the width that is there.
+      final AdSize? size = tall
+          ? await AdSize.getLargeAnchoredAdaptiveBannerAdSize(width)
+          : width >= AdSize.banner.width
+              ? AdSize.banner
+              // Deprecated in favour of the large one, which is the size a short
+              // window cannot spare; nothing else gives a 50 dp class adaptive banner.
+              // ignore: deprecated_member_use
+              : await AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(
+                  width);
+      if (stale()) return;
+      Ads._rememberSlot(want, size?.height);
+      if (first && size == null) return _release();
+      // The same size again (the fixed banner in a wider window, say): the banner
+      // on screen still fits. Dropping it would cost a request and blank the slot.
+      if (size == _size && _ad != null) return;
+      // A new pick replaces the banner of the old size.
+      _discard();
+      _failures = 0;
+      setState(() {
+        _size = size;
+        _reserved = null;
+        _loaded = false;
+      });
+      if (size != null) _request(size);
+    } catch (e) {
+      debugPrint('banner size pick failed: $e');
+      if (stale()) return;
+      // Nothing was picked: whatever size the window reports next is asked
+      // again. The remembered height stays for the next launch.
+      _pickedFor = (0, false);
+      _release();
     }
-    if (stale()) return;
-    // The large anchored banner (twice the height of the standard one, so it earns more),
-    // but only where the screen can spare it: on a short phone the live card, the
-    // volume/echo sliders and the Start button leave the settings no room beside it.
-    // (google_mobile_ads 9.1 ignored "large" natively and left a dead band; fixed in 9.2.)
-    // The fixed 320 dp banner does not fit a narrower window (no ad at all);
-    // there the standard anchored adaptive banner takes the width that is there.
-    final AdSize? size = tall
-        ? await AdSize.getLargeAnchoredAdaptiveBannerAdSize(width)
-        : width >= AdSize.banner.width
-            ? AdSize.banner
-            // Deprecated in favour of the large one, which is the size a short
-            // window cannot spare; nothing else gives a 50 dp class adaptive banner.
-            // ignore: deprecated_member_use
-            : await AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(
-                width);
-    if (stale()) return;
-    Ads._rememberSlot(want, size?.height);
-    if (first && size == null) return _release();
-    // The same size again (the fixed banner in a wider window, say): the banner
-    // on screen still fits. Dropping it would cost a request and blank the slot.
-    if (size == _size && _ad != null) return;
-    // A new pick replaces the banner of the old size.
-    _discard();
-    _failures = 0;
-    setState(() {
-      _size = size;
-      _reserved = null;
-      _loaded = false;
-    });
-    if (size != null) _request(size);
   }
 
   /// No banner for this window: give the reserved slot back.
@@ -368,6 +380,10 @@ class StopInterstitial {
   static const _minGap = Duration(minutes: 3);
   static const _graceSessions = 3;
   static const _sessionsKey = 'adSessions';
+  // How long [maybeShow] waits for an ad that never says it came up, and for
+  // one that came up and never says it left.
+  static const _noAd = Duration(seconds: 5);
+  static const _longestAd = Duration(minutes: 2);
 
   static InterstitialAd? _ad;
   static bool _loading = false;
@@ -407,7 +423,8 @@ class StopInterstitial {
   }
 
   /// Call after the audio engine has stopped.
-  /// Returns true when the ad has been handed off to the SDK for display.
+  /// Returns true when the ad has been handed off to the SDK for display, and
+  /// only once it has left the screen: what follows would run out unseen.
   /// With [show] false the session is still counted toward the grace period
   /// but no ad is shown (something else, e.g. the score sheet, owns the break).
   static Future<bool> maybeShow(Duration session, {bool show = true}) async {
@@ -430,19 +447,50 @@ class StopInterstitial {
       return false;
     }
     _ad = null;
+    final over = Completer<void>();
+    Timer? guard;
+    AppLifecycleListener? front;
+    void end() {
+      if (over.isCompleted) return;
+      guard?.cancel();
+      front?.dispose();
+      over.complete();
+    }
+
+    // Neither callback may come. Back in front after the ad took the screen
+    // counts as dismissed; where it never takes it (or never reports to),
+    // time ends the wait.
+    var left = false;
+    front = AppLifecycleListener(onStateChange: (state) {
+      if (state != AppLifecycleState.resumed) {
+        left = true;
+        guard?.cancel();
+      } else if (left) {
+        end();
+      }
+    });
+    guard = Timer(_noAd, end);
     ad.fullScreenContentCallback = FullScreenContentCallback(
-      onAdShowedFullScreenContent: (_) => Analytics.adInterstitialShown(),
+      onAdShowedFullScreenContent: (_) {
+        Analytics.adInterstitialShown();
+        if (left || over.isCompleted) return;
+        guard?.cancel();
+        guard = Timer(_longestAd, end);
+      },
       onAdDismissedFullScreenContent: (ad) {
         ad.dispose();
         preload();
+        end();
       },
       onAdFailedToShowFullScreenContent: (ad, err) {
         ad.dispose();
         preload();
+        end();
       },
     );
     _lastShown = DateTime.now();
     ad.show();
+    await over.future;
     return true;
   }
 }

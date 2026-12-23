@@ -1209,33 +1209,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           release();
           rethrow;
         }
-        _cancelLatencySample();
-        WakelockPlus.disable();
-        // The MR's bleed into the mic can steer the detector: no score then.
-        final pitchScore = _mr.speakerTainted ? null : _pitchScorer.result();
-        _resetLiveState();
         var lapsed = false;
-        _mr.setRunning(false);
-        setState(() {
-          _running = false;
-          _speakerAec = false;
-          _latencyMs = null;
-          _status = '정지됨';
-          _hint = null;
-          // A trial that ended while singing: the premium sound ends too.
-          lapsed = _fallBackIfLapsed();
-        });
-        if (lapsed) _savePrefs();
-        final session = _session;
-        _session = null;
-        final played = session?.elapsed(sessionClock());
-        Analytics.echoStop(
-          'user',
-          played,
-          session?.output ?? _output,
-          session?.speakerAec ?? false,
-          freqShift: _freqShiftEnabled,
-        );
         void over() {
           release();
           // Queued here, after what came in during the stop and the sheet: a
@@ -1246,10 +1220,42 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           });
         }
 
-        if (played != null) {
-          _afterUserStop(played, pitchScore).whenComplete(over);
-        } else {
-          over();
+        // [over] owes a call whatever throws from here: [_afterStop] would stay
+        // pending for ever.
+        var handedOn = false;
+        try {
+          _cancelLatencySample();
+          WakelockPlus.disable();
+          // The MR's bleed into the mic can steer the detector: no score then.
+          final pitchScore = _mr.speakerTainted ? null : _pitchScorer.result();
+          _resetLiveState();
+          _mr.setRunning(false);
+          setState(() {
+            _running = false;
+            _speakerAec = false;
+            _latencyMs = null;
+            _status = '정지됨';
+            _hint = null;
+            // A trial that ended while singing: the premium sound ends too.
+            lapsed = _fallBackIfLapsed();
+          });
+          if (lapsed) _savePrefs();
+          final session = _session;
+          _session = null;
+          final played = session?.elapsed(sessionClock());
+          Analytics.echoStop(
+            'user',
+            played,
+            session?.output ?? _output,
+            session?.speakerAec ?? false,
+            freqShift: _freqShiftEnabled,
+          );
+          if (played != null) {
+            _afterUserStop(played, pitchScore).whenComplete(over);
+            handedOn = true;
+          }
+        } finally {
+          if (!handedOn) over();
         }
       } else {
         _takeBackReoffer?.call();

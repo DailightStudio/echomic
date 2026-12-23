@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:echomic/ads.dart';
+import 'package:echomic/analytics.dart';
 import 'package:echomic/home_screen.dart';
 import 'package:echomic/main.dart';
 import 'package:echomic/mr.dart';
@@ -586,6 +587,20 @@ void main() {
     expect(s[0], about(Notice.lostTake.duration.inSeconds));
     expect(s[1], 0);
     expect(s[2], about(Notice.message.duration.inSeconds));
+  });
+
+  testWidgets('a stop that throws after the engine stopped holds no notice',
+      (tester) async {
+    await pumpHome(tester);
+    await tapStart(tester);
+    addTearDown(() => Analytics.logTap = null);
+    Analytics.logTap = (name, _) {
+      if (name == 'echo_stop') throw StateError('analytics');
+    };
+    await tapStop(tester);
+    await loseTake(tester);
+    final s = await seen(tester, [_lost]);
+    expect(s[0], about(Notice.lostTake.duration.inSeconds));
   });
 
   testWidgets('a take lost just after the lapse notice is said before it',
