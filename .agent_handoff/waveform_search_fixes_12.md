@@ -34,3 +34,18 @@ Build the **takeover** instead: when the target is past the index end, the decod
 
 Harness prototype of `SampleIndex` only; the wiring still has to be written and tested. The first plain seek opens one more
 `MediaExtractor` (the first decode seek pays this today); its time on a device is not measured, so it is a device check.
+
+## Results (b960320, 12-23)
+246 JVM tests green (233 before). Pairs are seeds 1-30000 / 30001-60000.
+
+| Check | Before | After |
+|---|---|---|
+| seek before the length is known: unsound shapes | 6 in total | 0 |
+| long copies, same seek: unsound (15000 / 1500) | 29 / 5 | 0 / 0 |
+| session, short play: wrong place, undetected | 334 / 368 | 72 / 72 |
+| session, short play: astray (detected, redone) | 594 / 611 | 676 / 652 |
+| session reading to the target: wrong place, undetected | 19 / 28 | 18 / 21 |
+| session reading to the target: astray | 559 / 579 | 479 / 475 |
+
+The "reading to the target" variant is not committed. The remaining undetected counts are not explained yet; the review of b960320 was asked to.
+Not run on a device: PcmDecoder itself, and the time to open the second extractor on the first early seek.
