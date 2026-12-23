@@ -225,7 +225,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
     _mr.onMessage = (m) {
       if (!mounted) return;
-      showNotice(ScaffoldMessenger.of(context), Notice.message, Text(m));
+      showNotice(ScaffoldMessenger.of(context), Notice.message, Text(m),
+          valid: () => _mr.stillTrue(m));
     };
     _mrInit =
         _mr.init().catchError((Object e) => debugPrint('mr init failed: $e'));
@@ -446,6 +447,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         label: '프리미엄',
         onPressed: () => _openPremium('trial_end'),
       ),
+      valid: () => !Premium.entitled,
     );
   }
 
@@ -461,8 +463,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   /// gone; null when nothing of it is pending.
   Future<void>? _afterStop;
 
-  /// Runs [say] now, or after [_afterStop]: a notice put up under the score
-  /// sheet spends its time where it cannot be seen.
+  /// Runs [say] now, or after [_afterStop]: a notice put up under the
+  /// interstitial spends its time where it cannot be seen. (The ad is not a
+  /// route: [showNotice] cannot hold the notice for it, as it does for a sheet.)
   void _whenSeen(VoidCallback say) {
     final after = _afterStop;
     if (after == null) return say();
@@ -471,13 +474,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
   }
 
+  // The ad offer of [_sessionEnded], taken back when the next Start is pressed.
+  VoidCallback? _takeBackReoffer;
+
   // The Premium sheet was closed mid-song without a trial: the session is over, offer the ad once more.
   void _sessionEnded({bool lapsed = false}) {
     if (_running)
       return; // another session started: the offer waits for its end
     final again = takeTrialReoffer();
     if (!again || lapsed || !mounted) return;
-    showNotice(
+    _takeBackReoffer = showNotice(
       ScaffoldMessenger.of(context),
       Notice.choice,
       const Text('프리미엄을 15분 써 볼 수 있어요'),
@@ -485,6 +491,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         label: '광고 보기',
         onPressed: () => _openPremium('trial_reoffer'),
       ),
+      valid: () =>
+          !_running &&
+          Ads.enabled &&
+          !Premium.entitled &&
+          RewardedUnlock.available.value,
+      unshown: giveBackTrialReoffer,
     );
   }
 
@@ -842,7 +854,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
     _takeBackResetUndo = showNotice(
       ScaffoldMessenger.of(context),
-      Notice.choice,
+      Notice.undo,
       const Text('고급 설정을 기본값으로 되돌렸어요'),
       action: SnackBarAction(
         label: '실행 취소',
@@ -969,9 +981,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   /// The take stopped on a write error (disk full, or another failure) with
   /// less than [_kMinKeptTakeMs] written: the file is dropped. No card comes
-  /// for it, so its end is told in a snackbar. The bar lies over the bottom of
-  /// the screen: its text is capped like the chrome there, or at large text
-  /// sizes it covers Stop (and past 3x, the screen).
+  /// for it, so its end is told in a snackbar.
   void _recordingLost(String reason, String? path) {
     if (path != null) {
       File(path).delete().catchError((Object e) {
@@ -982,10 +992,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _whenSeen(() => showNotice(
           ScaffoldMessenger.of(context),
           Notice.lostTake,
-          MediaQuery.withClampedTextScaling(
-            maxScaleFactor: kPinnedTextScaleMax,
-            child: Text(recordingLostMessage(reason)),
-          ),
+          Text(recordingLostMessage(reason)),
         ));
   }
 
@@ -1245,6 +1252,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           over();
         }
       } else {
+        _takeBackReoffer?.call();
+        _takeBackReoffer = null;
         final PermissionStatus mic = await Permission.microphone.request();
         if (!mic.isGranted) {
           Analytics.startFailed(mic.isPermanentlyDenied
@@ -1261,6 +1270,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               const Text('설정에서 마이크 권한을 허용해 주세요'),
               action: const SnackBarAction(
                   label: '설정 열기', onPressed: openAppSettings),
+              valid: () => !_running,
             );
           }
           return;

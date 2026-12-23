@@ -282,6 +282,10 @@ class MrLibrary {
 /// Where an import came from (analytics `mr_src`).
 enum MrSrc { pick, device, share, open }
 
+/// Messages of an import that waits, see [MrController.stillTrue].
+const _kLoadAfterTake = 'MR을 목록에 담았어요. 녹음이 끝나면 불러올 수 있어요';
+const _kLoadLater = 'MR을 목록에 담았어요. 지금 하는 일이 끝나면 불러올 수 있어요';
+
 /// The MR card's state: library, the loaded file, live transport and imports.
 /// Position and state arrive in the engine's `level` events ([onLevel]); other
 /// engine events go through [onMrEvent]; share / open-with imports arrive on
@@ -392,6 +396,14 @@ class MrController extends ChangeNotifier {
   }
 
   void _say(String m) => onMessage?.call(m);
+
+  /// Whether [message] (from [onMessage]) still holds: one that says to wait
+  /// for something does not once that is over.
+  bool stillTrue(String message) => switch (message) {
+        _kLoadAfterTake => recording,
+        _kLoadLater => !canChange,
+        _ => true,
+      };
 
   // ---- session / engine events -------------------------------------------
 
@@ -836,12 +848,12 @@ class MrController extends ChangeNotifier {
     if (_pendingNames.remove(_baseName(file.file))) await _savePending();
     notifyListeners();
     if (recording) {
-      _say('MR을 목록에 담았어요. 녹음이 끝나면 불러올 수 있어요');
+      _say(_kLoadAfterTake);
       return;
     }
     final own = src == MrSrc.pick || src == MrSrc.device;
     if (!own && !canChange) {
-      _say('MR을 목록에 담았어요. 지금 하는 일이 끝나면 불러올 수 있어요');
+      _say(_kLoadLater);
       return;
     }
     if (await _load(item)) _say('MR을 불러왔어요');

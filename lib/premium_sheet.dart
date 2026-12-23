@@ -71,6 +71,10 @@ bool get _micLive => AudioEngine.instance.isRunning;
 
 bool _trialReoffer = false;
 
+/// The offer [takeTrialReoffer] allowed was never on screen: the next session
+/// end makes it.
+void giveBackTrialReoffer() => _trialReoffer = true;
+
 /// True once after the Premium sheet was closed during a live session without a trial or a purchase, while
 /// the user can still earn one: the session is over now, so the rewarded ad can be offered again.
 bool takeTrialReoffer() {

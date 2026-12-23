@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'ads.dart';
 import 'analytics.dart';
 import 'home_screen.dart';
+import 'notice.dart';
 import 'premium.dart';
 import 'purchases.dart';
 import 'reminder.dart';
@@ -120,6 +121,7 @@ class EchomicApp extends StatelessWidget {
       title: '에코마이크',
       debugShowCheckedModeBanner: false,
       theme: _theme(),
+      navigatorObservers: [noticeRoutes],
       home: const HomeScreen(),
     );
   }

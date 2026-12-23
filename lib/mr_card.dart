@@ -21,6 +21,7 @@ class _MrCardState extends State<_MrCard> {
   double? _drag;
   // The song the drag belongs to: a drag does not outlive its song or the player.
   MrItem? _dragItem;
+  int _asks = 0; // of the phone's songs, see _openDeviceSongs
 
   MrController get _c => widget.controller;
 
@@ -46,11 +47,15 @@ class _MrCardState extends State<_MrCard> {
       await _c.importFromMusicLibrary();
       return;
     }
+    final ask = ++_asks;
+    // What one ask ran into is not said once the songs were asked for again.
+    bool latest() => ask == _asks;
     final d = await _c.deviceSongs();
     if (!mounted) return;
     final messenger = ScaffoldMessenger.of(context);
     if (d.failed) {
-      showNotice(messenger, Notice.message, const Text('음악 목록을 불러오지 못했어요'));
+      showNotice(messenger, Notice.message, const Text('음악 목록을 불러오지 못했어요'),
+          valid: latest);
       return;
     }
     if (!d.granted) {
@@ -63,11 +68,13 @@ class _MrCardState extends State<_MrCard> {
         action: d.permanentlyDenied
             ? const SnackBarAction(label: '설정 열기', onPressed: openAppSettings)
             : null,
+        valid: latest,
       );
       return;
     }
     if (d.items.isEmpty) {
-      showNotice(messenger, Notice.message, const Text('30초 이상인 노래가 폰에 없어요'));
+      showNotice(messenger, Notice.message, const Text('30초 이상인 노래가 폰에 없어요'),
+          valid: latest);
       return;
     }
     final song = await showModalBottomSheet<DeviceSong>(
