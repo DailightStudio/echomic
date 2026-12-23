@@ -113,3 +113,31 @@ Step 2 done in 65c63d8 (mic row) and 0c41a01 (lib/notice.dart, `showNotice`); 14
 4. The re-offer bar covers Stop by 69 px at 360x350@1.0. Shorten its wording so that it does not at 1.0 (same offer, same price
    facts, no new claims). Report old and new wording and the overlap at 1.0, 1.3, 2.0.
 Accepted: other bars over Stop at 360x350@2.0 (up to 84 px); they close within 8 s and can be swiped away.
+
+## Step 3, state on 12-23 16:50 and what is left (for B)
+
+Items 1 and 2 are pushed (2236928, b7fb8f8). Item 3 is **uncommitted in the working tree** of this machine
+(`C:\Users\Jay-server\Desktop\projects\echomic`): continue from it, do not start over. The agent that wrote it stopped only because code edits belong to B.
+Uncommitted files of item 3: `lib/notice.dart` (rank in the helper, `kept`), `lib/home_screen.dart` (`patient:` and `_lostHeld` gone),
+`test/ui_notice_fixes_test.dart` (10 new tests, and a mock for the audio player's event channel that fixes a flaky test),
+`test/ui_caption_hold_test.dart` (T3, T4, X1), `test/ui_fixes_109_round20_test.dart` (line wrapping only). `lib/ads.dart` shows as modified
+through line endings only: do not commit it. Do not touch `android/` (a review of it is running).
+Last full run: 1496 passed, 7 failed; analyze clean.
+
+**3a. The seven old tests** expect a lesser notice to push an unread lost bar off the screen, which item 3 forbids. Update the expectation, not the rule:
+- `ui_fixes_109_round19_test.dart` L1, `ui_fixes_109_round20_test.dart` A1: the lost bar is still shown after the trial runs out (`findsOneWidget`).
+- `ui_fixes_109_round20_test.dart` A5 and `lapseWait` in `ui_fixes_109_round21_test.dart`: the lost bar and no lapse, pump 5 s, then the lapse.
+- `mrNoticeWait` in `ui_fixes_109_round21_test.dart`: the lost bar, pump until `tooLarge` appears, then carry on (covers B1 twice, B2 twice).
+
+**3b. One gap in the uncommitted helper** (read from the diff, not run): `queue.waiting` is a single slot, so a lapse waiting behind a lost take is overwritten
+by any later plain notice ("share failed") and is never said. A waiting `kept` notice must survive that: show it first, then the latest other waiting one.
+Taking back either one (the returned callback) must still work. Add a test that fails on the present tree.
+Decided: a re-offer replaced by a lost take stays dropped. It is an ad offer, and the Premium button is still there.
+
+**3c. Commit item 3.** `Root cause:` each call site decided whether to wait, so most replaced an unread lost take. Regression test: `test/ui_notice_fixes_test.dart`.
+
+**4. Re-offer wording**, `_sessionEnded` in `lib/home_screen.dart`, own commit. Now: `노래가 끝났어요. 광고를 보면 15분 동안 프리미엄을 써 볼 수 있어요`, action `광고 보고 15분`.
+First candidate: `프리미엄을 15분 써 볼 수 있어요`, action `광고 보기`. The ad must stay named in the text or the action. The bar must not cover Stop at 360x350@1.0;
+measure the overlap at 1.0, 1.3 and 2.0, old and new, and write the numbers here. If the candidate still covers Stop at 1.0, shorten it further and say what was used.
+
+Done when: full `flutter test` passes, `flutter analyze` clean, both commits pushed to main. Then tag main with `리뷰 요청`; the review covers steps 1 to 3 together.
