@@ -485,7 +485,8 @@ class _EmptyRecordings extends StatelessWidget {
     final tt = Theme.of(context).textTheme;
     final muted = Theme.of(context).colorScheme.onSurfaceVariant;
     return Center(
-      child: Padding(
+      // Scrolls in a window too short for it (split screen, large text).
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(32),
         child: Column(
           mainAxisSize: MainAxisSize.min,

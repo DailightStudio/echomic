@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:echomic/analytics.dart';
+import 'package:echomic/file_echo.dart';
 import 'package:echomic/home_screen.dart';
 import 'package:echomic/recordings_screen.dart';
 import 'package:flutter/material.dart';
@@ -632,6 +633,42 @@ void main() {
       } on FileSystemException {
         // Windows: the probe may still hold the file; the OS cleans temp.
       }
+    });
+
+    testWidgets('the empty list scrolls instead of overflowing',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 350);
+      tester.view.devicePixelRatio = 1;
+      tester.platformDispatcher.textScaleFactorTestValue = 2.0;
+      addTearDown(tester.view.reset);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      // With the file-echo button, the tallest the empty state gets.
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const echo = MethodChannel('com.dailightstudio.echomic/file_echo');
+      messenger.setMockMethodCallHandler(echo, (_) async => true);
+      addTearDown(() => messenger.setMockMethodCallHandler(echo, null));
+      // The player's own event channel has no host here, so only overflows
+      // are collected from what gets reported.
+      final overflows = <Object>[];
+      final report = FlutterError.onError;
+      FlutterError.onError = (d) {
+        if ('${d.exception}'.contains('overflowed')) overflows.add(d.exception);
+      };
+      addTearDown(() => FlutterError.onError = report);
+      await tester.pumpWidget(const MaterialApp(
+          home: RecordingsScreen(
+              echoPresets: [FileEchoPreset('노래방', 120, 0.35, 0.25)])));
+      final button = find.text('파일에 에코 넣기');
+      for (var i = 0; i < 40 && button.evaluate().isEmpty; i++) {
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)));
+        await tester.pump();
+      }
+      await tester.ensureVisible(button);
+      await tester.pump();
+      FlutterError.onError = report;
+      expect(overflows, isEmpty);
+      expect(button.hitTestable(), findsOneWidget);
     });
 
     testWidgets('shows the length and a one-tap share', (tester) async {
