@@ -216,6 +216,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     StopInterstitial.preload();
     RewardedUnlock.preload();
     Premium.active.addListener(_onPremiumChanged);
+    RewardedUnlock.available.addListener(_onAdOffer);
     _loadPrefs();
     FileEcho.instance.supported.then((v) {
       if (mounted && v) setState(() => _fileEchoSupported = true);
@@ -414,6 +415,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // when a trial ends keeps playing until the next preset change.
   void _onPremiumChanged() {
     if (!mounted) return;
+    if (Premium.entitled) _dropReoffer();
     // Stopped: the premium sound goes with the entitlement. Running: it plays
     // on until stop. In between ([_busy]) the engine may already have been
     // given the sound the screen would drop here, so [_toggle] settles it.
@@ -475,10 +477,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
   }
 
+  void _onAdOffer() {
+    if (!RewardedUnlock.available.value) _dropReoffer();
+  }
+
   // The ad offer of [_sessionEnded].
   VoidCallback? _takeBackReoffer;
 
-  // Takes the offer back, on screen or waiting: a session starts.
+  // Takes the offer back, on screen or waiting: a session starts, the user has
+  // the features, or there is no ad to watch.
   void _dropReoffer() {
     _takeBackReoffer?.call();
     _takeBackReoffer = null;
@@ -585,6 +592,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     Premium.active.removeListener(_onPremiumChanged);
+    RewardedUnlock.available.removeListener(_onAdOffer);
     _cancelLatencySample();
     _eventSub?.cancel();
     _mr.dispose();

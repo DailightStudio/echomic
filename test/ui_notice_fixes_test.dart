@@ -1056,6 +1056,45 @@ void main() {
     expect((await seen(tester, [_reoffer])).single, 0);
   });
 
+  for (final entitled in [false, true]) {
+    testWidgets(
+        'a re-offer on screen is taken back when '
+        '${entitled ? 'the user gets the features' : 'its ad is gone'}',
+        (tester) async {
+      RewardedUnlock.available.value = true;
+      await pumpHome(tester);
+      await sessionWithReoffer(tester);
+      await tapStop(tester);
+      expect(find.text(_reoffer), findsOneWidget);
+      if (entitled) {
+        await Premium.grantTrial(Premium.trialLength);
+      } else {
+        RewardedUnlock.available.value = false;
+      }
+      await moved(tester);
+      expect((await seen(tester, [_reoffer])).single, 0);
+      Premium.reset(); // its expiry timer
+    });
+  }
+
+  testWidgets('a waiting re-offer whose ad went is offered at a later end',
+      (tester) async {
+    RewardedUnlock.available.value = true;
+    await pumpHome(tester);
+    await sessionWithReoffer(tester);
+    await loseTake(tester);
+    await moved(tester);
+    await tapStop(tester);
+    RewardedUnlock.available.value = false;
+    await moved(tester);
+    RewardedUnlock.available.value = true;
+    expect((await seen(tester, [_reoffer])).single, 0, reason: 'taken back');
+    await tapStart(tester);
+    await tapStop(tester);
+    expect((await seen(tester, [_reoffer])).single, about(8),
+        reason: 'never shown');
+  });
+
   test('only the notice helper shows a snack bar', () {
     final callers = [
       for (final f in Directory('lib').listSync(recursive: true))
