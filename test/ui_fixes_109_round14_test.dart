@@ -307,7 +307,16 @@ void main() {
 
   Offset stopAt(WidgetTester tester) => tester.getCenter(startStop());
 
-  bool rowShown() => find.byKey(notice).evaluate().isNotEmpty;
+  /// The notice is in the tree, wherever the page has taken it.
+  bool rowThere() => find.byKey(notice).evaluate().isNotEmpty;
+
+  /// A notice the singer can see: one scrolled off the screen is not shown.
+  bool rowShown(WidgetTester tester) {
+    if (!rowThere()) return false;
+    final at = tester.getRect(find.byKey(notice));
+    final a = area(tester);
+    return at.top >= a.top - 0.01 && at.bottom <= a.bottom + 0.01;
+  }
 
   /// Every [step] dp of the page, from its bottom to its top: [each] is
   /// called with the row as it settles at that offset.
@@ -342,10 +351,10 @@ void main() {
           var rows = 0, flips = 0;
           bool? last;
           await everyPixel(tester, 1, (at) async {
-            final was = (rowShown(), captions(tester));
+            final was = (rowThere(), captions(tester));
             for (var i = 0; i < 3; i++) {
               await tester.pump(const Duration(milliseconds: 50));
-              expect((rowShown(), captions(tester)), was,
+              expect((rowThere(), captions(tester)), was,
                   reason: 'flips at offset $at');
             }
             if (was.$1) rows++;
@@ -376,14 +385,14 @@ void main() {
         await start(tester);
         await saveTake(tester, reason: kMrFreeCapReason);
         await shown(tester);
-        expect(rowShown(), isTrue);
+        expect(rowShown(tester), isTrue);
         final record = recordAt(tester), stopB = stopAt(tester);
 
         // The tap on Record: the card goes with the row.
         await emit(tester, {'type': 'record', 'recording': true});
         await shown(tester);
         expect(find.byKey(card), findsNothing);
-        expect(rowShown(), isFalse);
+        expect(rowShown(tester), isFalse);
         expect(recordAt(tester), record, reason: 'Record moved under the tap');
         expect(stopAt(tester), stopB);
 
@@ -396,7 +405,7 @@ void main() {
           'durationMs': 83000
         });
         await shown(tester);
-        expect(rowShown(), isTrue);
+        expect(rowShown(tester), isTrue);
         expect(recordAt(tester), record);
         expect(stopAt(tester), stopB);
 
@@ -406,7 +415,7 @@ void main() {
         expect(recordAt(tester), record);
         await saveTake(tester);
         await shown(tester);
-        expect(rowShown(), isFalse);
+        expect(rowShown(tester), isFalse);
         expect(recordAt(tester), record);
         expect(stopAt(tester), stopB);
 
@@ -429,13 +438,13 @@ void main() {
       await shown(tester);
       await stop(tester);
       await shown(tester);
-      expect(rowShown(), isTrue, reason: 'the card is still cut, idle');
+      expect(rowShown(tester), isTrue, reason: 'the card is still cut, idle');
       await start(tester);
       await shown(tester);
       final record = recordAt(tester);
       await emit(tester, {'type': 'record', 'recording': true});
       await shown(tester);
-      expect(rowShown(), isFalse);
+      expect(rowShown(tester), isFalse);
       expect(recordAt(tester), record);
     });
   });
@@ -460,14 +469,14 @@ void main() {
           await saveTake(tester, reason: kMrFreeCapReason);
           await shown(tester);
           // Cut at the bottom of the page, the row is there from the start.
-          expect(rowShown(), isTrue, reason: when);
+          expect(rowShown(tester), isTrue, reason: when);
           // The deck is on the page: it goes with it, and with nothing else.
           final record = recordAt(tester), stopB = stopAt(tester);
           var before = true;
           await everyPixel(tester, 3, (at) async {
             Offset unscrolled(Offset o) => o.translate(0, -at);
             final here = '$when at $at';
-            final now = rowShown();
+            final now = rowThere();
             final deck = inDeck(find.byKey(notice)).evaluate().isNotEmpty;
             if (now != before) comes++;
             before = now;
@@ -481,9 +490,22 @@ void main() {
                   reason: here);
               expect(onPage(tester, line(kMrFreeCapMessage)), isFalse,
                   reason: '$here: the notice, and the line is whole');
-            } else {
+            }
+            // Live at every offset: the mic row says it, which is where it is
+            // read once the line and the notice are both off the screen.
+            final said = find.descendant(
+                of: find.byKey(_pill), matching: find.text(kMrFreeCapShort));
+            expect(said, findsOneWidget, reason: here);
+            expect(tester.getRect(said).top, greaterThanOrEqualTo(0),
+                reason: here);
+            if (!now) {
               expect(onPage(tester, line(kMrFreeCapMessage)), isTrue,
                   reason: '$here: no row, and the line is cut');
+            }
+            // A notice off the screen is one over captions scrolled away: the
+            // row is never somewhere it cannot be seen.
+            if (now && !rowShown(tester)) {
+              expect(deck, isTrue, reason: here);
             }
             expect(caught(tester), isEmpty, reason: here);
           });

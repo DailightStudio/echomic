@@ -345,7 +345,13 @@ void main() {
     final pill = tester.getRect(find.byKey(_pill));
     expect(bar.bottom, lessThanOrEqualTo(disc.top), reason: when);
     expect(bar.top, greaterThanOrEqualTo(pill.bottom), reason: when);
-    expect(find.byKey(_pill).hitTestable(), findsOneWidget, reason: when);
+    // Its own words: a shorter line has a gap at its middle.
+    expect(
+        find
+            .descendant(of: find.byKey(_pill), matching: find.text('마이크 사용 중'))
+            .hitTestable(),
+        findsOneWidget,
+        reason: when);
     expect(find.byKey(notice).hitTestable(), findsOneWidget, reason: when);
     expect(
         deckIcon(Icons.fiber_manual_record, Icons.check_rounded).hitTestable(),
@@ -543,7 +549,14 @@ void main() {
                 expectSaid(tester, says, at) ? inNotice++ : onCard++;
                 expect(buttons(tester), idle, reason: at);
                 expectDiscVisible(tester, at);
-                expect(find.byKey(_pill).hitTestable(), findsOneWidget,
+                // Its own words: a shorter line has a gap at its middle.
+                expect(
+                    find
+                        .descendant(
+                            of: find.byKey(_pill),
+                            matching: find.text('마이크 사용 중'))
+                        .hitTestable(),
+                    findsOneWidget,
                     reason: at);
               }
 

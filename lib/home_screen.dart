@@ -1351,7 +1351,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 maxScaleFactor: kPinnedTextScaleMax,
                 child: Padding(
                   padding: _MicLivePill.rowPadding,
-                  child: _MicLivePill(recording: _recording),
+                  child: _MicLivePill(
+                      recording: _recording, cut: _saved?.shortWhy),
                 ),
               ),
             // Everything above the ad slot. Laid out after the slot, so its height is
@@ -3739,9 +3740,15 @@ class _RouteProbe extends StatelessWidget {
 }
 
 class _MicLivePill extends StatefulWidget {
-  const _MicLivePill({required this.recording});
+  const _MicLivePill({required this.recording, this.cut});
 
   final bool recording;
+
+  /// Why the take on the card was cut. Said here, on the one row that is on
+  /// screen for the whole session, for a page scrolled away from both the card
+  /// and its notice ([_CutNotice]). Not in the semantics label: the reason is
+  /// announced once ([_HomeScreenState._announceCut]).
+  final String? cut;
 
   /// Around the pill in its row above the page.
   static const rowPadding = EdgeInsets.fromLTRB(20, 4, 20, 2);
@@ -3824,7 +3831,7 @@ class _MicLivePillState extends State<_MicLivePill>
                       fontWeight: FontWeight.w700)),
               const SizedBox(width: 8),
               Text(
-                rec ? '이 기기에만 저장됩니다' : '녹음 버튼을 누를 때만 저장됩니다',
+                rec ? '이 기기에만 저장됩니다' : widget.cut ?? '녹음 버튼을 누를 때만 저장됩니다',
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: Theme.of(context).colorScheme.onSurfaceVariant),
               ),

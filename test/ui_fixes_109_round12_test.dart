@@ -289,6 +289,47 @@ void main() {
   Rect disc(WidgetTester tester) =>
       Rect.fromCircle(center: tester.getCenter(startStop()), radius: 42);
 
+  /// Drawn where the singer can see it: whole in the box below the pill.
+  bool onScreen(WidgetTester tester, Finder what) {
+    final at = tester.getRect(what);
+    final a = area(tester);
+    return at.top >= a.top - 0.01 && at.bottom <= a.bottom + 0.01;
+  }
+
+  /// The mic row itself, the full width of the window.
+  Finder pillRow() =>
+      find.byWidgetPredicate((w) => w.runtimeType.toString() == '_MicLivePill');
+
+  /// What the mic row says besides '마이크 사용 중', whole on screen.
+  void expectPillSays(WidgetTester tester, String says, String when) {
+    final at =
+        find.descendant(of: find.byKey(_pill), matching: find.text(says));
+    expect(at, findsOneWidget, reason: when);
+    final words = tester.getRect(at);
+    final screen = Offset.zero & tester.view.physicalSize;
+    expect(screen.contains(words.topLeft), isTrue, reason: when);
+    expect(
+        screen.contains(words.bottomRight - const Offset(0.01, 0.01)), isTrue,
+        reason: when);
+    expect(
+        find.descendant(
+            of: find.byKey(_pill),
+            matching: find.textContaining(RegExp('^(마이크 사용 중|녹음 중)\$'))),
+        findsOneWidget,
+        reason: when);
+  }
+
+  /// The pill's own words: hit at its middle, which a shorter line has a gap
+  /// at, says nothing about them.
+  Finder pillName() =>
+      find.descendant(of: find.byKey(_pill), matching: find.text('마이크 사용 중'));
+
+  const shortOf = {
+    kMrFreeCapMessage: kMrFreeCapShort,
+    kLowSpaceMessage: '공간 부족, 여기까지 저장',
+    '오류로 중단됐어요': '오류로 중단됐어요',
+  };
+
   /// The phone's speaker with the echo over its limit: the note under the
   /// sliders makes the deck taller.
   Future<void> onSpeaker(WidgetTester tester) async {
@@ -314,7 +355,9 @@ void main() {
 
   /// Why the take was cut can be read, whatever the window: on its card where
   /// the line is whole in the box, else in the row above the page or over the
-  /// deck's captions, whole on screen. Returns whether a notice says it.
+  /// deck's captions, whole on screen; and during a session in the mic row,
+  /// which is where a user who scrolled away from the other two reads it.
+  /// Returns whether a notice on screen says it.
   bool expectReadable(WidgetTester tester, String says, String when) {
     expect(find.byType(SnackBar), findsNothing, reason: when);
     final a = area(tester);
@@ -328,6 +371,7 @@ void main() {
             .ceilToDouble();
     final live = find.byKey(_pill).evaluate().isNotEmpty;
     final room = a.height - (live ? 0 : row) - row >= 97;
+    if (live) expectPillSays(tester, shortOf[says]!, when);
     if (find.byKey(notice).evaluate().isEmpty) {
       // No notice for a cut line only with no room for a row and no captions
       // to draw it over.
@@ -338,6 +382,12 @@ void main() {
       return false;
     }
     expect(whole, isFalse, reason: when);
+    // Over the captions of a page scrolled away: nobody sees it, the mic row
+    // is what says it.
+    if (!onScreen(tester, find.byKey(notice))) {
+      expect(live, isTrue, reason: when);
+      return false;
+    }
     final inTheDeck = inDeck(find.byKey(notice)).evaluate().isNotEmpty;
     final bar = tester.getRect(find.byKey(notice));
     // Over the captions the words may be short, and then are labelled in full.
@@ -371,7 +421,7 @@ void main() {
           reason: when);
       expect(bar.bottom, tester.getRect(find.byKey(_page)).top, reason: when);
     }
-    expect(find.byKey(_pill).hitTestable(), findsOneWidget, reason: when);
+    expect(pillName().hitTestable(), findsOneWidget, reason: when);
     return true;
   }
 
@@ -415,6 +465,8 @@ void main() {
       (const Size(360, 720), 2.0),
       (const Size(360, 720), 3.1),
       (const Size(360, 480), 1.0),
+      (const Size(360, 350), 1.0),
+      (const Size(360, 400), 1.3),
     ]) {
       final name = '${size.width.round()}x${size.height.round()} at ${scale}x';
       testWidgets(name, (tester) async {
@@ -432,7 +484,9 @@ void main() {
           await shown(tester);
           expect(caught(tester), isEmpty, reason: '$name at $at');
           expectReadable(tester, kMrFreeCapMessage, '$name at $at');
-          if (find.byKey(notice).evaluate().isNotEmpty) {
+          // A notice over the captions is inside the deck by design.
+          if (find.byKey(notice).evaluate().isNotEmpty &&
+              inDeck(find.byKey(notice)).evaluate().isEmpty) {
             expectClear(tester, '$name at $at');
           }
           await saveTake(tester, reason: 'low_space');
@@ -461,6 +515,64 @@ void main() {
       expect(lineWhole(tester, kLowSpaceMessage), isTrue);
       expect(caught(tester), isEmpty);
     });
+  });
+
+  // ui_notice_fixes part 2 item 2: scrolled in a window that draws the notice
+  // over the captions, neither it nor the card's line was on screen, so a user
+  // could sing on believing it records. The mic row says it.
+  group('a cut take is said in the mic row', () {
+    const idle = '녹음 버튼을 누를 때만 저장됩니다';
+    for (final (size, scale) in [
+      (const Size(360, 350), 1.0),
+      (const Size(360, 400), 1.3),
+      (const Size(360, 325), 1.0),
+    ]) {
+      final name = '${size.width.round()}x${size.height.round()} at ${scale}x';
+      testWidgets(name, (tester) async {
+        window(tester, size, scale);
+        await pumpHome(tester);
+        await start(tester);
+        final row = tester.getRect(pillRow());
+        final page = position(tester, _page);
+        expect(page.maxScrollExtent, greaterThan(0), reason: name);
+        void says(String what) {
+          expectPillSays(tester, what, name);
+          expect(tester.getRect(pillRow()), row, reason: name);
+        }
+
+        Future<void> close() async {
+          tester
+              .widget<IconButton>(find.descendant(
+                  of: find.byKey(card),
+                  matching: find.ancestor(
+                      of: find.byIcon(Icons.close_rounded),
+                      matching: find.byType(IconButton))))
+              .onPressed!();
+          await shown(tester);
+          expect(find.byKey(card), findsNothing, reason: name);
+        }
+
+        says(idle);
+        page.jumpTo(page.maxScrollExtent);
+        await tester.pump();
+        await saveTake(tester, reason: kMrFreeCapReason);
+        await shown(tester);
+        says(kMrFreeCapShort);
+        await close();
+        says(idle);
+
+        await saveTake(tester, reason: 'low_space');
+        await shown(tester);
+        says('공간 부족, 여기까지 저장');
+        await emit(tester, {'type': 'record', 'recording': true});
+        await shown(tester);
+        says('이 기기에만 저장됩니다');
+        await saveTake(tester);
+        await shown(tester);
+        says(idle);
+        expect(caught(tester), isEmpty, reason: name);
+      });
+    }
   });
 
   // 2 and 5: the snackbar lay over the sliders, the speaker note, Stop and the
