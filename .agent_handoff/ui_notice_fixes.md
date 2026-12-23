@@ -40,3 +40,45 @@ One helper should own persistence, duration and queue policy, so a call site can
 
 ## Tests
 Each item gets a test that fails on 7141c64. Assert time visible and uncovered, not only presence in the tree.
+
+# Part 2: the cut notice over the captions (review of eed7974)
+
+Code: `_CutNoticeSlot`/`_RenderCutNoticeSlot` (`_check`), `_CutRow`, `_CutPlace`, `_CaptionFit`/`_RenderCaptionFit`, `_CutNotice`,
+`_onCutNotice` in lib/home_screen.dart. No sequence moved a button; that property must stay (640-step random walks, six windows).
+
+1. [Medium, new] A press aimed at a button lands on the notice that just appeared. The caption box starts 0-2 dp under the Stop disc and
+   the tune pad. Free-limit cut, then the same press 50 ms later: opens PremiumSheet at 360x350@1.3 (1 dp under the disc),
+   360x340@1.0 (2 dp), 360x360@1.0 (8 dp). After an error cut the same press scrolls Stop off screen with the session live.
+   The row has the same defect at both commits: 0-4 dp above the Stop disc at 360x371, 375, 333 @1.0 and 383, 414 @1.3.
+   Decided: the notice, in the row and over the captions alike, swallows a pointer that goes DOWN within 600 ms of the
+   notice appearing, changing its text, or changing its place. Judge by the down, not the up. Screen-reader activation is not a pointer
+   and is never blocked. One place for the rule, inside `_CutNotice` or its slot.
+2. [Medium, new] Scrolled in a window that uses the captions (harness heights 335-370@1.0, 341-413@1.3 and up; scroll of about 48 dp or more),
+   neither the notice nor the reason line is on screen, so a user may sing on believing it records. At eed7974^ the row was visible there.
+   Decided: when the caption box is not wholly in the viewport, use the row wherever `_room` holds, even if `rowFits` is false; back
+   to the captions when the box is wholly visible again. No button on screen may move by it. If the row would then cover a
+   button that is on screen, say so with numbers and stop instead of choosing something else.
+3. [Low, new] Placement is one frame late on resize: a stale row covers the top 24 dp of Stop for a frame at 334->335@1.0, 30 dp at
+   383->384@1.3. Decide row or captions in layout, where `rowFits` is known; only "is the line cut" may need the post-frame read.
+4. [Low, new] Two mutants survive the whole suite: painting the covered captions (they show through the notice), and a notice not fitted
+   to the caption box. Assert the notice rect inside the caption box, and that covered captions are not painted.
+5. [Low, partly old] Text over the captions is scaled to 0.78 at 360@1.0, 0.55-0.61 at 360@1.3, 0.46-0.51 at 320@1.3 (line 9.6-10.7 dp).
+   Decided: over the captions use a short wording when the full one would be drawn under 0.85 of its size (the card line and the
+   screen-reader label keep the full reason). Short wordings: Korean, same meaning, no new claims. Report the scale before and after at
+   280, 320 and 360 wide for 1.0, 1.3 and 2.0; if some window still ends under 0.7, report it.
+6. [Low, old] The ad slot. Its height is known only after ad init, consent and the size pick, so on every launch the buttons jump once
+   when it arrives (50 dp in the harness; larger on tall screens). After that the slot already stays, also on no-fill.
+   Decided: remember the last slot height per (width, tall) in prefs and reserve it from the first frame while ads are
+   enabled; forget it when consent says ads cannot be requested or no size is returned. A first launch may still jump.
+   No reserved slot for premium users. Do not touch the ad unit, request or retry logic.
+
+Tests that let 1 and 2 through and must be strengthened: round12 "a take cut while the page is scrolled" (add 360x350@1.0 and 360x400@1.3),
+round14 "scrolled, the row comes and goes" (`rowShown()` counts an off-screen notice), T6 in ui_caption_hold_test.dart (presses one
+point only: add the points of item 1). Also add a return from the recordings list to ui_caption_hold_test.dart.
+
+Left as it is: no notice at all in windows of 331 dp or less @1.0 and 340 or less @1.3 (limit of the spec, older).
+
+# Steps
+- Step 1: part 2, items 1-5 (one commit).
+- Step 2: part 1 (one commit). Also check that no snack bar covers Stop at 360x350@2.0; at eed7974 the lapse notice spanned y 99-302.
+- Step 3: part 2, item 6 (one commit).
