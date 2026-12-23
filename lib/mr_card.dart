@@ -50,23 +50,24 @@ class _MrCardState extends State<_MrCard> {
     if (!mounted) return;
     final messenger = ScaffoldMessenger.of(context);
     if (d.failed) {
-      messenger.showSnackBar(const SnackBar(content: Text('음악 목록을 불러오지 못했어요')));
+      showNotice(messenger, Notice.message, const Text('음악 목록을 불러오지 못했어요'));
       return;
     }
     if (!d.granted) {
-      messenger.showSnackBar(SnackBar(
-        content: Text(d.permanentlyDenied
+      showNotice(
+        messenger,
+        Notice.choice,
+        Text(d.permanentlyDenied
             ? '설정에서 음악 접근을 허용해 주세요'
             : '음악 접근을 허용해야 내 폰 노래를 고를 수 있어요'),
         action: d.permanentlyDenied
             ? const SnackBarAction(label: '설정 열기', onPressed: openAppSettings)
             : null,
-      ));
+      );
       return;
     }
     if (d.items.isEmpty) {
-      messenger
-          .showSnackBar(const SnackBar(content: Text('30초 이상인 노래가 폰에 없어요')));
+      showNotice(messenger, Notice.message, const Text('30초 이상인 노래가 폰에 없어요'));
       return;
     }
     final song = await showModalBottomSheet<DeviceSong>(
@@ -161,8 +162,7 @@ class _MrCardState extends State<_MrCard> {
     final max = dur > 0 ? dur.toDouble() : 1.0;
     final pos = (_drag ?? _c.positionMs.toDouble()).clamp(0.0, max);
     // No span (the peaks' length is nowhere near the track's): no waveform, the plain slider.
-    final span =
-        _c.peaks == null ? null : peaksSpan(dur, _c.peaksDurationMs);
+    final span = _c.peaks == null ? null : peaksSpan(dur, _c.peaksDurationMs);
     final peaks = span == null ? null : _c.peaks;
     final playing = _c.state == MrPlayState.playing;
     final broken = _c.state == MrPlayState.error;
@@ -286,8 +286,8 @@ class _MrCardState extends State<_MrCard> {
               for (final (time, style) in [
                 (
                   pos.round(),
-                  tt.bodySmall?.copyWith(
-                      color: _kLavender, fontWeight: FontWeight.w700)
+                  tt.bodySmall
+                      ?.copyWith(color: _kLavender, fontWeight: FontWeight.w700)
                 ),
                 (dur, tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
               ])

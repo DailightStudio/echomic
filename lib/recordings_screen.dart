@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 
 import 'analytics.dart';
 import 'file_echo.dart';
+import 'notice.dart';
 import 'recording_share.dart';
 import 'audio_engine.dart';
 import 'ui_colors.dart';
@@ -213,9 +214,7 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
   }
 
   void _snack(String msg) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(msg)));
+    showNotice(ScaffoldMessenger.of(context), Notice.message, Text(msg));
   }
 
   Future<void> _togglePlay(File f) async {
@@ -256,22 +255,21 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
     if (!mounted) return;
     WidgetsBinding.instance.addPostFrameCallback((_) => _revealNew());
     final done = path;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(
-        content: const Text('에코를 넣은 파일을 만들었어요'),
-        duration: const Duration(seconds: 8),
-        action: SnackBarAction(
-          label: '공유',
-          onPressed: () async {
-            try {
-              await shareRecording(done, 'file_echo');
-            } catch (_) {
-              if (mounted) _snack('공유할 수 없습니다.');
-            }
-          },
-        ),
-      ));
+    showNotice(
+      ScaffoldMessenger.of(context),
+      Notice.choice,
+      const Text('에코를 넣은 파일을 만들었어요'),
+      action: SnackBarAction(
+        label: '공유',
+        onPressed: () async {
+          try {
+            await shareRecording(done, 'file_echo');
+          } catch (_) {
+            if (mounted) _snack('공유할 수 없습니다.');
+          }
+        },
+      ),
+    );
   }
 
   // By file name: the plugin's path and the directory listing may spell the

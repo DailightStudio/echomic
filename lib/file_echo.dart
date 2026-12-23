@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import 'analytics.dart';
 import 'mr_import.dart';
+import 'notice.dart';
 import 'premium.dart';
 import 'premium_sheet.dart';
 import 'premium_widgets.dart';
@@ -255,9 +256,7 @@ Future<String?> addEchoToFile(
 }) async {
   final client = echo ?? FileEcho.instance;
   final messenger = ScaffoldMessenger.of(context);
-  void say(String m) => messenger
-    ..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(content: Text(m)));
+  void say(String m) => showNotice(messenger, Notice.message, Text(m));
 
   final picked = await (picker ?? MrImport.instance).pickUri();
   if (picked == null) return null;

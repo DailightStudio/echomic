@@ -99,7 +99,8 @@ void main() {
         expect(FileEchoLength(null, peaks(600001)).tooLong(600), isTrue);
       });
 
-      test('a partial decode only raises the metadata, and fills its share', () {
+      test('a partial decode only raises the metadata, and fills its share',
+          () {
         final l = FileEchoLength(200000, peaks(50000, complete: false));
         expect(l.ms, 200000);
         expect(l.span, closeTo(0.25, 1e-12));
@@ -108,7 +109,8 @@ void main() {
         expect(over.ms, 50000);
         expect(over.span, 1);
         // too little of the file to draw, or no length to set it against: no waveform
-        expect(FileEchoLength(600000, peaks(1000, complete: false)).span, isNull);
+        expect(
+            FileEchoLength(600000, peaks(1000, complete: false)).span, isNull);
         expect(FileEchoLength(600000, peaks(1000, complete: false)).ms, 600000);
         final unknown = FileEchoLength(null, peaks(50000, complete: false));
         expect(unknown.ms, isNull);
@@ -427,11 +429,21 @@ void main() {
       // Reloaded: the new file is listed under its source name.
       expect(find.text('Song (에코)'), findsOneWidget);
       expect(find.text('공유'), findsOneWidget);
+      // The notice has an action and still closes by itself, after 8 s.
+      final share = find.widgetWithText(SnackBarAction, '공유');
+      var shown = 0;
+      for (var i = 0; i < 20; i++) {
+        await t.pump(const Duration(seconds: 1));
+        if (share.hitTestable().evaluate().isNotEmpty) shown++;
+      }
+      expect(shown, lessThanOrEqualTo(8), reason: 'seconds still up, of 20');
+      expect(share, findsNothing);
     });
 
     // One length end to end: the sheet's rule and the GA bucket follow the decoded 66 s (the length the
     // native cut at maxSeconds works on), not the 58 s of the picker's metadata.
-    testWidgets('the decoded length, not the metadata, decides the cap and bucket',
+    testWidgets(
+        'the decoded length, not the metadata, decides the cap and bucket',
         (t) async {
       final logged = <String, Map<String, Object>>{};
       Analytics.logTap = (n, p) => logged[n] = p;
@@ -444,7 +456,8 @@ void main() {
           'complete': true,
         };
       });
-      addTearDown(() => messenger.setMockMethodCallHandler(_peaksChannel, null));
+      addTearDown(
+          () => messenger.setMockMethodCallHandler(_peaksChannel, null));
       await mount(t, durationMs: 58000);
       await t.tap(find.text('파일에 에코 넣기'));
       await settle(t);

@@ -20,6 +20,7 @@ import 'engagement.dart';
 import 'mr.dart';
 import 'mr_import.dart';
 import 'mr_player.dart';
+import 'notice.dart';
 import 'pitch.dart';
 import 'pitch_panel.dart';
 import 'pitch_score.dart';
@@ -224,7 +225,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
     _mr.onMessage = (m) {
       if (!mounted) return;
-      _showNotice(SnackBar(content: Text(m)));
+      showNotice(ScaffoldMessenger.of(context), Notice.message, Text(m));
     };
     _mrInit =
         _mr.init().catchError((Object e) => debugPrint('mr init failed: $e'));
@@ -432,23 +433,47 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // A lapse the user can see happen (not the one found at launch): save, and say what changed.
   void _onLapsed() {
     _savePrefs();
-    if (!mounted) return;
-    _showNotice(SnackBar(
-      content: const Text('체험이 끝나 기본 스타일로 돌아왔어요'),
-      duration: const Duration(seconds: 6),
-      persist: false, // with an action it would stay and hold back the queue
-      action: SnackBarAction(
-        label: '프리미엄',
-        onPressed: () => showPremiumSheet(context, feature: 'trial_end'),
-      ),
-    ));
+    _whenSeen(_sayLapsed);
   }
 
-  /// A notice that replaces the one on screen.
-  void _showNotice(SnackBar bar) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(bar);
+  void _sayLapsed() {
+    if (!mounted) return;
+    showNotice(
+      ScaffoldMessenger.of(context),
+      Notice.lapse,
+      const Text('체험이 끝나 기본 스타일로 돌아왔어요'),
+      patient: _lostHeld,
+      action: SnackBarAction(
+        label: '프리미엄',
+        onPressed: () => _openPremium('trial_end'),
+      ),
+    );
+  }
+
+  /// A notice's action, on whatever page is in front by then: from Home's own
+  /// context the sheet opens only while Home is the current route.
+  void _openPremium(String feature) {
+    if (mounted) {
+      showPremiumSheet(Navigator.of(context).context, feature: feature);
+    }
+  }
+
+  /// Completes once what a user stop put up (interstitial, score sheet) is
+  /// gone; null when nothing of it is pending.
+  Future<void>? _afterStop;
+
+  /// A take lost by that stop is among what waits: the stop's other notices
+  /// must not replace it.
+  bool _lostHeld = false;
+
+  /// Runs [say] now, or after [_afterStop]: a notice put up under the score
+  /// sheet spends its time where it cannot be seen.
+  void _whenSeen(VoidCallback say) {
+    final after = _afterStop;
+    if (after == null) return say();
+    after.then((_) {
+      if (mounted) say();
+    });
   }
 
   // The Premium sheet was closed mid-song without a trial: the session is over, offer the ad once more.
@@ -457,15 +482,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       return; // another session started: the offer waits for its end
     final again = takeTrialReoffer();
     if (!again || lapsed || !mounted) return;
-    _showNotice(SnackBar(
-      content: const Text('노래가 끝났어요. 광고를 보면 15분 동안 프리미엄을 써 볼 수 있어요'),
-      duration: const Duration(seconds: 8),
-      persist: false,
+    showNotice(
+      ScaffoldMessenger.of(context),
+      Notice.choice,
+      const Text('노래가 끝났어요. 광고를 보면 15분 동안 프리미엄을 써 볼 수 있어요'),
+      patient: _lostHeld,
       action: SnackBarAction(
         label: '광고 보고 15분',
-        onPressed: () => showPremiumSheet(context, feature: 'trial_reoffer'),
+        onPressed: () => _openPremium('trial_reoffer'),
       ),
-    ));
+    );
   }
 
   // iOS status-bar tap. The Scaffold sends the primary scroll view (the
@@ -795,11 +821,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   // The undo bar of the last reset. Any advanced control touched after the reset makes it stale: the undo
   // would overwrite the new value with the one from before the reset.
-  ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _resetUndoBar;
+  VoidCallback? _takeBackResetUndo;
 
   void _dropResetUndo() {
-    _resetUndoBar?.close();
-    _resetUndoBar = null;
+    _takeBackResetUndo?.call();
+    _takeBackResetUndo = null;
   }
 
   // Puts every advanced control back where a fresh install has it; the snackbar takes it back.
@@ -820,9 +846,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       freqShift: _kDefaultFreqShift,
       speakerAec: _kDefaultSpeakerAec,
     );
-    final messenger = ScaffoldMessenger.of(context)..hideCurrentSnackBar();
-    final bar = messenger.showSnackBar(SnackBar(
-      content: const Text('고급 설정을 기본값으로 되돌렸어요'),
+    _takeBackResetUndo = showNotice(
+      ScaffoldMessenger.of(context),
+      Notice.choice,
+      const Text('고급 설정을 기본값으로 되돌렸어요'),
+      patient: true, // a lost take or a failed Record is read first
       action: SnackBarAction(
         label: '실행 취소',
         onPressed: () => _setAdvanced(
@@ -834,11 +862,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           speakerAec: before.speakerAec,
         ),
       ),
-    ));
-    _resetUndoBar = bar;
-    bar.closed.whenComplete(() {
-      if (_resetUndoBar == bar) _resetUndoBar = null;
-    });
+    );
   }
 
   void _setAdvanced({
@@ -898,8 +922,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     } catch (e) {
       debugPrint('share failed: $e');
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('공유할 수 없습니다.')));
+        showNotice(ScaffoldMessenger.of(context), Notice.message,
+            const Text('공유할 수 없습니다.'));
       }
     }
   }
@@ -962,15 +986,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         return File(path);
       });
     }
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(
-        content: MediaQuery.withClampedTextScaling(
-          maxScaleFactor: kPinnedTextScaleMax,
-          child: Text(recordingLostMessage(reason)),
-        ),
-        duration: const Duration(seconds: 5),
-      ));
+    if (_afterStop != null) _lostHeld = true;
+    _whenSeen(() => showNotice(
+          ScaffoldMessenger.of(context),
+          Notice.lostTake,
+          MediaQuery.withClampedTextScaling(
+            maxScaleFactor: kPinnedTextScaleMax,
+            child: Text(recordingLostMessage(reason)),
+          ),
+        ));
   }
 
   /// Why a take was cut, read out once as its card comes, wherever the line
@@ -1062,12 +1086,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       } else {
         if (result == RecordStart.diskFull)
           Analytics.saveFail('record', 'no_space');
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(result == RecordStart.diskFull
+        showNotice(
+          ScaffoldMessenger.of(context),
+          Notice.recordFailed,
+          Text(result == RecordStart.diskFull
               ? '저장 공간이 부족하여 녹음을 시작할 수 없습니다.'
               : '녹음을 시작하지 못했습니다. 다시 시도해 주세요.'),
-          duration: const Duration(seconds: 3),
-        ));
+        );
       }
     } catch (e) {
       debugPrint('recording toggle failed: $e');
@@ -1171,7 +1196,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     bool engineStarted = false;
     try {
       if (_running) {
-        await _engine.stop();
+        // Before the engine stops: the take it cuts can be reported meanwhile.
+        final stopped = Completer<void>();
+        _afterStop = stopped.future;
+        _lostHeld = false;
+        void release() {
+          if (identical(_afterStop, stopped.future)) _afterStop = null;
+          stopped.complete();
+        }
+
+        try {
+          await _engine.stop();
+        } catch (_) {
+          release();
+          rethrow;
+        }
         _cancelLatencySample();
         WakelockPlus.disable();
         // The MR's bleed into the mic can steer the detector: no score then.
@@ -1188,7 +1227,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           // A trial that ended while singing: the premium sound ends too.
           lapsed = _fallBackIfLapsed();
         });
-        if (lapsed) _onLapsed();
+        if (lapsed) _savePrefs();
         final session = _session;
         _session = null;
         final played = session?.elapsed(sessionClock());
@@ -1199,11 +1238,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           session?.speakerAec ?? false,
           freqShift: _freqShiftEnabled,
         );
+        void over() {
+          release();
+          // Queued here, after what came in during the stop and the sheet: a
+          // take lost by then is said first, and these wait for it.
+          stopped.future.then((_) {
+            if (lapsed) _sayLapsed();
+            _sessionEnded(lapsed: lapsed);
+            _lostHeld = false;
+          });
+        }
+
         if (played != null) {
-          _afterUserStop(played, pitchScore)
-              .whenComplete(() => _sessionEnded(lapsed: lapsed));
+          _afterUserStop(played, pitchScore).whenComplete(over);
         } else {
-          _sessionEnded(lapsed: lapsed);
+          over();
         }
       } else {
         final PermissionStatus mic = await Permission.microphone.request();
@@ -1216,12 +1265,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             _hint = '마이크 권한을 허용해야 시작할 수 있습니다.';
           });
           if (mic.isPermanentlyDenied && mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('설정에서 마이크 권한을 허용해 주세요'),
-                action:
-                    SnackBarAction(label: '설정 열기', onPressed: openAppSettings),
-              ),
+            showNotice(
+              ScaffoldMessenger.of(context),
+              Notice.choice,
+              const Text('설정에서 마이크 권한을 허용해 주세요'),
+              action: const SnackBarAction(
+                  label: '설정 열기', onPressed: openAppSettings),
             );
           }
           return;

@@ -6,6 +6,7 @@ import 'ads.dart';
 import 'analytics.dart';
 import 'audio_engine.dart';
 import 'mr.dart';
+import 'notice.dart';
 import 'premium.dart';
 import 'purchases.dart';
 import 'ui_colors.dart';
@@ -62,9 +63,7 @@ Future<void> showPremiumSheet(
     _trialReoffer = true;
   }
   if (message == null || !context.mounted) return;
-  ScaffoldMessenger.of(context)
-    ..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(content: Text(message)));
+  showNotice(ScaffoldMessenger.of(context), Notice.message, Text(message));
 }
 
 /// The ad would play over the live mic, so it waits for the session to end.

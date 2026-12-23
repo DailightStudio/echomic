@@ -1193,8 +1193,10 @@ void main() {
     });
   }
 
-  /// X1: a lost-take notice queued behind the Stop tap's own lapse notice.
-  testWidgets('X1 a lost notice queued behind the lapse notice still shows',
+  /// X1: a lost-take notice behind the Stop tap's own lapse notice. The lost
+  /// take clears the queue: the lapse notice still waiting in it is dropped
+  /// (`.agent_handoff/ui_notice_fixes.md` part 1, item 3).
+  testWidgets('X1 a lost notice behind the lapse notice shows at once',
       (tester) async {
     SharedPreferences.setMockInitialValues(
         {'guideShown': true, 'echoTone': 0.5});
@@ -1228,7 +1230,7 @@ void main() {
       lapseSeen |= find.text(lapse).evaluate().isNotEmpty;
       lostSeen |= lost.evaluate().isNotEmpty;
     }
-    expect(lapseSeen, isTrue);
+    expect(lapseSeen, isFalse, reason: 'queued: dropped by the lost take');
     expect(lostSeen, isTrue, reason: 'the lost-take notice never showed');
     caught(tester);
   });
