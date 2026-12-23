@@ -436,6 +436,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _showNotice(SnackBar(
       content: const Text('체험이 끝나 기본 스타일로 돌아왔어요'),
       duration: const Duration(seconds: 6),
+      persist: false, // with an action it would stay and hold back the queue
       action: SnackBarAction(
         label: '프리미엄',
         onPressed: () => showPremiumSheet(context, feature: 'trial_end'),
@@ -459,6 +460,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _showNotice(SnackBar(
       content: const Text('노래가 끝났어요. 광고를 보면 15분 동안 프리미엄을 써 볼 수 있어요'),
       duration: const Duration(seconds: 8),
+      persist: false,
       action: SnackBarAction(
         label: '광고 보고 15분',
         onPressed: () => showPremiumSheet(context, feature: 'trial_reoffer'),

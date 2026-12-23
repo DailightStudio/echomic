@@ -328,8 +328,7 @@ void main() {
     expect(find.byKey(card), findsNothing);
   }
 
-  /// The lost bar replaced by the Stop tap's own lapse notice: owed, waiting
-  /// on the (persistent: it has an action) lapse notice.
+  /// The lost bar replaced by the Stop tap's own lapse notice.
   Future<DateTime Function()> lapseWait(WidgetTester tester) async {
     final t0 = DateTime(2026, 12, 21, 12);
     var clock = t0;
@@ -447,28 +446,19 @@ void main() {
   // waits for the notice's own span (6 s): the captions are back long before
   // the user swipes, and stay so on a resume.
   //
-  // The span, not the end of the tap's window (600 ms): round 20 found that a
-  // settle there broke the round-18 tests that watch 600-1000 ms after a tap.
-  // They encode the invariant (the buttons do not move on account of a tap,
-  // the notice that the tap's own lapse put up included), not an incidental
-  // time, so the first non-tap moment of a debt on such a notice is when its
-  // meant time on screen is up. Every sweep is at max move 0.
-  testWidgets('B2 a persistent notice is waited for by its span, not by swipe',
+  // The lapse notice used to persist (it has an action) and needed a swipe.
+  testWidgets('B2 the lapse notice goes by itself, the captions untouched',
       (tester) async {
     SharedPreferences.setMockInitialValues(
         {'guideShown': true, 'echoTone': 0.5});
     await lapseWait(tester); // 2.4 s after the tap
     expect(find.text(lapse), findsOneWidget);
     expect(captions(tester), reference(1.0, 350), reason: 'no hold');
-    await tester.pump(const Duration(seconds: 5)); // past its 6 s
+    await tester.pump(); // entered: its 6 s run from here
+    await tester.pump(const Duration(seconds: 6));
     await shown(tester);
-    expect(find.text(lapse), findsOneWidget, reason: 'still up: not swiped');
-    expect(captions(tester), reference(1.0, 350),
-        reason: 'held for a notice that never times out');
-    for (var i = 0; i < 120; i++) {
-      await settle(tester);
-      await tester.pump(const Duration(seconds: 1));
-    }
+    expect(find.text(lapse), findsNothing, reason: 'timed out, not swiped');
+    expect(captions(tester), reference(1.0, 350));
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
@@ -477,12 +467,8 @@ void main() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await shown(tester);
-    expect(find.text(lapse), findsOneWidget, reason: 'never swiped');
     expect(captions(tester), reference(1.0, 350));
-    // Drain what is pending (the notice's own timers, the trial's).
-    tester
-        .state<ScaffoldMessengerState>(find.byType(ScaffoldMessenger))
-        .hideCurrentSnackBar(reason: SnackBarClosedReason.swipe);
+    // Drain what is pending (the trial's timers).
     await tester.pump(const Duration(seconds: 12));
     caught(tester);
     Premium.reset();

@@ -674,4 +674,119 @@ void main() {
     await tester.pump(const Duration(seconds: 12));
     expect(caught(tester), isEmpty);
   });
+
+  const reoffer = '노래가 끝났어요. 광고를 보면 15분 동안 프리미엄을 써 볼 수 있어요';
+
+  /// Runs the entrance of a notice just shown; its time on screen starts here.
+  Future<void> noticeIn(WidgetTester tester) async {
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+  }
+
+  /// A trial that ends while stopped: the lapse notice.
+  Future<void> lapseNotice(WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(
+        {'guideShown': true, 'echoTone': 0.5});
+    var clock = DateTime(2026, 12, 21, 12);
+    Premium.now = () => clock;
+    addTearDown(() => Premium.now = DateTime.now);
+    await Premium.grantTrial(Premium.trialLength);
+    await pumpHome(tester);
+    clock = clock.add(const Duration(minutes: 16));
+    Premium.refresh();
+    await tester.pump();
+    await noticeIn(tester);
+  }
+
+  /// The Premium sheet closed mid-song, then the song's end: the re-offer.
+  Future<void> reofferNotice(WidgetTester tester) async {
+    RewardedUnlock.available.value = true;
+    await pumpHome(tester);
+    // Through the button: the sheet arms the offer only while the engine runs.
+    await tester.tap(startStop());
+    await tester.pump();
+    await settle(tester);
+    await tester.pump(const Duration(milliseconds: 800));
+    await tester.tap(find.byTooltip('프리미엄'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.tap(find.byTooltip('닫기'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.tap(startStop());
+    await tester.pump();
+    await settle(tester);
+    await noticeIn(tester);
+  }
+
+  // The two notices with a paid action. A SnackBar with an action persists
+  // unless told not to, which left their durations dead.
+  for (final (name, show, text, action, seconds) in [
+    ('lapse', lapseNotice, lapse, '프리미엄', 6),
+    ('re-offer', reofferNotice, reoffer, '광고 보고 15분', 8),
+  ]) {
+    testWidgets('T8 the $name notice closes by itself after ${seconds}s',
+        (tester) async {
+      await show(tester);
+      expect(find.text(text), findsOneWidget);
+      await tester.pump(Duration(seconds: seconds - 1));
+      expect(find.text(text), findsOneWidget, reason: 'closed early');
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.text(text), findsNothing);
+    });
+
+    testWidgets('T8 the $name action works before the notice closes',
+        (tester) async {
+      await show(tester);
+      await tester.pump(Duration(seconds: seconds - 1));
+      expect(find.byType(PremiumSheet), findsNothing);
+      await tester.tap(find.widgetWithText(SnackBarAction, action));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byType(PremiumSheet), findsOneWidget);
+      await tester
+          .pump(const Duration(seconds: 12)); // the sheet's price lookup
+    });
+  }
+
+  /// X1: a lost-take notice queued behind the Stop tap's own lapse notice.
+  testWidgets('X1 a lost notice queued behind the lapse notice still shows',
+      (tester) async {
+    SharedPreferences.setMockInitialValues(
+        {'guideShown': true, 'echoTone': 0.5});
+    final t0 = DateTime(2026, 12, 21, 12);
+    var clock = t0;
+    Premium.now = () => clock;
+    addTearDown(() => Premium.now = DateTime.now);
+    await Premium.grantTrial(Premium.trialLength);
+    window(tester, const Size(360, 350), 1.0);
+    await pumpHome(tester);
+    await cutThenRecording(tester);
+    await tester.tap(recordIcon()); // stop take 1
+    await tester.pump();
+    await emit(tester, blipEnd('/tmp/c.wav', 300));
+    await shown(tester);
+    await tester.pump(const Duration(milliseconds: 700));
+    await tester.tap(recordIcon()); // take 2
+    await settle(tester);
+    await emit(tester, {'type': 'record', 'recording': true});
+    await tester.pump(const Duration(milliseconds: 800));
+    final lost = find.text(recordingLostMessage('error'));
+    expect(lost, findsOneWidget, reason: 'take 1 notice still up');
+    clock = t0.add(const Duration(minutes: 16));
+    await tester.tap(startStop()); // Stop while recording: the lapse notice
+    await settle(tester);
+    await tester.pump(const Duration(milliseconds: 50));
+    await emit(tester, blipEnd('/tmp/d.wav', 300)); // take 2 is lost too
+    var lapseSeen = false, lostSeen = false;
+    for (var i = 0; i < 30; i++) {
+      await tester.pump(const Duration(seconds: 1));
+      lapseSeen |= find.text(lapse).evaluate().isNotEmpty;
+      lostSeen |= lost.evaluate().isNotEmpty;
+    }
+    expect(lapseSeen, isTrue);
+    expect(lostSeen, isTrue, reason: 'the lost-take notice never showed');
+    caught(tester);
+  });
 }
