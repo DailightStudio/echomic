@@ -8,8 +8,8 @@ The review of 7be2a43 (fixes 13) says ship: no undetected wrong part under the c
 - Every seek past the cap is placed at `cap-24` and decodes from there: a target of cap + 50,000 decodes about 21 min 47 s of audio first.
 
 Decided:
-- **a. Raise `MAX_SAMPLES` to 2^21.** Arrays grow with the file (12 bytes a sample), so only long files pay: 24 MiB steady and 32 MiB live at the last growth for a full index. At 26 ms a frame that is 15.2 h, and a 200 MB import at
-  32 kbps is 14.6 h, so ordinary MP3 cannot fill it. The reviewer measured 2^20 (scan 0.55 to 0.7 ms, worst resume about 0.5 s, desktop JVM); measure 2^21 the same way. If growing the arrays runs out of memory, the index is
+- **a. Raise `MAX_SAMPLES` to 2^21.** Arrays grow with the file (12 bytes a sample), so only long files pay: 24 MiB steady and 32 MiB live at the last growth for a full index. At 26 ms a frame (44.1 kHz) that is 15.2 h, and a 200 MiB import at
+  32 kbps is 14.6 h, under it. At 48 kHz (24 ms) that file has about 2,184,533 frames, over 2^21 (the cap is 14.0 h), and 20 ms packets reach the cap at 11.7 h: ordinary files can fill it, and b applies there. The reviewer measured 2^20 (scan 0.55 to 0.7 ms, worst resume about 0.5 s, desktop JVM); measure 2^21 the same way. If growing the arrays runs out of memory, the index is
   treated as full where it stands, not a crash. If the growth or the scan cost turns out clearly worse than twice the 2^20 figures, stop at 2^20 and say so.
 - **b. A full index gives no place** (option (c) of the fixes 13 handoff): once full, a seek by decoding goes from 0 or stays on the decoder's own extractor when that one read in order and lies before the target. Wrong audio is
   impossible there; the price is waiting, only in files over the cap. If a place can be proven safe when full (for instance the compare covers the whole way to the target), keep it only with a test that proves it.
@@ -78,3 +78,33 @@ condition (same behaviour, but the arrays are copied on every sample past the ca
   after `advance`, which the JVM tests cannot reach.
 - A first read that passes the cap without a seek leaves no witness, so every later seek by decoding goes from 0 or stays forward.
 - Not verified: a device (times, memory, OOM on ART), `PcmDecoder` itself, and the items left for the device check.
+
+## Review of 3a156bd (12-23): ship. Follow-up, small fixes only
+
+Files: `SampleIndex.kt` and `SampleIndexFixes14Test.kt` (android/ only), one `fix:` commit with `Root cause:`.
+
+1. `resume()` (`SampleIndex.kt:1381`): with a full index it opens the probe before `place()` answers `NOT_KNOWN` (open count 2 to 3 for nothing). Return `NOT_KNOWN` first when `ix.full`. Test with a witness present: open count unchanged.
+2. Growth (`SampleIndex.kt:317-325`): `hashes` is replaced before `times` is allocated, so up to 4 MB stays held after a failed growth. Allocate both into locals, then assign both. Test: after either allocation fails, both arrays keep the old length.
+3. One short memory shortage leaves the index full for the whole song (`cap = size` is never raised). Raise it back to the maximum when a read from 0 starts again (`atStart()`), so growth is tried once more per read from 0, never per sample. Check that `full` turning false again keeps every invariant of fixes 13 and 14 (a full index gives no place; a placed decoder never outlives that). If it does not hold cheaply, leave the behaviour, document it at the line, and say so.
+4. Docs, decision 1a above: "ordinary MP3 cannot fill it" is false for 48 kHz: 200 MiB at 32 kbps has about 2,184,533 frames of 24 ms, over 2^21. Correct the sentence (20 ms packets reach the cap at 11.7 h).
+
+Accepted, not to change:
+- A placed decoder that crosses the cap in mid-playback goes silent while it reads from 0 (right position, once). An import is at most 200 MiB, so only files of about 14 h or more get there.
+- Search time in hours-long files of identical frames (desktop JVM worst 0.7 s at 3 h, 2.3 s at 2^20). A time limit would fall back to decoding from 0, which takes longer. Phone time to be measured in the device check.
+
+Results of the follow-up:
+
+All four done. Tests: three new ones in `SampleIndexFixes14Test.kt`.
+
+1. `Checkpoints.resume()` returns `NOT_KNOWN` when `ix.full`, after `takeWitness` (which still reads on past a full index).
+2. `grow()` allocates both into locals, then assigns. A `grownHashes` hook (like `grownTimes`) lets the test fail either allocation.
+3. Raised: `atStart()` puts `cap` back to the constructor's value. `atEnd()` called `atStart()`, so the common part is now `inOrder()`: reading on with the witness is not a read from 0 and does not try again. Why the invariants hold:
+   - The only caller of `atStart()` is `Checkpoints.seekTo(0)`, after the decoder's extractor was moved to 0, so no decoder is on a place when `full` turns false. A placed one is astray at its first sample at the cap, as before.
+   - A failed growth returns before the witness advances, so the witness stays on the sample after the index's last, and the next growth that works compares and advances in step.
+   - The index content does not change while full, so anchors and copies stay as true as they were.
+   - A real cap (`size == MAX_SAMPLES`) is not affected.
+4. The sentence under 1a is corrected, and the `MAX_SAMPLES` comment names 48 kHz.
+
+Red before (only the `grownHashes` parameter added): all three new tests (a probe was opened; `hashes` had grown; one try for two reads). With `atEnd()` calling `atStart()` again, the shortage test fails.
+
+`./gradlew :app:testDebugUnitTest`: 283 tests, 0 failures. Not verified: a device (OOM on ART). The shortage is injected into `SampleIndex` only; `Checkpoints` does not pass the hooks on.

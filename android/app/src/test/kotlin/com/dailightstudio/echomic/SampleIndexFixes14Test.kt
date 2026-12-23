@@ -152,6 +152,82 @@ class SampleIndexFixes14Test {
         assertTrue(index.full)
     }
 
+    @Test fun aFullIndexWithAWitnessOpensNoProbe() {
+        val src = source(file(3000), cap = 1000, pct = 50)
+        src.keepCheckpoints()
+        src.playTo(600)
+        src.seekTo(0)  // the witness stays, and the decoder gets the second extractor
+        src.playTo(1200)
+        assertEquals(2, src.all.size)
+        assertEquals(SampleIndex.NOT_KNOWN, src.resumeAt(frame(500), -1))
+        assertEquals("no extractor opened for nothing", 2, src.all.size)
+        src.done()
+    }
+
+    private fun SampleIndex.room(array: String): Int {
+        val field = SampleIndex::class.java.getDeclaredField(array).apply { isAccessible = true }
+        return java.lang.reflect.Array.getLength(field.get(this)!!)
+    }
+
+    @Test fun aGrowthThatFailsLeavesBothArraysAsTheyWere() {
+        for (failing in listOf("hashes", "times")) {
+            fun fails(array: String, n: Int) {
+                if (array == failing && n > 2048) throw OutOfMemoryError()
+            }
+            val index = SampleIndex(
+                grownHashes = { a, n -> fails("hashes", n); a.copyOf(n) },
+                grownTimes = { a, n -> fails("times", n); a.copyOf(n) },
+            )
+            for (i in 0 until 5000) index.fed(i, us(i))
+            assertEquals("$failing failed: hashes", 2048, index.room("hashes"))
+            assertEquals("$failing failed: times", 2048, index.room("times"))
+        }
+    }
+
+    /** The witness stays on the sample after the index's last through the shortage and after it. */
+    @Test fun aShortageOfMemoryIsTriedOnceMoreByEachReadFromTheStart() {
+        var short = true
+        var tries = 0
+        val index = SampleIndex(grownTimes = { a, n ->
+            if (n > 2048) {
+                tries++
+                if (short) throw OutOfMemoryError()
+            }
+            a.copyOf(n)
+        })
+        var at = 2048
+        val witness = object : SampleCursor {
+            override fun seekTo(us: Long) = Unit
+            override fun timeUs() = us(at)
+            override fun hash() = at
+            override fun advance() {
+                at++
+            }
+        }
+        fun readFromStart() {
+            index.atStart()
+            for (i in 0 until 5000) index.fed(i, us(i))
+        }
+        for (i in 0 until 2048) index.fed(i, us(i))
+        index.witness = witness
+
+        readFromStart()
+        readFromStart()
+        assertEquals("once a read, not once a sample", 2, tries)
+        assertTrue(index.full)
+        assertEquals(2048, at)
+
+        index.atEnd()  // reading on from the end of the index is not a read from the start
+        index.fed(2048, us(2048))
+        assertEquals(2, tries)
+
+        short = false
+        readFromStart()
+        assertFalse(index.full)
+        assertEquals(5000, index.size)
+        assertEquals("the witness is at the index end", 5000, at)
+    }
+
     /**
      * A read from 0 that differs from the index drops the witness (the file is not what it was). The next hold leaves
      * another, and keeps the dropped one as the probe: nothing is left open that nothing refers to ([done]).

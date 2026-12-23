@@ -102,14 +102,18 @@ internal interface SampleCursor {
  *
  * Belongs to one open decoder (so to the loaded source). [cap] bounds the memory: 12 bytes a sample. Past it
  * nothing is followed, so nothing could say that a place is wrong: a [full] index gives none, and a decoder on a
- * place that gets there is [astray]. Only [takeWitness] is left, which is a read from the start. [lead]:
+ * place that gets there is [astray]. Only [takeWitness] is left, which is a read from the start. A shortage of
+ * memory lowers the cap to where the index stands until the next read from 0 ([atStart]). [lead]:
  * samples of the file the decoder had fed before the index was there; they are not in it.
  */
 internal class SampleIndex(
-    private var cap: Int = MAX_SAMPLES,
+    cap: Int = MAX_SAMPLES,
     private val lead: Int = 0,
     private val grownTimes: (LongArray, Int) -> LongArray = LongArray::copyOf,  // for a test to run out of memory
+    private val grownHashes: (IntArray, Int) -> IntArray = IntArray::copyOf,  // the same
 ) {
+    private val maxCap = cap
+    private var cap = cap  // under [maxCap]: there was no memory to grow (see [grow])
     private var hashes = IntArray(0)
     private var times = LongArray(0)
     var size = 0
@@ -192,6 +196,14 @@ internal class SampleIndex(
 
     /** The extractor was put back on the first sample. */
     fun atStart() {
+        // Memory may be there now: growth is tried once more by this read, not by every sample. No decoder is on a
+        // place here (it reads from 0), so none that a full index could not give outlives the index being full.
+        cap = maxCap
+        inOrder()
+    }
+
+    /** The extractor is where it got in order from the start: what it reads is the file's. */
+    private fun inOrder() {
         next = 0
         wait = lead
         offsetUs = 0
@@ -204,7 +216,7 @@ internal class SampleIndex(
 
     /** The decoder's extractor is on the sample after the index's last, having read there in order ([readToEnd]). */
     fun atEnd() {
-        atStart()
+        inOrder()
         next = size
         wait = 0
     }
@@ -317,8 +329,10 @@ internal class SampleIndex(
     private fun grow() {
         val n = minOf(cap, maxOf(1024, size * 2))
         try {
-            hashes = hashes.copyOf(n)
-            times = grownTimes(times, n)
+            val h = grownHashes(hashes, n)
+            val t = grownTimes(times, n)  // both or neither: nothing half grown stays held
+            hashes = h
+            times = t
         } catch (e: OutOfMemoryError) {
             cap = size
         }
@@ -1193,7 +1207,7 @@ internal class SampleIndex(
         /** An anchor's upper bound where the seek may be on what was not read. */
         private const val INF = Int.MAX_VALUE
 
-        /** 2^21 samples: 15 h of MP3 at 44.1 kHz, 24 MB (32 MB while it grows the last time). */
+        /** 2^21 samples: 15 h of MP3 at 44.1 kHz, 14 h at 48 kHz, 24 MB (32 MB while it grows the last time). */
         const val MAX_SAMPLES = 1 shl 21
 
         /** Samples in a row that have to match. */
@@ -1377,6 +1391,7 @@ internal class Checkpoints(
             }
             releaseFailed(ix)  // the witness itself may have failed
         }
+        if (ix.full) return SampleIndex.NOT_KNOWN  // no place to give: no probe is opened for it
         // Only where an extractor failed or could not be opened; the caller reads in order, which needs no witness.
         if (ix.witness == null && !ix.readToEnd) return SampleIndex.NOT_KNOWN
         val p = probe ?: try {
