@@ -320,10 +320,10 @@ void main() {
     }
   }
 
-  // L1: the lost bar is hidden by a snackbar that no take tap caused (the
-  // trial running out while idle, after the Stop tap's window ended): the
-  // hold goes with it.
-  testWidgets('L1 lost bar hidden by a non-tap lapse gives the hold back',
+  // L1: a snackbar that no take tap caused (the trial running out while idle,
+  // after the Stop tap's window ended) waits behind the lost bar: the hold
+  // goes when the bars have.
+  testWidgets('L1 lost bar kept by a non-tap lapse, the hold goes after',
       (tester) async {
     final t0 = DateTime(2026, 12, 21, 12);
     var clock = t0;
@@ -347,7 +347,8 @@ void main() {
     Premium.refresh(); // the trial runs out: no tap
     await settle(tester);
     await tester.pump(const Duration(milliseconds: 400));
-    expect(find.text(recordingLostMessage('error')), findsNothing);
+    // The lost bar is unread: the lapse notice waits behind it.
+    expect(find.text(recordingLostMessage('error')), findsOneWidget);
     for (var i = 0; i < 30; i++) {
       await settle(tester);
       await tester.pump(const Duration(seconds: 1));

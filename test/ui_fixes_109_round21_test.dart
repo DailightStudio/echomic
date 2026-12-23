@@ -328,7 +328,7 @@ void main() {
     expect(find.byKey(card), findsNothing);
   }
 
-  /// The lost bar replaced by the Stop tap's own lapse notice.
+  /// The lost bar, then the Stop tap's own lapse notice behind it.
   Future<DateTime Function()> lapseWait(WidgetTester tester) async {
     final t0 = DateTime(2026, 12, 21, 12);
     var clock = t0;
@@ -345,7 +345,12 @@ void main() {
     await tester.tap(startStop());
     await settle(tester);
     await tester.pump(const Duration(milliseconds: 400));
-    expect(find.text(recordingLostMessage('error')), findsNothing);
+    expect(find.text(recordingLostMessage('error')), findsOneWidget);
+    expect(find.text('체험이 끝나 기본 스타일로 돌아왔어요'), findsNothing);
+    for (var i = 0; i < 80; i++) { // the lost bar closes
+      if (find.text('체험이 끝나 기본 스타일로 돌아왔어요').evaluate().isNotEmpty) break;
+      await tester.pump(const Duration(milliseconds: 100));
+    }
     expect(find.text('체험이 끝나 기본 스타일로 돌아왔어요'), findsOneWidget);
     await tester.pump(const Duration(seconds: 2));
     return () => clock;
@@ -372,7 +377,12 @@ void main() {
     importSink!.success({'type': 'import_error', 'code': 'too_large'});
     await settle(tester);
     await tester.pump(const Duration(milliseconds: 400));
-    expect(find.text(recordingLostMessage('error')), findsNothing);
+    // The lost bar is unread: the share-in's notice waits behind it.
+    expect(find.text(recordingLostMessage('error')), findsOneWidget);
+    expect(find.text(tooLarge), findsNothing);
+    for (var i = 0; i < 80 && find.text(tooLarge).evaluate().isEmpty; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
     expect(find.text(tooLarge), findsOneWidget);
     expect(captions(tester), reference(1.0, 350), reason: 'no hold');
   }

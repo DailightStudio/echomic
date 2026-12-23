@@ -315,8 +315,8 @@ void main() {
     expect(find.byKey(card), findsNothing);
   }
 
-  // A1: a non-tap lapse (trial timer) hides the lost bar INSIDE a Stop tap's
-  // window: filtered, not owed -> the hold leaks.
+  // A1: a non-tap lapse (trial timer) inside a Stop tap's window waits behind
+  // the lost bar: the hold goes when the bars have.
   testWidgets('A1 non-tap lapse inside a Stop window', (tester) async {
     final t0 = DateTime(2026, 12, 21, 12);
     var clock = t0;
@@ -340,16 +340,19 @@ void main() {
     Premium.refresh(); // the trial runs out by its timer: no tap
     await settle(tester);
     await tester.pump(const Duration(milliseconds: 400));
-    expect(find.text(recordingLostMessage('error')), findsNothing);
+    // The lost bar is unread: the lapse notice waits behind it.
+    expect(find.text(recordingLostMessage('error')), findsOneWidget);
     for (var i = 0; i < 30; i++) {
       await settle(tester);
       await tester.pump(const Duration(seconds: 1));
     }
     await shown(tester);
     // ignore: avoid_print
-    print('A1 captions=${captions(tester)} snack=${find.descendant(of: find.byType(SnackBar), matching: find.byType(Text)).evaluate().map((e) => (e.widget as Text).data).toList()}');
+    print(
+        'A1 captions=${captions(tester)} snack=${find.descendant(of: find.byType(SnackBar), matching: find.byType(Text)).evaluate().map((e) => (e.widget as Text).data).toList()}');
     // The user swipes the lapse notice away: nothing is left on screen.
-    tester.state<ScaffoldMessengerState>(find.byType(ScaffoldMessenger))
+    tester
+        .state<ScaffoldMessengerState>(find.byType(ScaffoldMessenger))
         .hideCurrentSnackBar(reason: SnackBarClosedReason.swipe);
     for (var i = 0; i < 20; i++) {
       await settle(tester);
@@ -357,7 +360,8 @@ void main() {
     }
     await shown(tester);
     // ignore: avoid_print
-    print('A1b captions=${captions(tester)} snack=${find.byType(SnackBar).evaluate().length}');
+    print(
+        'A1b captions=${captions(tester)} snack=${find.byType(SnackBar).evaluate().length}');
     expect(captions(tester), reference(1.0, 350),
         reason: 'hold leaked: nothing on screen explains it');
     caught(tester);
@@ -399,7 +403,8 @@ void main() {
   // A3: owed (lost bar timed out under a Record stop's pending flag), then
   // the Record stop's own late end (blip, inside the 4 s bound) arrives:
   // the owed release is settled at that end -> buttons move at the tap's end.
-  testWidgets('A3 owed release settled at a tap-owned late end', (tester) async {
+  testWidgets('A3 owed release settled at a tap-owned late end',
+      (tester) async {
     window(tester, const Size(360, 350), 1.0);
     await pumpHome(tester);
     await holdAndRecording(tester);
@@ -459,9 +464,10 @@ void main() {
     caught(tester);
   });
 
-  // A5: the Stop tap's own lapse notice replaces the lost bar (filtered as the
-  // tap's). The lapse notice is then swiped away: nothing left on screen.
-  testWidgets('A5 tap-owned lapse replaces lost bar, then swiped', (tester) async {
+  // A5: the Stop tap's own lapse notice waits behind the lost bar. The lapse
+  // notice is then swiped away: nothing left on screen.
+  testWidgets('A5 tap-owned lapse waits for the lost bar, then swiped',
+      (tester) async {
     final t0 = DateTime(2026, 12, 21, 12);
     var clock = t0;
     Premium.now = () => clock;
@@ -479,10 +485,17 @@ void main() {
     await tester.tap(startStop()); // the Stop tap finds the lapse
     await settle(tester);
     await tester.pump(const Duration(milliseconds: 400));
-    expect(find.text(recordingLostMessage('error')), findsNothing);
+    // The lost bar is unread: the Stop tap's lapse notice waits behind it.
+    expect(find.text(recordingLostMessage('error')), findsOneWidget);
+    expect(find.text('체험이 끝나 기본 스타일로 돌아왔어요'), findsNothing);
+    for (var i = 0; i < 80; i++) { // the lost bar closes
+      if (find.text('체험이 끝나 기본 스타일로 돌아왔어요').evaluate().isNotEmpty) break;
+      await tester.pump(const Duration(milliseconds: 100));
+    }
     expect(find.text('체험이 끝나 기본 스타일로 돌아왔어요'), findsOneWidget);
     await tester.pump(const Duration(seconds: 2));
-    tester.state<ScaffoldMessengerState>(find.byType(ScaffoldMessenger))
+    tester
+        .state<ScaffoldMessengerState>(find.byType(ScaffoldMessenger))
         .hideCurrentSnackBar(reason: SnackBarClosedReason.swipe);
     for (var i = 0; i < 20; i++) {
       await settle(tester);
@@ -490,7 +503,8 @@ void main() {
     }
     await shown(tester);
     // ignore: avoid_print
-    print('A5 captions=${captions(tester)} snack=${find.byType(SnackBar).evaluate().length}');
+    print(
+        'A5 captions=${captions(tester)} snack=${find.byType(SnackBar).evaluate().length}');
     expect(captions(tester), reference(1.0, 350),
         reason: 'hold leaked: nothing on screen explains it');
     caught(tester);

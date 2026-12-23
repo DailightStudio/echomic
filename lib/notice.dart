@@ -8,8 +8,8 @@ enum Notice {
   /// Something to act on: undo, a permission, a share, the ad offer.
   choice(Duration(seconds: 8)),
 
-  /// The trial ended.
-  lapse(Duration(seconds: 6)),
+  /// The trial ended. Said once, so an urgent one only puts it off.
+  lapse(Duration(seconds: 6), kept: true),
 
   /// A take is gone, and nothing else reports it.
   lostTake(Duration(seconds: 5), urgent: true),
@@ -17,30 +17,41 @@ enum Notice {
   /// Record was pressed and nothing is recording.
   recordFailed(Duration(seconds: 3), urgent: true);
 
-  const Notice(this.duration, {this.urgent = false});
+  const Notice(this.duration, {this.urgent = false, this.kept = false});
 
   final Duration duration;
   final bool urgent;
+  final bool kept;
 }
 
 class _Queue {
   /// The bar last handed to the messenger, until it closes.
   SnackBar? up;
-  bool urgent = false; // [up] is
+  late Notice notice; // [up]'s
 
-  /// A patient bar held back until the urgent one in [up] has closed.
-  SnackBar? waiting;
+  /// A lesser bar held back until the urgent one in [up] has closed.
+  (Notice, SnackBar)? waiting;
 
-  void show(ScaffoldMessengerState messenger, SnackBar bar, bool isUrgent) {
+  /// A [Notice.kept] bar that an urgent one pushed off: it comes before
+  /// [waiting], and a later bar in [waiting] does not take its place.
+  (Notice, SnackBar)? keptBack;
+
+  void show(ScaffoldMessengerState messenger, Notice of, SnackBar bar) {
     up = bar;
-    urgent = isUrgent;
+    notice = of;
     messenger.clearSnackBars();
     messenger.showSnackBar(bar).closed.then((_) {
       if (!identical(up, bar)) return; // replaced, not closed by itself
       up = null;
-      final next = waiting;
-      waiting = null;
-      if (next != null && messenger.mounted) show(messenger, next, false);
+      final next = keptBack ?? waiting;
+      if (keptBack != null) {
+        keptBack = null; // [waiting] follows when this one has closed
+      } else {
+        waiting = null;
+      }
+      if (next != null && messenger.mounted) {
+        show(messenger, next.$1, next.$2);
+      }
     });
   }
 }
@@ -53,9 +64,11 @@ final _queues = Expando<_Queue>();
 ///
 /// * every bar closes by itself after [Notice.duration];
 /// * a new one replaces the one on screen and whatever is queued;
-/// * a [patient] one does not replace an urgent one still unread: it waits for
-///   that one, and for the urgent ones after it, to close (the latest patient
-///   one, if several come).
+/// * but one that is not [Notice.urgent] never replaces an urgent one still
+///   unread: it waits for that one, and for the urgent ones after it, to close
+///   (the latest of them, if several come);
+/// * a [Notice.kept] one that an urgent one replaces waits for it in the same
+///   way, and comes before the others that wait.
 ///
 /// Returns a call that takes this notice back, wherever it is by then.
 VoidCallback showNotice(
@@ -63,7 +76,6 @@ VoidCallback showNotice(
   Notice notice,
   Widget content, {
   SnackBarAction? action,
-  bool patient = false,
 }) {
   final queue = _queues[messenger] ??= _Queue();
   final bar = SnackBar(
@@ -72,14 +84,24 @@ VoidCallback showNotice(
     persist: false,
     action: action,
   );
-  if (patient && queue.up != null && queue.urgent) {
-    queue.waiting = bar;
+  final up = queue.up;
+  if (up != null && queue.notice.urgent && !notice.urgent) {
+    if (notice.kept) {
+      queue.keptBack = (notice, bar);
+    } else {
+      queue.waiting = (notice, bar);
+    }
   } else {
+    if (up != null && notice.urgent && queue.notice.kept) {
+      queue.keptBack = (queue.notice, up);
+    }
     if (!notice.urgent) queue.waiting = null; // replaced with the rest
-    queue.show(messenger, bar, notice.urgent);
+    queue.show(messenger, notice, bar);
   }
   return () {
-    if (identical(queue.waiting, bar)) {
+    if (identical(queue.keptBack?.$2, bar)) {
+      queue.keptBack = null;
+    } else if (identical(queue.waiting?.$2, bar)) {
       queue.waiting = null;
     } else if (identical(queue.up, bar)) {
       // Not `close()`: the bar before it may still be leaving.

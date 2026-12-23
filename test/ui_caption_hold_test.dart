@@ -375,7 +375,7 @@ void main() {
     expect(find.byKey(card), findsNothing);
   }
 
-  /// The lost bar of a Record stop replaced by the Stop tap's own lapse notice.
+  /// The Stop tap's own lapse notice, up after the lost bar of a Record stop.
   Future<DateTime Function()> lapseWait(WidgetTester tester) async {
     final t0 = DateTime(2026, 12, 21, 12);
     var clock = t0;
@@ -392,6 +392,9 @@ void main() {
     await tester.tap(startStop());
     await settle(tester);
     await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text(lapse), findsNothing, reason: 'behind the lost take');
+    await tester.pump(const Duration(seconds: 5)); // the lost bar closes
+    await shown(tester);
     expect(find.text(lapse), findsOneWidget);
     await tester.pump(const Duration(seconds: 2));
     return () => clock;
@@ -1194,8 +1197,8 @@ void main() {
   }
 
   /// X1: a lost-take notice behind the Stop tap's own lapse notice. The lost
-  /// take clears the queue: the lapse notice still waiting in it is dropped
-  /// (`.agent_handoff/ui_notice_fixes.md` part 1, item 3).
+  /// take comes first; the lapse notice waits for it
+  /// (`.agent_handoff/ui_notice_fixes.md` step 3, item 3).
   testWidgets('X1 a lost notice behind the lapse notice shows at once',
       (tester) async {
     SharedPreferences.setMockInitialValues(
@@ -1230,7 +1233,7 @@ void main() {
       lapseSeen |= find.text(lapse).evaluate().isNotEmpty;
       lostSeen |= lost.evaluate().isNotEmpty;
     }
-    expect(lapseSeen, isFalse, reason: 'queued: dropped by the lost take');
+    expect(lapseSeen, isTrue, reason: 'it waits behind the lost take');
     expect(lostSeen, isTrue, reason: 'the lost-take notice never showed');
     caught(tester);
   });

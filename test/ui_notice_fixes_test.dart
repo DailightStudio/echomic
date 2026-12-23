@@ -5,6 +5,7 @@ import 'package:echomic/ads.dart';
 import 'package:echomic/home_screen.dart';
 import 'package:echomic/main.dart';
 import 'package:echomic/mr.dart';
+import 'package:echomic/notice.dart';
 import 'package:echomic/premium.dart';
 import 'package:echomic/premium_sheet.dart';
 import 'package:flutter/material.dart';
@@ -111,7 +112,17 @@ void main() {
         _importEvents, MockStreamHandler.inline(onListen: (args, events) {}));
     // The recordings page makes a player of its own.
     for (final channel in [_player, _players]) {
-      messenger.setMockMethodCallHandler(channel, (call) async => null);
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        // Each player has an event channel of its own: unanswered, its error
+        // lands in whichever test is running by then.
+        if (channel == _player && call.method == 'create') {
+          final id = (call.arguments as Map)['playerId'];
+          messenger.setMockStreamHandler(
+              EventChannel('xyz.luan/audioplayers/events/$id'),
+              MockStreamHandler.inline(onListen: (args, events) {}));
+        }
+        return null;
+      });
     }
     messenger.setMockStreamHandler(
         _playerEvents, MockStreamHandler.inline(onListen: (args, events) {}));
@@ -488,6 +499,99 @@ void main() {
     await tapStop(tester);
     expect(find.text(_reoffer), findsOneWidget);
     await actionOpensSheet(tester, '광고 보고 15분');
+  });
+
+  // The rank lives in the helper: these hold for every call site.
+  Future<ScaffoldMessengerState> bare(WidgetTester tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+    return tester.state(find.byType(ScaffoldMessenger));
+  }
+
+  for (final urgent in [Notice.lostTake, Notice.recordFailed]) {
+    for (final other in [Notice.message, Notice.choice, Notice.lapse]) {
+      testWidgets('a ${other.name} waits behind an unread ${urgent.name}',
+          (tester) async {
+        final messenger = await bare(tester);
+        showNotice(messenger, urgent, const Text('urgent notice'));
+        await moved(tester);
+        showNotice(messenger, other, const Text('other notice'));
+        final s = await seen(tester, ['urgent notice', 'other notice']);
+        // Half a second of the first went by before the other came.
+        expect(s[0], about(urgent.duration.inSeconds));
+        expect(s[1], about(other.duration.inSeconds));
+      });
+    }
+
+    testWidgets('a lapse on screen comes back after a ${urgent.name}',
+        (tester) async {
+      final messenger = await bare(tester);
+      showNotice(messenger, Notice.lapse, const Text('other notice'));
+      await moved(tester);
+      showNotice(messenger, urgent, const Text('urgent notice'));
+      await moved(tester); // the lapse has left
+      final s = await seen(tester, ['urgent notice', 'other notice']);
+      expect(s[0], about(urgent.duration.inSeconds));
+      expect(s[1], about(Notice.lapse.duration.inSeconds));
+    });
+  }
+
+  testWidgets('a lapse waiting behind a lost take survives a later message',
+      (tester) async {
+    final messenger = await bare(tester);
+    showNotice(messenger, Notice.lapse, const Text('lapse notice'));
+    await moved(tester);
+    showNotice(messenger, Notice.lostTake, const Text('urgent notice'));
+    await moved(tester);
+    showNotice(messenger, Notice.message, const Text('later notice'));
+    final s = await seen(tester, ['urgent notice', 'lapse notice', 'later notice']);
+    expect(s[0], about(Notice.lostTake.duration.inSeconds));
+    expect(s[1], about(Notice.lapse.duration.inSeconds));
+    expect(s[2], about(Notice.message.duration.inSeconds));
+  });
+
+  testWidgets('a lapse waiting behind a lost take can be taken back',
+      (tester) async {
+    final messenger = await bare(tester);
+    final back =
+        showNotice(messenger, Notice.lapse, const Text('lapse notice'));
+    await moved(tester);
+    showNotice(messenger, Notice.lostTake, const Text('urgent notice'));
+    await moved(tester);
+    showNotice(messenger, Notice.message, const Text('later notice'));
+    back();
+    final s = await seen(tester, ['urgent notice', 'lapse notice', 'later notice']);
+    expect(s[0], about(Notice.lostTake.duration.inSeconds));
+    expect(s[1], 0);
+    expect(s[2], about(Notice.message.duration.inSeconds));
+  });
+
+  testWidgets('a take lost just after the lapse notice is said before it',
+      (tester) async {
+    await trial();
+    await pumpHome(tester);
+    await tapStart(tester);
+    end();
+    await tapStop(tester);
+    expect(find.text(_lapse), findsOneWidget);
+    await loseTake(tester);
+    await moved(tester);
+    final first = await seen(tester, [_lost, _lapse], seconds: 3);
+    final rest = await seen(tester, [_lost, _lapse]);
+    expect(first[0], greaterThan(2), reason: 'the lost take comes first');
+    expect(first[0] + rest[0], about(5));
+    expect(rest[1], about(6));
+  });
+
+  testWidgets('a permission bar does not replace an unread lost take',
+      (tester) async {
+    await pumpHome(tester);
+    await loseTake(tester);
+    await moved(tester);
+    micStatus = 4;
+    await tapStart(tester);
+    final s = await seen(tester, [_lost, _mic]);
+    expect(s[0], greaterThan(3));
+    expect(s[1], about(8));
   });
 
   test('only the notice helper shows a snack bar', () {

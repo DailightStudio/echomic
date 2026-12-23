@@ -442,7 +442,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       ScaffoldMessenger.of(context),
       Notice.lapse,
       const Text('체험이 끝나 기본 스타일로 돌아왔어요'),
-      patient: _lostHeld,
       action: SnackBarAction(
         label: '프리미엄',
         onPressed: () => _openPremium('trial_end'),
@@ -461,10 +460,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   /// Completes once what a user stop put up (interstitial, score sheet) is
   /// gone; null when nothing of it is pending.
   Future<void>? _afterStop;
-
-  /// A take lost by that stop is among what waits: the stop's other notices
-  /// must not replace it.
-  bool _lostHeld = false;
 
   /// Runs [say] now, or after [_afterStop]: a notice put up under the score
   /// sheet spends its time where it cannot be seen.
@@ -486,7 +481,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       ScaffoldMessenger.of(context),
       Notice.choice,
       const Text('노래가 끝났어요. 광고를 보면 15분 동안 프리미엄을 써 볼 수 있어요'),
-      patient: _lostHeld,
       action: SnackBarAction(
         label: '광고 보고 15분',
         onPressed: () => _openPremium('trial_reoffer'),
@@ -850,7 +844,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       ScaffoldMessenger.of(context),
       Notice.choice,
       const Text('고급 설정을 기본값으로 되돌렸어요'),
-      patient: true, // a lost take or a failed Record is read first
       action: SnackBarAction(
         label: '실행 취소',
         onPressed: () => _setAdvanced(
@@ -986,7 +979,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         return File(path);
       });
     }
-    if (_afterStop != null) _lostHeld = true;
     _whenSeen(() => showNotice(
           ScaffoldMessenger.of(context),
           Notice.lostTake,
@@ -1199,7 +1191,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         // Before the engine stops: the take it cuts can be reported meanwhile.
         final stopped = Completer<void>();
         _afterStop = stopped.future;
-        _lostHeld = false;
         void release() {
           if (identical(_afterStop, stopped.future)) _afterStop = null;
           stopped.complete();
@@ -1241,11 +1232,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         void over() {
           release();
           // Queued here, after what came in during the stop and the sheet: a
-          // take lost by then is said first, and these wait for it.
+          // take lost by then is up already, and these wait for it.
           stopped.future.then((_) {
             if (lapsed) _sayLapsed();
             _sessionEnded(lapsed: lapsed);
-            _lostHeld = false;
           });
         }
 
