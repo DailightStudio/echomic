@@ -360,7 +360,7 @@ class SampleIndexPropertyTest {
      * index is read to its end searches and places with the probe, and the extractor that stood at the end of the index
      * stays there as the witness; the probe becomes the decoder's. Without it, the decoder's extractor is placed.
      * A target past the witness is read on with it ([SampleIndex.takeWitness]). [seekFirst]: a seek was made before
-     * the length of the file was known, and [Checkpoints.holdWitness] left the witness before the first resume.
+     * the length of the file was known, and [Checkpoints.seekTo] left the witness before the first resume.
      */
     private fun runShape(seed: Int, longCopy: Boolean = false, witness: Boolean = false, seekFirst: Boolean = false) {
         val rnd = Random(seed.toLong())
@@ -846,7 +846,7 @@ class SampleIndexPropertyTest {
     /** The sweep of [searchAgainstABruteForceOracle] with the extractor left at the index end as the witness: nothing is unsound, with the same ceilings. */
     @Test fun searchWithAWitnessAgainstABruteForceOracle() = oracleSweep(witness = true)
 
-    /** And where the witness is one that [Checkpoints.holdWitness] left: a seek before the length was known. */
+    /** And where the witness is one that [Checkpoints.seekTo] left: a seek before the length was known. */
     @Test fun searchAfterAnEarlySeekAgainstABruteForceOracle() = oracleSweep(witness = true, seekFirst = true)
 
     private fun oracleSweep(witness: Boolean, seekFirst: Boolean = false) {

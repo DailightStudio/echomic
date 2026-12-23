@@ -403,11 +403,7 @@ class MrTransport(
         val byDecoding = seeksByDecoding()
         skipLeft = 0
         try {
-            if (!byDecoding) {
-                // Until the length is known, this may turn out to be a file that is seeked by decoding.
-                if (!endKnown && claimedMs > 0) src.keepWitness()
-                src.seekTo(target * 1000)
-            }
+            if (!byDecoding) src.seekTo(target * 1000)
         } catch (e: Exception) {
             fail()
             return

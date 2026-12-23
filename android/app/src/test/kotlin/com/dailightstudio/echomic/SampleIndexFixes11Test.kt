@@ -53,8 +53,7 @@ class SampleIndexFixes11Test {
         }
 
         fun fromStart() {
-            main.seekTo(0)
-            cp.seeked(0)
+            cp.seekTo(0)
             while (main.at < n) {
                 cp.fed(bytesOf(file[main.at]), 4, main.timeUs())
                 main.at++

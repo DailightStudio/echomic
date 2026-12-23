@@ -62,7 +62,8 @@ class SampleIndexFixes12Test {
     /**
      * The file as [PcmDecoder] has it. [map]: the sample a seek lands on; it is given the time asked for. The audio
      * of a frame says what the file holds there (the first sample with those bytes, and the place in it), so a
-     * landing on a copy that sounds the same is the same. [hold] false: a seek leaves no witness (the code before).
+     * landing on a copy that sounds the same is the same. [second] false: there is no second extractor to be had, so no
+     * seek leaves a witness and no resume finds a place (what the code before did for an index too short to search).
      */
     private class Source(
         val file: IntArray,
@@ -70,7 +71,7 @@ class SampleIndexFixes12Test {
         val garbage: (Long) -> Boolean,
         claimedUs: Long,
         lead: Int = 0,
-        val hold: Boolean = true,
+        second: Boolean = true,
     ) : PcmSource {
         override val sampleRate = 44100
         override val channels = 2
@@ -84,7 +85,7 @@ class SampleIndexFixes12Test {
         @Volatile var placed = 0    // the sample the last resume put the decoder on
         @Volatile var framesRead = 0L
         @Volatile var failRead = false
-        @Volatile var openFails = false
+        @Volatile var openFails = !second
         @Volatile var openEmpty = false
         @Volatile var openBroken = false
 
@@ -134,7 +135,8 @@ class SampleIndexFixes12Test {
                 if (junk) junk = false else au++
             }
             override fun release() {
-                if (open.remove(this)) releases++
+                releases++  // every call: each extractor is to be released once
+                open.remove(this)
             }
         }
 
@@ -162,22 +164,24 @@ class SampleIndexFixes12Test {
             pos += n
             framesRead += n
             while (cursor.au.toLong() * AU < pos && cursor.au < file.size) feed()
+            check()
             return n
         }
 
+        /** After every operation: three extractors at most, none open that nothing refers to. */
+        private fun check() {
+            if (open.size > 3) used += "${open.size} extractors open"
+            for (ex in unreferenced(checkpoints, open)) used += "extractor ${all.indexOf(ex)} is open and nothing refers to it"
+        }
+
         override fun seekTo(us: Long) {
-            cursor.seekTo(us)
-            checkpoints.seeked(us)
+            checkpoints.seekTo(us)
+            cursor = main
             pos = minOf(total, cursor.au * AU)
+            check()
         }
 
         override fun keepCheckpoints() = checkpoints.keep()
-
-        override fun keepWitness() {
-            if (!hold) return
-            checkpoints.holdWitness()
-            cursor = main
-        }
 
         override val hasCheckpoints: Boolean get() = checkpoints.hasCheckpoints
         override val astray: Boolean get() = checkpoints.astray
@@ -185,6 +189,7 @@ class SampleIndexFixes12Test {
         override fun resumeAt(frame: Long, from: Long): Long {
             val at = checkpoints.resume(frame, sampleRate, from)
             cursor = main
+            check()
             if (at == SampleIndex.NOT_KNOWN) return -1
             if (at < 0) {
                 seekTo(0)
@@ -280,9 +285,9 @@ class SampleIndexFixes12Test {
     }
 
     // A file whose container says half its length, every sample different: the seek map is linear.
-    private fun plain(n: Int = 4000, lead: Int = 0, hold: Boolean = true): Source {
+    private fun plain(n: Int = 4000, lead: Int = 0, second: Boolean = true): Source {
         val claimedUs = n * AU * 1_000_000L / rate / 2
-        return Source(IntArray(n) { it * -1640531527 }, { us -> us * n / claimedUs }, { false }, claimedUs, lead, hold)
+        return Source(IntArray(n) { it * -1640531527 }, { us -> us * n / claimedUs }, { false }, claimedUs, lead, second)
     }
 
     /** Loaded, played [samples] from the start, then one seek before the length is known. */
@@ -308,9 +313,9 @@ class SampleIndexFixes12Test {
     )
 
     /** The frames asked and the values the ring got first. */
-    private fun play(seed: Int, hold: Boolean): List<Pair<Long, Long>> {
+    private fun play(seed: Int, second: Boolean): List<Pair<Long, Long>> {
         val s = SampleIndexPropertyTest().shapeOf(seed, Random(seed.toLong()))
-        val src = Source(s.file, s.map, s.garbage, s.claimedUs, s.lead, hold)
+        val src = Source(s.file, s.map, s.garbage, s.claimedUs, s.lead, second)
         val p = Player(src)
         p.load()
         p.playTo(s.read.toLong() * AU)
@@ -329,16 +334,14 @@ class SampleIndexFixes12Test {
 
     @Test fun theSixShapesPlayTheFrameAskedFor() {
         for (seed in SEEDS.keys) {
-            for ((i, r) in play(seed, hold = true).withIndex()) assertEquals("seed $seed, seek $i", r.first, r.second)
+            for ((i, r) in play(seed, second = true).withIndex()) assertEquals("seed $seed, seek $i", r.first, r.second)
         }
     }
 
-    /** The same seeks with no witness left: each of the six plays another part of the file somewhere. */
-    @Test fun withoutTheWitnessTheSixShapesPlayAnotherPart() {
+    /** The same seeks with no second extractor: with nothing to check a place, none is taken. */
+    @Test fun theSixShapesPlayTheFrameAskedForWithNoSecondExtractor() {
         for (seed in SEEDS.keys) {
-            val r = play(seed, hold = false)
-            val wrong = r.count { it.first != it.second }
-            assertTrue("seed $seed plays right without the witness: the seeks prove nothing", wrong > 0)
+            for ((i, r) in play(seed, second = false).withIndex()) assertEquals("seed $seed, seek $i", r.first, r.second)
         }
     }
 
@@ -383,12 +386,12 @@ class SampleIndexFixes12Test {
     /** An index too short for a search (under 4 s): the witness reads on, where the code before read from 0. */
     @Test fun aShortIndexIsNotSlowerThanBefore() {
         for (offset in listOf(0L, warm - 1, warm, 100_000L)) {
-            val read = listOf(true, false).map { hold ->
-                val p = early(100, plain(hold = hold), ms = 1_000)
+            val read = listOf(true, false).map { second ->
+                val p = early(100, plain(second = second), ms = 1_000)
                 p.seek(msOf(100L * AU + offset))  // where the length known is to put it
                 val before = p.src.framesRead
                 val got = p.lengthKnown()
-                assertEquals("offset $offset, hold $hold", p.want(msOf(100L * AU + offset)), got)
+                assertEquals("offset $offset, second $second", p.want(msOf(100L * AU + offset)), got)
                 p.src.framesRead - before
             }
             assertTrue("offset $offset: ${read[0]} frames read, ${read[1]} before", read[0] <= read[1])
@@ -448,7 +451,7 @@ class SampleIndexFixes12Test {
         }
     }
 
-    @Test fun aWitnessThatFailsBeforeItIsTakenIsReleasedAndTheSearchGoesOn() {
+    @Test fun aWitnessThatFailsBeforeItIsTakenIsReleasedAndTheTargetIsReached() {
         val p = early(1000)
         p.src.all[0].broken = true
         assertEquals(p.want(40_000), p.lengthKnown())

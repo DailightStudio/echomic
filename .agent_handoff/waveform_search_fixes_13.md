@@ -43,3 +43,85 @@ The reviewer's one-line experiment (hold before the `seekTo(0)` at MrTransport.k
 - No new waiting: report cursor calls per seek before and after, and how many extra extractor opens a known-length track now makes.
 - At most 3 extractors, each released once (the reviewer's lifecycle fuzz, 400 seeds or more). Full :app:testDebugUnitTest green.
 - Commit the sweeps as tests with a normal-size default, so the next round does not have to rebuild them.
+
+## Results
+
+**Status: committed by main after a rerun of the JVM tests (274, 0 failures). The cap path below is judged in the review of this commit; proposal is option (b), `MAX_SAMPLES` 2^18 to 2^20 (arrays grow with the file, so only long files pay, 12 MB at the new cap).**
+
+1. Stop rule: one undetected wrong-part path remains that cannot be closed without new waiting or more memory (past the index cap).
+2. While finishing, a PreToolUse hook began refusing code writes by main and sub agents ("B bot is alive; hand code changes to
+   @Jay_Coder_bot"). Nothing was written to code after the refusal. The changes below were written before it.
+
+### The path that stays: past the index cap (old, unchanged here)
+`fed()` returns at `size >= cap` (2^18 samples: 1 h 54 of MP3 1152 at 44.1 kHz, 1 h 41 of AAC 1024) before the witness compare, so
+nothing past the cap is compared. A scratch run with real `Checkpoints`, default cap, fake extractors: `[cap-2000, cap)` present a
+second time later in the file, a seek to `cap-1000`: 1500 samples (all until the run stopped) of the wrong part, `astray` never set,
+both with a witness (read to cap-10) and without (read to cap+100).
+Needs: a file over the cap, a wrong container length, and a byte-identical stretch ending exactly at the cap. MrTransport's short-end
+check would fire only when the file then ends early, after the wrong audio was heard.
+Past the cap the invariant also has a third exception: a decoder that read past the cap is no longer at the index end, so a plain seek
+leaves no witness unless one was already held.
+Options: (a) accept and document; (b) raise `MAX_SAMPLES` (12 B a sample; 200 MB imports can hold millions of samples, 100 MB of heap
+at the extreme); (c) no placed decoder past the cap (decode from 0, new waiting); (d) lockstep compare with the witness past the cap
+(covers only the with-witness case).
+
+### Every path that moves the decoder's extractor or drops a witness
+| # | Path | What keeps the invariant |
+|---|------|--------------------------|
+| 1 | `doSeek` accurate (every target, 0 included, length known or not) -> `PcmDecoder.seekTo` -> `Checkpoints.seekTo` | `holdWitness` before the move |
+| 2 | `doSeek` fromStart (pump redo on astray / short end) -> `seekTo(0)` | same |
+| 3 | `doSeek` byDecoding, NOT_KNOWN behind or `at > want` -> `seekTo(0)` | same |
+| 4 | `PcmDecoder.resumeAt` LOST -> `seekTo(0)` | same. When the decoder's stayed, only the probe moved: index put back `atEnd`, so the hold applies. Otherwise a witness exists (or index full) |
+| 5 | `resume` takeover: witness becomes `main` | it is in order at the end; old `main` released or kept as probe; the next plain seek holds again (no open) |
+| 6 | `resume` placement | stays: probe is moved, old `main` becomes witness. Otherwise only with a witness (or full index), else NOT_KNOWN and nothing moved |
+| 7 | `feedInput` advance | in-order read; `fed()` advances the witness with each append |
+| 8a | `fed()` checked mismatch drops the witness | index cut, `main` at the end: next seek holds |
+| 8b | `fed()` compare fails | astray, redo; resume refused until read in order to the end |
+| 8c | `witness.advance` throws | placed: astray. In order: `main` is still readToEnd |
+| 8d | `takeWitness`, `timeUs` throws | placed: astray (new). In order: nothing to do. Released in the same resume |
+| 8e | Witness replaced at a placement | by the decoder's own, which is in order at the end |
+| 9 | Listed exception: no second extractor, or it has no sample | plain seek with no witness; resume then refused until read in order to the end (extra decoding, under faults only) |
+| 10 | Nothing indexed | nothing to hold |
+| 11 | `close()` | releases all |
+| 12 | Peaks / FileEchoRender | keep no index |
+| 13 | Past the cap | NOT closed, see above |
+
+`keepWitness` is gone from `PcmSource`, `PcmDecoder` and `doSeek`.
+
+### Before / after (JVM fakes, files under the cap)
+"No witness" = differing samples fed with no witness. Calls = cursor calls per seek operation. Opens = extractors opened beyond the
+first, per shape (reopens counted). After: 0 undetected, 0 no-witness, max 3 open, 0 lifecycle violations in every group.
+
+| Group (shapes, seeds) | Undetected | No witness | Identical audio | Calls/seek (max) | Opens/shape |
+|---|---|---|---|---|---|
+| Session short (45029, 1-60000) | 0 -> 0 | 35 -> 0 | 1448 -> 1390 | 182.5 (1020) -> 165.8 (911) | 2.84 -> 3.37 |
+| Session to target (45029) | 0 -> 0 | 22 -> 0 | 1041 -> 1002 | 179.6 (1020) -> 172.5 (911) | 2.59 -> 2.99 |
+| Early flow (1489) | 0 -> 0 | 0 -> 0 | 6 -> 6 | 128.1 (1016) -> 126.2 (901) | 2.10 -> 2.44 |
+| Late flow (1489) | 1 (seed 171) -> 0 | 1 -> 0 | 6 -> 5 | 148.5 (1016) -> 143.9 (899) | 1.76 -> 2.21 |
+| Known flow (1489) | 1 (171) -> 0 | 1 -> 0 | 6 -> 5 | 148.5 (1016) -> 143.9 (899) | 1.76 -> 2.21 |
+| Restart flow (7443) | 3 (1768, 2915, 7407) -> 0 | 6 -> 0 | 28 -> 14 | 140.7 (1019) -> 112.4 (903) | 1.17 -> 2.25 |
+| Takeover then restart (3969) | 4 (502, 707, 1645, 3105) -> 0 | 7 -> 0 | 46 -> 36 | 167.8 (1018) -> 132.4 (905) | 1.25 -> 2.61 |
+
+No new waiting on any seek in the sims. A known-length accurate track now opens 1 extra extractor (at its first plain seek after
+something is indexed), none after; it was 0.
+
+Tests: `:app:testDebugUnitTest` 274 tests, 0 failures, 0 errors, 0 skipped (246 + 20 in `SampleIndexFixes13Test` + 8 in
+`SampleIndexSweepTest`, harness in `MrFlowHarness`). Lifecycle fuzz also seeds 1-3000 (2976 shapes): max 3 open, 0 violations.
+
+### D4 (seed 8372): cause found, stays
+The second resume is a cold search that runs out of cursor calls (32 probes, 862 of 1024, not found; 48 probes, 997, not found; found
+with 128 probes and 4096 calls, using up to 3450). The first resume was a takeover, which reads nothing and leaves no anchors. A fix
+means more waiting on every miss, or a new search at takeover. Audio is right; 121.6 s is decoded.
+
+D5: `spare()` checks the probe has a sample, else releases it and opens another.
+
+### Mutants
+38 run against Fixes13 + Fixes12, 35 killed (`takeNoRelease` and `holdNoReadToEnd` among them). Survivors, equivalent:
+- `takeNoUsed`: `usedT`/`usedP` are read only while `checked` is false, and everything that clears `checked` sets them.
+- `holdAgain`: with `main` readToEnd and a witness, both stand on the same sample having read in order; swapping changes nothing.
+- `takeNoFedFromStart`: `fedFromStart` is read only while there is no index; a takeover implies one.
+
+The reviewer's `tr*` mutants have no call site left. The `holdNoLost` line was dead and is removed.
+
+### Not verified
+`PcmDecoder` itself (JVM cannot build it), no device run, real `MediaExtractor` open cost. PcmDecoder mutants cannot be tested.

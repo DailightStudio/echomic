@@ -68,8 +68,7 @@ class SampleIndexFixes8Test {
         }
 
         fun fromStartTo(to: Int) {
-            main.seekTo(0)
-            cp.seeked(0)
+            cp.seekTo(0)
             while (main.at < to) feed()
         }
 

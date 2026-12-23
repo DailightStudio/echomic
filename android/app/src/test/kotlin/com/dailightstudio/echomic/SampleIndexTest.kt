@@ -419,13 +419,13 @@ class SampleIndexTest {
             assertEquals(c.timeUs(), cp.fed(sampleBytes(c.at), 4, c.timeUs()))
             c.advance()
         }
-        cp.seeked(0)
+        cp.seekTo(0)
         assertFalse(cp.hasCheckpoints)
         assertEquals(SampleIndex.NOT_KNOWN, cp.resume(300L * rate, rate, -1))
         assertEquals(SampleIndex.NOT_KNOWN, cp.resume(10L * rate, rate, 400L * rate))
         assertFalse(cp.probing)
         assertEquals(0, opened)
-        assertEquals(0, c.seeks)
+        assertEquals("the plain seek only", 1, c.seeks)
         assertEquals(0, c.probe.seeks)
     }
 
@@ -483,7 +483,7 @@ class SampleIndexTest {
         assertOnTheFrameItSays(cp.main as Cursor, got, 200L * rate)
         // A decoder that was moved by a seek nothing checked has no start to count from.
         val moved = Checkpoints(c) { c }
-        moved.seeked(5_000_000L)
+        moved.seekTo(5_000_000L)
         moved.keep()
         assertFalse(moved.hasCheckpoints)
     }

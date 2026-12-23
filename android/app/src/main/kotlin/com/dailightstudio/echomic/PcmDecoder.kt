@@ -40,13 +40,6 @@ interface PcmSource : AutoCloseable {
      */
     fun keepCheckpoints() {}
 
-    /**
-     * Before a [seekTo] made while the length of the file is not known: has a source with checkpoints leave an
-     * extractor where the read from the start got to, for [resumeAt] to read on with or compare with. Only the MR
-     * transport asks.
-     */
-    fun keepWitness() {}
-
     /** Whether [keepCheckpoints] was called: a source that was not asked holds nothing of the kind. */
     val hasCheckpoints: Boolean get() = false
 
@@ -82,7 +75,7 @@ class PcmDecoder private constructor(private val attach: (MediaExtractor) -> Uni
     override var durationUs = 0L
         private set
 
-    private var extractor = MediaExtractor()  // the one the codec is fed from: after resumeAt or keepWitness, maybe another
+    private var extractor = MediaExtractor()  // the one the codec is fed from: after seekTo or resumeAt, maybe another
     private var codec: MediaCodec? = null
     private val info = MediaCodec.BufferInfo()
 
@@ -108,8 +101,9 @@ class PcmDecoder private constructor(private val attach: (MediaExtractor) -> Uni
     private val extractors = arrayListOf(extractor)  // every one opened, for close()
 
     // The index of what was fed to the codec, and a second extractor on the same file, opened by the first
-    // [resumeAt] or [keepWitness] (the place is looked for with this one, so the decoder's own stays where it is until the place is
-    // found, and then stays there as the witness while the probe becomes the decoder's: see [Checkpoints]).
+    // [resumeAt] or [seekTo] that finds something indexed. The place is looked for with this one, so the decoder's own
+    // stays where it is until the place is found, and then stays there as the witness while the probe becomes the
+    // decoder's; a seekTo leaves it there the same way (see [Checkpoints]).
     // Only when asked for: [keepCheckpoints].
     private val checkpoints = Checkpoints(ExCursor(extractor)) { openProbe() }
 
@@ -208,19 +202,14 @@ class PcmDecoder private constructor(private val attach: (MediaExtractor) -> Uni
     override fun seekTo(us: Long) {
         val c = codec ?: throw IOException("closed")
         val t = maxOf(us, 0L)
-        extractor.seekTo(t, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-        checkpoints.seeked(t)
+        checkpoints.seekTo(t)  // SEEK_TO_PREVIOUS_SYNC, see ExCursor
+        extractor = (checkpoints.main as ExCursor).ex
         restart(c)
         seekTargetUs = t
     }
 
     // The samples the codec has had already are not hashed again: the index starts after them.
     override fun keepCheckpoints() = checkpoints.keep()
-
-    override fun keepWitness() {
-        checkpoints.holdWitness()
-        extractor = (checkpoints.main as ExCursor).ex
-    }
 
     override val hasCheckpoints: Boolean get() = checkpoints.hasCheckpoints
 

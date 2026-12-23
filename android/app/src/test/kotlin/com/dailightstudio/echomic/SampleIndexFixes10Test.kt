@@ -76,8 +76,7 @@ class SampleIndexFixes10Test {
         }
 
         fun fromStartTo(to: Int = file.size) {
-            main.seekTo(0)
-            cp.seeked(0)
+            cp.seekTo(0)
             while (main.at < to) feed()
         }
 
