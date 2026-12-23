@@ -1212,8 +1212,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     setState(() => _busy = true);
     // Start reached the engine: a later throw is not a start failure.
     bool engineStarted = false;
+    final stopping = _running;
     try {
-      if (_running) {
+      if (stopping) {
         // Before the engine stops: the take it cuts can be reported meanwhile.
         final stopped = Completer<void>();
         _afterStop = stopped.future;
@@ -1361,6 +1362,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       debugPrint('toggle failed: $e');
       // A stop that threw ends no session here: the sheet's re-offer must not wait for an unrelated one.
       if (_running) takeTrialReoffer();
+      // The stop went through, so no start failed: the page says 정지됨 already.
+      if (stopping && !_running) return;
       if (!_running && !engineStarted) {
         Analytics.startFailed(e is PlatformException && e.code == 'background'
             ? 'background'

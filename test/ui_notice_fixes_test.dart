@@ -1095,6 +1095,24 @@ void main() {
         reason: 'never shown');
   });
 
+  testWidgets('a stop that throws does not read as a failed start',
+      (tester) async {
+    await pumpHome(tester);
+    await tapStart(tester);
+    final logged = <String>[];
+    addTearDown(() => Analytics.logTap = null);
+    Analytics.logTap = (name, _) {
+      logged.add(name);
+      if (name == 'echo_stop') throw StateError('analytics');
+    };
+    await tapStop(tester);
+    expect(logged, contains('echo_stop'));
+    expect(logged, isNot(contains('start_failed')));
+    expect(find.text('정지됨'), findsOneWidget);
+    expect(find.text('시작 못 함'), findsNothing);
+    expect(find.textContaining('마이크를 시작하지 못했습니다'), findsNothing);
+  });
+
   test('only the notice helper shows a snack bar', () {
     final callers = [
       for (final f in Directory('lib').listSync(recursive: true))
