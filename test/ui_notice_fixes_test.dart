@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -49,6 +50,8 @@ void main() {
   var lostDuringStop = false;
   var songs = <String, Object?>{};
   final banners = <int>[]; // ids of the banners asked for
+  int? interstitial; // id of the interstitial asked for
+  Completer<void>? micGate; // holds the permission answer back
 
   final ump = MethodChannel('plugins.flutter.io/google_mobile_ads/ump',
       StandardMethodCodec(UserMessagingCodec()));
@@ -72,6 +75,8 @@ void main() {
     recordStarts = true;
     lostDuringStop = false;
     banners.clear();
+    interstitial = null;
+    micGate = null;
     songs = {'granted': false, 'permanentlyDenied': true, 'items': []};
     SharedPreferences.setMockInitialValues({'guideShown': true});
     final messenger =
@@ -102,6 +107,7 @@ void main() {
         _peaks, (call) async => {'error': 'unreadable'});
     messenger.setMockMethodCallHandler(_permissions, (call) async {
       if (call.method == 'requestPermissions') {
+        await micGate?.future;
         return {for (final id in call.arguments as List) id: micStatus};
       }
       return null;
@@ -142,6 +148,9 @@ void main() {
           return InitializationStatus({});
         case 'loadBannerAd':
           banners.add((call.arguments as Map)['adId'] as int);
+          return null;
+        case 'loadInterstitialAd':
+          interstitial = (call.arguments as Map)['adId'] as int;
           return null;
         case 'AdSize#getLargeAnchoredAdaptiveBannerAdSize':
           return 112;
@@ -1121,6 +1130,15 @@ void main() {
     expect(find.textContaining('마이크를 시작하지 못했습니다'), findsNothing);
   });
 
+  Future<void> adLoaded(WidgetTester tester, int id) async {
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        ads.name,
+        ads.codec.encodeMethodCall(
+            MethodCall('onAdEvent', {'adId': id, 'eventName': 'onAdLoaded'})),
+        (_) {});
+    await moved(tester);
+  }
+
   testWidgets('the banner takes no tap under a bar, nor for 1 s after it',
       (tester) async {
     final messenger = tester.binding.defaultBinaryMessenger;
@@ -1130,12 +1148,7 @@ void main() {
         SystemChannels.platform_views, null));
     micStatus = 4;
     await pumpHome(tester, size: const Size(360, 640));
-    await messenger.handlePlatformMessage(
-        ads.name,
-        ads.codec.encodeMethodCall(MethodCall(
-            'onAdEvent', {'adId': banners.single, 'eventName': 'onAdLoaded'})),
-        (_) {});
-    await moved(tester);
+    await adLoaded(tester, banners.single);
     final ad = find.byType(AdWidget);
     final widget = tester.widget(ad);
     final element = tester.element(ad);
@@ -1216,6 +1229,40 @@ void main() {
     expect(s[1], about(4), reason: 'the MR is in the list');
     await tester.pump(const Duration(seconds: 12)); // the price lookup
   });
+
+  // An interstitial that has not come up covers nothing: Start can be pressed
+  // before the stop before it is over.
+  for (final held in [true, false]) {
+    testWidgets(
+        'a re-offer ${held ? 'held' : 'put up'} while the next Start is under '
+        'way stays out of its session', (tester) async {
+      SharedPreferences.setMockInitialValues(
+          {'guideShown': true, 'adSessions': 3});
+      var time = DateTime(2026, 12, 23, 12);
+      sessionClock = () => time;
+      addTearDown(() => sessionClock = DateTime.now);
+      RewardedUnlock.available.value = true;
+      await pumpHome(tester);
+      await adLoaded(tester, interstitial!);
+      await sessionWithReoffer(tester);
+      time = time.add(const Duration(minutes: 2));
+      await tapStop(tester); // the ad is asked for and does not come up
+      if (held) await loseTake(tester);
+      micGate = Completer<void>();
+      await tapStart(tester);
+      await tester.pump(const Duration(seconds: 6)); // the stop gives up on it
+      await settle(tester);
+      expect(find.text(_lost), held ? findsOneWidget : findsNothing);
+      micGate!.complete();
+      micGate = null;
+      await moved(tester);
+      expect(deckIcon(Icons.stop_rounded), findsOneWidget);
+      expect((await seen(tester, [_reoffer])).single, 0);
+      await tapStop(tester);
+      expect((await seen(tester, [_reoffer])).single, about(8),
+          reason: 'never shown: offered at the next end');
+    });
+  }
 
   test('only the notice helper shows a snack bar', () {
     final callers = [

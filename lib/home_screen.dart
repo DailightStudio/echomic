@@ -508,8 +508,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         label: '광고 보기',
         onPressed: () => _openPremium('trial_reoffer'),
       ),
+      // [_busy]: a Start still under way has pressed past the take-back.
       valid: () =>
           !_running &&
+          !_busy &&
           Ads.enabled &&
           !Premium.entitled &&
           RewardedUnlock.available.value,
