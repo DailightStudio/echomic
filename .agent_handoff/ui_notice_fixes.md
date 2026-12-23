@@ -207,3 +207,24 @@ Open:
 - A banner pick that threw is retried at the next window size change only, not on a timer.
 - Older, unchanged: a throw after `_running = false` in the stop path sets the status to `시작 못 함`.
 - Screen readers and the capped bar text were not checked on a device.
+
+## Step 5: re-review of step 4 (12-23), verdict "ship", small defects left. All of it is to be fixed
+
+Line numbers are those of e68bed0. Touch lib/ and test/ only (android/ belongs to another agent).
+
+1. **Re-offer flag given back to an entitled user** (`home_screen.dart:499`). Lost take holds the re-offer, the user gets a trial meanwhile, the offer is dropped as untrue and the flag is set again: an unasked ad offer after a later ordinary session. Give the flag back only if `!Premium.entitled`.
+2. **A plain bar jumps ahead of a waiting undo and cuts the lapse short** (`notice.dart` `add`). Lapse up, undo waiting, then a plain one comes: order was plain, undo, and the lapse only flashed. A plain notice waits when the one on screen is kept and something is waiting. Keep the documented order: lapse, undo, latest plain. With nothing waiting, today's behaviour stays.
+3. **Four guards no test holds.** One test each, seen red with the guard removed:
+   - `home_screen.dart:228-229` `valid: () => _mr.stillTrue(m)`, driven through `onMessage` on the home screen
+   - `home_screen.dart:495` `!_running` in the re-offer's `valid`
+   - `notice.dart:119` `!old.leaving`
+   - `notice.dart:174` `up = null` in `remove`; if it is truly redundant with `leaving`, simplify to one of the two instead
+4. **A stop that throws reads as a failed start** (`home_screen.dart` `_toggle` catch, for example `Analytics.echoStop` throwing after `_running = false`): status `시작 못 함`, a start-failed hint, a `start_failed` event, and the re-offer beside them. The stop branch must not log or show a failed start; the session is ended, so show the ordinary stopped state. If the engine did not stop (`_running` still true), `연결 오류` stays as it is.
+5. **Bars lie over the ad banner** (360x640: bar y 514-582, banner 542-592, 30 of the action's 48 px over the ad). Lifting the bars would put them over Start, so DECIDED: no layout change. The banner takes no taps while a notice is up or leaving, and for 1 s after it is gone (`AbsorbPointer` or like it around the ad, fed by one listenable owned by `notice.dart`). The ad must not rebuild, reload or move when that flips. Test: tap at the action's place while up, right after closing, and after 1 s (then the ad gets it).
+6. **Engine-started session** (`home_screen.dart:320`, `state` with `running: true`) does not take the re-offer back: it stayed 8.2 s in a live session. Do what a normal Start does, through one shared function.
+7. **Re-offer outlives its ad**: when `RewardedUnlock.available` turns false, or the user becomes entitled, while the bar is up, take it back (the flag follows item 1).
+8. **Silent MR import** (`mr.dart:402-406`): a message dropped by `stillTrue` while it waited under a sheet leaves a shared MR in the list with nothing said. The half that is still true ("MR을 목록에 담았어요") should be said.
+
+Accepted, not to change: late notices when an ad never reports being dismissed (2 min limit).
+
+Commit in small commits (each fix: `Root cause:` and a test), push. Write results here under `### Results of step 5`.
