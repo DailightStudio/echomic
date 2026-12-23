@@ -1,6 +1,7 @@
 // Renders the raw app captures behind the store screenshots (tools/store_shots.py
-// puts the captions on). Writes assets/screenshots/raw/{play,ios}/*.png and the
-// premium sheet shot, assets/screenshots/ios_iap.png. Run from the repo root:
+// frames and captions them). Writes assets/screenshots/raw/{play,ios}/*.png (idle,
+// recording, autotune, styles, recordings) and the premium sheet shot,
+// assets/screenshots/ios_iap.png. Run from the repo root:
 //     flutter test --no-pub tools/store_raw_test.dart
 // Windows only (font paths). Not part of the normal test run.
 // ignore_for_file: invalid_use_of_visible_for_testing_member
@@ -100,6 +101,7 @@ void main() {
       'idle',
       'recording',
       'autotune',
+      'styles',
       'recordings',
       if (v == 'ios') 'iap',
     ]) {
@@ -200,6 +202,18 @@ void main() {
             await t.pump(const Duration(milliseconds: 50));
           }
           while (t.takeException() != null) {}
+        } else if (shot == 'styles') {
+          // Concert hall picked, the page scrolled so the chips and sliders lead.
+          await t.tap(find.text('콘서트홀'));
+          await settle();
+          // The tall iOS screen has no room left to scroll the hero away: open
+          // the advanced settings below the sliders (it shows no latency).
+          if (v == 'ios') {
+            await t.ensureVisible(find.text('고급 설정'));
+            await t.tap(find.text('고급 설정'));
+            await settle();
+          }
+          await Scrollable.ensureVisible(t.element(find.text('에코 스타일')));
         } else if (shot != 'idle') {
           await t.tap(find.text('시작').last);
           await settle();

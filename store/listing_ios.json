@@ -31,14 +31,16 @@
     "../assets/screenshots/ios69_1.png",
     "../assets/screenshots/ios69_2.png",
     "../assets/screenshots/ios69_3.png",
-    "../assets/screenshots/ios69_4.png"
+    "../assets/screenshots/ios69_4.png",
+    "../assets/screenshots/ios69_5.png"
    ]
   },
   "play_phone": [
    "../assets/play/phone_1_v104.png",
    "../assets/play/phone_2_v104.png",
    "../assets/play/phone_3_v104.png",
-   "../assets/play/phone_4_v104.png"
+   "../assets/play/phone_4_v104.png",
+   "../assets/play/phone_5_v104.png"
   ],
   "play_icon": "../assets/icon/play_icon_512.png",
   "play_feature": "../assets/play/feature_1024x500.png"
