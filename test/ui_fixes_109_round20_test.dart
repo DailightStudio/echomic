@@ -430,8 +430,7 @@ void main() {
     caught(tester);
   });
 
-  // A4: P with a real tap (up) on an enabled Record: the pointer-up settle must
-  // not beat the tap's _markTap.
+  // A4: P with a real tap (up) on an enabled Record.
   testWidgets('A4 lift is a Record tap: nothing moves at the lift',
       (tester) async {
     window(tester, const Size(360, 350), 1.0);

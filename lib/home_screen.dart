@@ -138,36 +138,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _mrCapStop = false;
   // The user's own stop is on its way: it keeps its reason, the cap must not claim it.
   bool _userStopPending = false;
-  // The session's Stop was tapped while a take was recording: native sends the take's end from its 50 ms
-  // poll, which can come after the stop has replied (however late: a slow close takes seconds). Cleared by the
-  // next 'record' event or the next session start, not by a clock.
-  bool _sessionStopPending = false;
-  // A Start/Stop or Record tap is settling: its snackbar hides, native's poll and the frames that follow are
-  // still to come ([_kTapSettle]). [_releaseStaleHold] waits it out.
-  bool _tapSettling = false;
-  Timer? _tapSettleTimer;
-  // A release of the captions' hold was asked for at a moment that is no tap
-  // and refused ([_releaseStaleHold]): it is settled when what refused it
-  // clears ([_settleOwedRelease]), not lost.
-  bool _releaseOwed = false;
-  // Fingers down on the deck: nothing under them moves.
-  final Set<int> _deckPointers = {};
-  // [_kStopEndBound] after a stop's reply: no take end is coming for it.
-  Timer? _stopEndTimer;
-  // The snackbar that tells a take was lost: its closing ends the hold it explained.
-  ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _lostBar;
-  // The last notice that replaced another (a lapsed trial's, a re-offer's, the
-  // MR's): what a lost-take notice hidden inside a tap's window waits for.
-  ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _notice;
-  // How long [_notice] was meant to stay up ([SnackBar.duration]).
-  Duration _noticeSpan = Duration.zero;
-  // The notice a release waits for ([_notice] when a lost-take notice was
-  // hidden inside a tap's window): until it is gone, or has been up for as long
-  // as it was meant to, the release is owed. A notice with an action never
-  // times out (it waits to be swiped): the user may never, so it is waited for
-  // by its own span ([_noticeWaitTimer]), not until it is gone.
-  ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _noticeWait;
-  Timer? _noticeWaitTimer;
   // The take started entitled (an owner, or a trial running): it is never cut by the free cap, even if the
   // trial ends during it. A purchase during the take lifts the cap too (Premium.entitled is checked live).
   bool _takeEntitled = false;
@@ -193,7 +163,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // The line of the saved take's card that says why it ended: where it is on
   // screen decides whether the notice above the page says it ([_CutNoticeSlot]).
   final GlobalKey _savedReason = GlobalKey();
-  // Whether that notice has its row, and what the deck gave up for it.
+  // Where that notice is drawn ([_CutRow]).
   final _CutRow _cutRow = _CutRow();
   // Short state for the stage header; _hint carries the sentence that says
   // what to do, below it, where it can wrap at any font size.
@@ -287,10 +257,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           } else if (type == 'record') {
             final rec = event['recording'] as bool? ?? false;
             _SavedTake? saved;
-            // A take that ends under a finger on the take buttons (Record,
-            // or Stop of the session) does not give the captions back.
-            final byTap = _userStopPending || _sessionStopPending;
-            final ended = !rec && _recording;
             if (!rec && _recording) {
               var reason = event['reason'] as String? ?? 'unknown';
               if (_mrCapStop && reason == 'user') reason = kMrFreeCapReason;
@@ -321,8 +287,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             }
             _mrCapStop = false;
             _userStopPending = false;
-            _sessionStopPending = false;
-            _stopEndTimer?.cancel();
             if (rec && !_recording) {
               _recStart = recordClock();
               _takeEntitled = Premium.entitled;
@@ -333,19 +297,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             setState(() {
               _recording = rec;
               if (rec) _saved = null; // a new take replaces the old card
-              if (saved != null) {
-                _saved = saved;
-                _releaseOwed = false; // the card keeps the hold now
-                _noticeWait = null;
-              }
-              // No card to explain the hold, and no tap to move under:
-              // a take lost on its own (a write error) gives them back.
-              if (ended && !byTap) _releaseStaleHold();
+              if (saved != null) _saved = saved;
             });
-            // What waited for a moment that is no tap: not the tap's own take
-            // end (a tap's moment too); a debt left then is settled by the
-            // next moment that is none ([_settleOwedRelease] callers).
-            if (!byTap) _settleOwedRelease();
             _announceCut(saved);
           } else if (type == 'route') {
             _routeEvents++;
@@ -406,11 +359,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 // Same as a stop from the button: a trial that ended while
                 // singing takes its sound with it.
                 lapsed = _fallBackIfLapsed();
-                // The session ended and no tap of ours did it (unplug, an
-                // interruption, 정지 in the notification): a hold with no card
-                // has no tap to move under. Not while our own Stop is in
-                // flight: that is the tap.
-                if (!_busy) _releaseStaleHold();
               });
               if (lapsed) _onLapsed();
               _sessionEnded(lapsed: lapsed);
@@ -495,15 +443,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     ));
   }
 
-  /// A notice that replaces the one on screen. [_notice] is it while it is up.
+  /// A notice that replaces the one on screen.
   void _showNotice(SnackBar bar) {
-    final shown = (ScaffoldMessenger.of(context)..hideCurrentSnackBar())
-        .showSnackBar(bar);
-    _notice = shown;
-    _noticeSpan = bar.duration;
-    shown.closed.then((_) {
-      if (_notice == shown) _notice = null;
-    });
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(bar);
   }
 
   // The Premium sheet was closed mid-song without a trial: the session is over, offer the ad once more.
@@ -597,9 +541,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     Premium.active.removeListener(_onPremiumChanged);
     _cancelLatencySample();
-    _tapSettleTimer?.cancel();
-    _noticeWaitTimer?.cancel();
-    _stopEndTimer?.cancel();
     _eventSub?.cancel();
     _mr.dispose();
     _rmsLevel.dispose();
@@ -989,88 +930,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             )));
   }
 
-  /// How long after a Start/Stop or Record tap (and after its engine call
-  /// returned) nothing gives the captions back. The longest thing a tap sets
-  /// going is the hide of a snackbar (250 ms, then its `closed` fires) and
-  /// native's take-end poll (50 ms, after the reply); 600 ms is twice that, for
-  /// slow frames.
-  static const _kTapSettle = Duration(milliseconds: 600);
-
-  /// A take button was tapped, or its call came back: [_releaseStaleHold]
-  /// waits [_kTapSettle] from now.
-  void _markTap() {
-    _tapSettling = true;
-    _tapSettleTimer?.cancel();
-    _tapSettleTimer = Timer(_kTapSettle, () {
-      _tapSettling = false;
-      _tapSettleTimer = null;
-      _settleOwedRelease();
-    });
-  }
-
-  /// How long after a stop's reply its take end can still come. Native sends
-  /// it from a 50 ms poll, so it is there within a few polls; 4 s is 80 of
-  /// them, for a loaded phone, and past the 3 s a late end was tested at
-  /// (round 17). Then the stop is done with: its flag no longer decides whose
-  /// a take end is, or a take end that never came would refuse every release
-  /// for good.
-  static const _kStopEndBound = Duration(seconds: 4);
-
-  void _boundStopEnd() {
-    _stopEndTimer?.cancel();
-    _stopEndTimer = Timer(_kStopEndBound, () {
-      _stopEndTimer = null;
-      _userStopPending = false;
-      _sessionStopPending = false;
-      _settleOwedRelease();
-    });
-  }
-
-  /// A release that was refused is asked again where what refused it has
-  /// cleared: the settle window ended, a stop's take end came or was given up
-  /// on, a finger left the deck. Still refused, it stays owed.
-  void _settleOwedRelease() {
-    if (!_releaseOwed || !mounted) return;
-    setState(_releaseStaleHold);
-  }
-
-  void _deckPointer(int pointer, {required bool down}) {
-    if (down) {
-      _deckPointers.add(pointer);
-      return;
-    }
-    if (!_deckPointers.remove(pointer) || _deckPointers.isNotEmpty) return;
-    // After the tap's own handler ([_markTap]) has run: it comes later in the
-    // same event.
-    scheduleMicrotask(_settleOwedRelease);
-  }
-
-  /// The captions' hold ([_CutRow.held]) goes at a moment that is not a tap on
-  /// the take buttons (a take lost on its own, a session that ended on its own,
-  /// the notice of a lost take gone, back from the list, the app resumed) when
-  /// no card is there to explain it. A card that is there keeps it until it is
-  /// closed. Every caller is a moment that can fall just after a tap, so the
-  /// guard is here: while a session starts or stops ([_busy]), a take's end
-  /// is the tap's ([_userStopPending], [_sessionStopPending]), or a tap is
-  /// settling, the hold stays for the next moment that is none of those.
-  void _releaseStaleHold() {
-    if (_saved != null) {
-      _releaseOwed = false;
-      _noticeWait = null;
-      return;
-    }
-    if (_noticeWait != null ||
-        _busy ||
-        _userStopPending ||
-        _sessionStopPending ||
-        _tapSettling ||
-        _deckPointers.isNotEmpty) {
-      _releaseOwed = true;
-      return;
-    }
-    _releaseOwed = false;
-  }
-
   /// The take has run [elapsed] and the MR played in it: without Premium it is cut here, saved as it is.
   /// The MR and the monitoring keep running; only the recording stops.
   void _checkMrFreeCap(Duration elapsed) {
@@ -1101,64 +960,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         return File(path);
       });
     }
-    // This notice replaces whatever the release was waiting for: it hides it
-    // on account of this take end (a tap's own one, or none), and that hide's
-    // close is not a moment to settle at. The hold is this notice's now: its
-    // closing releases it, not the closing of the one it hid.
-    _noticeWait = null;
-    _noticeWaitTimer?.cancel();
-    _noticeWaitTimer = null;
-    _releaseOwed = false;
-    final messenger = ScaffoldMessenger.of(context)..hideCurrentSnackBar();
-    final bar = messenger.showSnackBar(SnackBar(
-      content: MediaQuery.withClampedTextScaling(
-        maxScaleFactor: kPinnedTextScaleMax,
-        child: Text(recordingLostMessage(reason)),
-      ),
-      duration: const Duration(seconds: 5),
-    ));
-    _lostBar = bar;
-    // A take dropped with no card leaves a hold that only this notice
-    // explains: when it is gone (and no later one has taken its place), so is
-    // the reason to keep it.
-    // However it went (ran out, dismissed, replaced by a lapsed trial's or a
-    // re-offer's notice), it releases, and a release a tap's window refuses is
-    // owed ([_releaseStaleHold]). A notice hidden or replaced inside a tap's
-    // window is the tap's own snackbar, not a moment of its own: nothing moves
-    // under the tap on account of it. The release is never dropped: it is owed,
-    // and asked again when the notice that took its place is gone, or has been
-    // up as long as it was meant to (one with an action stays until swiped, the
-    // user may never). Not at the window's end: the buttons do not move a
-    // moment after the tap for it.
-    bar.closed.then((reason) {
-      if (_lostBar != bar) return;
-      _lostBar = null;
-      if (!mounted) return;
-      if (_tapSettling &&
-          (reason == SnackBarClosedReason.hide ||
-              reason == SnackBarClosedReason.remove)) {
-        _releaseOwed = true;
-        final next = _notice;
-        if (next != null) {
-          _noticeWait = next;
-          // Not if a lost-take notice took it over meanwhile
-          // ([_recordingLost] clears the wait): that hide is no moment.
-          void settled() {
-            if (_noticeWait != next) return;
-            _noticeWait = null;
-            _noticeWaitTimer?.cancel();
-            _noticeWaitTimer = null;
-            _settleOwedRelease();
-          }
-
-          next.closed.then((_) => settled());
-          _noticeWaitTimer?.cancel();
-          _noticeWaitTimer = Timer(_noticeSpan, settled);
-        }
-        return;
-      }
-      setState(_releaseStaleHold);
-    });
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: MediaQuery.withClampedTextScaling(
+          maxScaleFactor: kPinnedTextScaleMax,
+          child: Text(recordingLostMessage(reason)),
+        ),
+        duration: const Duration(seconds: 5),
+      ));
   }
 
   /// Why a take was cut, read out once as its card comes, wherever the line
@@ -1230,17 +1040,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _toggleRecording() async {
     // The native side reports start/stop through the 'record' event; the
     // UI follows that event rather than these calls.
-    _markTap();
     try {
       if (_recording) {
         _haptic();
-        if (!_mrCapStop) {
-          _userStopPending = true;
-          _stopEndTimer?.cancel();
-        }
+        if (!_mrCapStop) _userStopPending = true;
         try {
           await _engine.stopRecording();
-          if (_userStopPending) _boundStopEnd();
         } catch (_) {
           _userStopPending = false;
           rethrow;
@@ -1264,8 +1069,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
     } catch (e) {
       debugPrint('recording toggle failed: $e');
-    } finally {
-      if (mounted) _markTap();
     }
   }
 
@@ -1361,20 +1164,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _toggle() async {
     if (_busy) return;
-    _markTap();
     setState(() => _busy = true);
     // Start reached the engine: a later throw is not a start failure.
     bool engineStarted = false;
     try {
       if (_running) {
-        // A take is recording: its end is the Stop tap's, wherever native
-        // sends it (before the reply, or from its poll after it).
-        if (_recording) {
-          _sessionStopPending = true;
-          _stopEndTimer?.cancel();
-        }
         await _engine.stop();
-        if (_sessionStopPending) _boundStopEnd();
         _cancelLatencySample();
         WakelockPlus.disable();
         // The MR's bleed into the mic can steer the detector: no score then.
@@ -1409,8 +1204,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           _sessionEnded(lapsed: lapsed);
         }
       } else {
-        // A new session: no take of the last one is left to end.
-        _sessionStopPending = false;
         final PermissionStatus mic = await Permission.microphone.request();
         if (!mic.isGranted) {
           Analytics.startFailed(mic.isPermanentlyDenied
@@ -1492,10 +1285,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     } catch (e) {
       debugPrint('toggle failed: $e');
       // A stop that threw ends no session here: the sheet's re-offer must not wait for an unrelated one.
-      if (_running) {
-        takeTrialReoffer();
-        _sessionStopPending = false; // the stop failed: the session goes on
-      }
+      if (_running) takeTrialReoffer();
       if (!_running && !engineStarted) {
         Analytics.startFailed(e is PlatformException && e.code == 'background'
             ? 'background'
@@ -1514,7 +1304,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       });
     } finally {
       if (mounted) {
-        _markTap(); // what this tap set going (a hidden snackbar) is still to come
         // A start that did not happen: what [_onPremiumChanged] left alone
         // while busy is settled here.
         var lapsed = false;
@@ -1973,10 +1762,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                     onShare: () =>
                                         _shareRecording(_saved!.path!),
                                     onOpenList: _openRecordings,
-                                    onDismiss: () => setState(() {
-                                      _saved = null;
-                                      _releaseOwed = false;
-                                    }),
+                                    onDismiss: () =>
+                                        setState(() => _saved = null),
                                     onPremium: () =>
                                         requirePremium(context, 'mr_rec'),
                                   )),
@@ -1988,57 +1775,48 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             // one of those changes: not as a cut card comes or
                             // goes, a take begins or ends, a notice comes, or
                             // the session starts or stops.
-                            deck: Listener(
-                              onPointerDown: (e) =>
-                                  _deckPointer(e.pointer, down: true),
-                              onPointerUp: (e) =>
-                                  _deckPointer(e.pointer, down: false),
-                              onPointerCancel: (e) =>
-                                  _deckPointer(e.pointer, down: false),
-                              child: KeyedSubtree(
-                                key: const Key('controlDeck'),
-                                child: _ControlDeck(
-                                  header: _running
-                                      ? plan.scaled(_PinnedMix(
-                                          volume: _masterVolume,
-                                          echo: _echoFeedback,
-                                          capNote: _capActive
-                                              ? '스피커에서는 에코 반복이 최대 ${(kSpeakerMaxFeedback * 100).round()}%예요'
-                                              : null,
-                                          stacked: plan.stacked,
-                                          onVolume: _onVolume,
-                                          onEcho: _onEchoFeedback,
-                                          onChangeEnd: () => _savePrefs(),
-                                        ))
-                                      : null,
-                                  viewport: liveViewport,
-                                  row: _cutRow,
-                                  cutNotice: why == null
-                                      ? null
-                                      : _CutNotice(
-                                          why: why,
-                                          premium: _saved!.premiumLink,
-                                          onTap: _onCutNotice),
-                                  running: _running,
-                                  busy: _busy,
-                                  recording: _recording,
-                                  recSeconds: _recSeconds,
-                                  // The limit is shown as soon as an MR is loaded, before it is played: an MR started after 60 s
-                                  // cuts the take at once.
-                                  freeCapped: () =>
-                                      _mr.loaded != null &&
-                                      !_takeEntitled &&
-                                      !Premium.entitled,
-                                  tuneOn: _tuneOn,
-                                  tuneLatched: _tuneLatched,
-                                  onToggle: _toggle,
-                                  onRecord: _toggleRecording,
-                                  onTakeLift: _markTap,
-                                  onTunePressed: (down) =>
-                                      _setTune(pressed: down),
-                                  onTuneLatchChanged: (on) =>
-                                      _setTune(latched: on),
-                                ),
+                            deck: KeyedSubtree(
+                              key: const Key('controlDeck'),
+                              child: _ControlDeck(
+                                header: _running
+                                    ? plan.scaled(_PinnedMix(
+                                        volume: _masterVolume,
+                                        echo: _echoFeedback,
+                                        capNote: _capActive
+                                            ? '스피커에서는 에코 반복이 최대 ${(kSpeakerMaxFeedback * 100).round()}%예요'
+                                            : null,
+                                        stacked: plan.stacked,
+                                        onVolume: _onVolume,
+                                        onEcho: _onEchoFeedback,
+                                        onChangeEnd: () => _savePrefs(),
+                                      ))
+                                    : null,
+                                viewport: liveViewport,
+                                row: _cutRow,
+                                cutNotice: why == null
+                                    ? null
+                                    : _CutNotice(
+                                        why: why,
+                                        premium: _saved!.premiumLink,
+                                        onTap: _onCutNotice),
+                                running: _running,
+                                busy: _busy,
+                                recording: _recording,
+                                recSeconds: _recSeconds,
+                                // The limit is shown as soon as an MR is loaded, before it is played: an MR started after 60 s
+                                // cuts the take at once.
+                                freeCapped: () =>
+                                    _mr.loaded != null &&
+                                    !_takeEntitled &&
+                                    !Premium.entitled,
+                                tuneOn: _tuneOn,
+                                tuneLatched: _tuneLatched,
+                                onToggle: _toggle,
+                                onRecord: _toggleRecording,
+                                onTunePressed: (down) =>
+                                    _setTune(pressed: down),
+                                onTuneLatchChanged: (on) =>
+                                    _setTune(latched: on),
                               ),
                             ),
                           );
@@ -2746,7 +2524,6 @@ class _ControlDeck extends StatelessWidget {
     required this.tuneLatched,
     required this.onToggle,
     required this.onRecord,
-    required this.onTakeLift,
     required this.onTunePressed,
     required this.onTuneLatchChanged,
   });
@@ -2775,9 +2552,6 @@ class _ControlDeck extends StatelessWidget {
   final bool tuneLatched;
   final VoidCallback onToggle;
   final VoidCallback onRecord;
-  // A finger lifted off Record or Start/Stop, whether the button is enabled
-  // (so its onPressed runs) or not: a tap of the take buttons either way.
-  final VoidCallback onTakeLift;
   final ValueChanged<bool> onTunePressed;
   final ValueChanged<bool> onTuneLatchChanged;
 
@@ -2965,25 +2739,15 @@ class _ControlDeck extends StatelessWidget {
                 Row(
                   children: [
                     for (final control in [
-                      Listener(
-                        behavior: HitTestBehavior.translucent,
-                        onPointerUp: (_) => onTakeLift(),
-                        child: _RecordButton(
-                          enabled: running,
-                          recording: recording,
-                          seconds: recSeconds,
-                          freeCapped: freeCapped,
-                          onPressed: onRecord,
-                        ),
+                      _RecordButton(
+                        enabled: running,
+                        recording: recording,
+                        seconds: recSeconds,
+                        freeCapped: freeCapped,
+                        onPressed: onRecord,
                       ),
-                      Listener(
-                        behavior: HitTestBehavior.translucent,
-                        onPointerUp: (_) => onTakeLift(),
-                        child: _StartButton(
-                            running: running,
-                            busy: busy,
-                            onPressed: onToggle),
-                      ),
+                      _StartButton(
+                          running: running, busy: busy, onPressed: onToggle),
                       _TunePad(
                         enabled: running,
                         active: tuneOn,
