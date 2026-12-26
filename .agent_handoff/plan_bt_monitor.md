@@ -753,3 +753,58 @@ Pass only if **all** hold, with the limits of steps 12 and 12b:
 - The measurement does not lower howl risk by itself.
 - The MR recording delay uses the same reported latency, so it may have the same error on Bluetooth. Not changed here; it needs its own decision.
 - Whether the iPhone's mic processing alters the chirp is unverified until check 11.
+
+## Step 6c: review fixes before TestFlight (2026-12-26)
+
+Review of b37e318..8a2426d. No crash, stuck mute or lost voice in a take was found. 6c-native and 6c-dart run in
+parallel on disjoint files; the contract below is fixed.
+
+### Contract (native -> Dart)
+- `route` event and routeInfo get `btMonitorState`, a string:
+  - `off`: switch off, not Bluetooth, mode unavailable, or AEC on.
+  - `held`: switch on, but the current take taps the limiter, so the full voice stays until the take ends.
+  - `missing`: enabled, but the correction does not reach the mixer (hand-off misses keep happening), so the full
+    voice is heard.
+  - `on`: the correction is being applied.
+  The event is pushed when the state changes. A single miss does not flip the state; continuous missing for about
+  0.5 s does, and about 0.5 s without a miss brings it back.
+- `btMonitorMisses` stays. New `btMonitorProbe`: `none` | `ok` | `failed` (failed = every retry used up).
+- `measureBtDelay` gets the reason `interrupted`: chirp blocks were lost, the volume is not to blame.
+- `setBtMonitor(false)` cancels a running measurement (reason `cancelled`).
+
+### 6c-native (ios/Runner, android/app/src/main/cpp/delay_probe.h, tools/dsp_sim, integration_test)
+1. The state above (F1), computed in one place and used by routeInfo, the event and the log line.
+2. F2: read the reported latency when the measurement ends, not when it starts; store measured minus that.
+3. F3: `mixMrIntoTap` must run the limiter even when the tap's sample time is invalid; only the MR history is skipped.
+4. F4: reverb probe: at most 3 tries per process, the next one at the next updateMonitor on Bluetooth.
+5. F5: build the correction from the unfaded scratch, so the fade is applied to it once.
+6. F6: see the contract.
+7. F7: a chirp that is cut by a cancel fades out (about 5 ms) instead of stopping within one sample. The fade belongs
+   to the audio thread and must survive finish() and an immediate new start().
+8. F8: analyse() gives up when the state leaves kCaptured, checked often enough that cancel waits under about 10 ms
+   (a full chirp curve is too coarse).
+9. F9: `interrupted`, see the contract.
+10. F16: corrMisses atomic. F17: dp_start returns whether it started; if not, answer `busy` at once.
+11. F14: integration tests on audio content, with a DEBUG-only test tone in place of the mic (none of it in Release):
+    - mode on, echo feedback and reverb at a setting where the dry tone is separable: the dry tone at the limiter's
+      output falls by at least 30 dB against mode off, and comes back when the mode goes off;
+    - a take made with the mode on contains the dry tone at the level of a take made with the mode off (1 dB);
+    - `btMonitorState` goes on / held / on through the existing take sequence;
+    - cancel through setBtMonitor(false) while measuring.
+12. Simulation gates for 7 and 8 in tools/dsp_sim. No existing limit is loosened.
+
+### 6c-dart (lib, test)
+1. Parse the new keys. The feedback cap applies in `on` and `missing`; not in `held` or `off`. The subtitle promises
+   echo and reverb only in `on`. `held`: 녹음이 끝나면 적용돼요. `missing`: 지금은 원래 목소리도 같이 들려요.
+   The measure block shows in `on` and `missing`. No second derivation of "live" in Dart.
+2. `interrupted`: 소리가 잠깐 끊겼어요. 다시 맞춰 주세요. Analytics `result` = interrupted.
+3. F11: a latency read on a measured Bluetooth device is not remembered for the next start.
+4. Analytics: echo_latency on Bluetooth also carries `bt_state`, `bt_misses`, `bt_probe`.
+5. E174.1: on iOS a `save_fail` caused by a full disk is not sent at all (relabelled it still tells); Android unchanged.
+
+### Left on purpose
+- F10 (chirp level and EQ): decide after the owner's check 16.
+- F12 (cap reaches native up to 50 ms late once): harmless.
+- F15 (cannot switch on again during a take): harmless.
+- F13: before the stores, measure the render time per block with the switch off on the oldest iPhone available. If it
+  matters, run the monitor's chain only on a Bluetooth output. Not a reason to hold TestFlight (iPhone 16 Pro).
