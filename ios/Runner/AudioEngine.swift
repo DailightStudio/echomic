@@ -195,6 +195,24 @@ final class AudioEngine: NSObject {
     private static let mrSyncTrimMs: Double = 0
     private let hpf  = HighPassFilter()
     private let gate = NoiseGate()
+    // Bluetooth monitor ("echo and reverb only"): echo_monitor.h via DspBridge.mm builds a correction
+    // signal (its own suppressor / shifter on the repeats, its own copy of the EQ) that joins the voice
+    // on preLimitMix bus 2. The voice chain itself is unchanged.
+    private let monitor: OpaquePointer = em_create()
+    private let monSuppressor = FeedbackSuppressor()
+    private let monShifter = FrequencyShifter()
+    private let eqMon = AVAudioUnitEQ(numberOfBands: 5)
+    private var corrNode: AVAudioSourceNode?
+    private var corrScratch: UnsafeMutablePointer<Float>?
+    // Block handed from renderSource to renderCorr (render thread only).
+    private var corrTime: Float64 = -1
+    private var corrCount = 0
+    private var corrMisses = 0
+    // The user's switch; main thread only, like the two below.
+    private var btMonitorOn = false
+    // Reverb dry gain per wetDryMix (ReverbDryProbe); nil = not measured or unusable, the mode stays off.
+    private var dryTable: [Float]?
+    private var dryProbeStarted = false
 
     // eq/reverb/limiter are attached once per `engine` instance and never
     // detached (only disconnected) across stop()/start() cycles, to avoid the
@@ -289,9 +307,21 @@ final class AudioEngine: NSObject {
     // past any legitimate "quiet mic" use case.
     func setGain(_ value: Float) { gain = min(max(value, 0), 4.0) }
     func setBoost(_ enabled: Bool) { boostEnabled = enabled }
-    func setEchoDelay(_ delayMs: Float) { lastDelayMs = delayMs; echo.setDelayMs(delayMs) }
-    func setEchoFeedback(_ value: Float) { lastFeedback = value; echo.setFeedback(value) }
-    func setEchoTone(_ value: Float) { lastTone = value; echo.setTone(value) }
+    func setEchoDelay(_ delayMs: Float) {
+        lastDelayMs = delayMs
+        echo.setDelayMs(delayMs)
+        em_set_delay_ms(monitor, delayMs)
+    }
+    func setEchoFeedback(_ value: Float) {
+        lastFeedback = value
+        echo.setFeedback(value)
+        em_set_feedback(monitor, value)
+    }
+    func setEchoTone(_ value: Float) {
+        lastTone = value
+        echo.setTone(value)
+        em_set_tone(monitor, value)
+    }
 
     // wetDryMix: 0.0(dry)~1.0(wet) -> AVAudioUnitReverb expects 0~100.
     //
@@ -311,16 +341,32 @@ final class AudioEngine: NSObject {
     func setReverbMix(_ mix: Float) {
         lastReverbMix = min(max(mix, 0), 1)
         reverb.wetDryMix = lastReverbMix * 100
+        em_set_reverb_mix(monitor, lastReverbMix)
+        em_set_dry_gain(monitor, dryGain(lastReverbMix))
+    }
+
+    /// Dry gain of the reverb stage at `mix` (0..1), linear between the probe's points; 1 before the probe.
+    private func dryGain(_ mix: Float) -> Float {
+        guard let table = dryTable, table.count > 1, mix.isFinite else { return 1 }
+        let x = mix * Float(table.count - 1)
+        let i = min(Int(x), table.count - 2)
+        return table[i] + (table[i + 1] - table[i]) * (x - Float(i))
     }
 
     func setMasterVolume(_ volume: Float) { masterVolume = min(max(volume, 0), 1) }
 
     func setGateThreshold(_ db: Float) { gate.setThresholdDb(db) }
 
-    func setFrequencyShiftEnabled(_ enabled: Bool) { freqShifter.enabled = enabled }
+    func setFrequencyShiftEnabled(_ enabled: Bool) {
+        freqShifter.enabled = enabled
+        monShifter.enabled = enabled
+    }
 
     /// Momentary auto-tune: atomic flag, the C++ side crossfades over 20 ms.
-    func setAutotuneHold(_ on: Bool) { pc_set_hold(tuner, on) }
+    func setAutotuneHold(_ on: Bool) {
+        pc_set_hold(tuner, on)
+        em_set_autotune_hold(monitor, on)
+    }
 
     /// Bypass pitch estimation for the UI tuner (output untouched). Atomic flag.
     func setPitchMonitor(_ on: Bool) { pc_set_monitor(tuner, on) }
@@ -331,6 +377,7 @@ final class AudioEngine: NSObject {
     deinit {
         pc_destroy(tuner)
         mr_destroy(mr)
+        em_destroy(monitor)
     }
 
     func setSpeakerAec(_ auto: Bool) {
@@ -349,6 +396,54 @@ final class AudioEngine: NSObject {
         let clamped = min(max(gainDb, -12), 12)
         lastEQGains[band] = clamped
         eq.bands[band].gain = clamped
+        eqMon.bands[band].gain = clamped
+    }
+
+    // MARK: - Bluetooth monitor
+
+    /// "Hear only the echo and reverb". Takes effect only on a Bluetooth output (see updateMonitor).
+    func setBtMonitor(_ on: Bool) {
+        btMonitorOn = on
+        updateMonitor()
+    }
+
+    /// Main thread. Pushes the round trip and whether the dry voice may be removed, and on the first
+    /// Bluetooth run starts the reverb probe.
+    private func updateMonitor() {
+        let session = AVAudioSession.sharedInstance()
+        let bt = routeIsBluetooth()
+        // A take tapping the limiter records the output: the dry voice has to stay in it.
+        let held = isRecording && recTapNode === limiter
+        let secs = session.inputLatency + session.outputLatency + session.ioBufferDuration * 2
+        em_set_round_trip_ms(monitor, secs * 1000.0)
+        em_set_enabled(monitor, btMonitorOn && bt && dryTable != nil && !speakerAecActive && !held)
+        if isRunning && bt { probeReverbDry() }
+    }
+
+    /// Once per process, off the main thread (offline engines of its own). A table that misses the limits
+    /// is dropped, which leaves the mode unavailable.
+    private func probeReverbDry() {
+        guard !dryProbeStarted, let format = processingFormat else { return }
+        dryProbeStarted = true
+        let rate = format.sampleRate
+        let channels = format.channelCount
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let probe = ReverbDryProbe.run(sampleRate: rate, channels: channels) else {
+                NSLog("echomic: bt monitor probe failed to run")
+                return
+            }
+            let ok = probe.report["dryAtZero"] as? Bool == true
+                && (probe.report["wetAtZero"] as? Double ?? 1) < 0.001
+                && (probe.report["interpErr"] as? Double ?? 1) < 0.01
+            NSLog("echomic: bt monitor probe ok=\(ok) \(probe.report)")
+            guard ok else { return }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.dryTable = probe.table
+                em_set_dry_gain(self.monitor, self.dryGain(self.lastReverbMix))
+                self.updateMonitor()
+            }
+        }
     }
 
     // MARK: - Lifecycle
@@ -416,12 +511,28 @@ final class AudioEngine: NSObject {
             echo.setFeedback(lastFeedback)
             echo.setTone(lastTone)
 
+            em_prepare(monitor, Int32(sampleRate.rounded()), Int32(channels),
+                       Int32(AudioEngine.dspScratchCapacity))
+            em_reset(monitor)
+            em_set_delay_ms(monitor, lastDelayMs)
+            em_set_feedback(monitor, lastFeedback)
+            em_set_tone(monitor, lastTone)
+            em_set_reverb_mix(monitor, lastReverbMix)
+            em_set_dry_gain(monitor, dryGain(lastReverbMix))
+            // Off until updateMonitor() has seen this run's route (the flag outlives a restart).
+            em_set_enabled(monitor, false)
+            corrTime = -1
+            corrCount = 0
+
             comp.prepare(sampleRate: Float(format.sampleRate))
             comp.reset()
 
             suppressor.prepare(sampleRate: Float(format.sampleRate),
                                channelCount: channels)
             freqShifter.prepare(sampleRate: Float(format.sampleRate))
+            monSuppressor.prepare(sampleRate: Float(format.sampleRate),
+                                  channelCount: channels)
+            monShifter.prepare(sampleRate: Float(format.sampleRate))
             pc_prepare(tuner, Float(format.sampleRate), Int32(channels))
             pc_reset(tuner)
             // MR: re-plans the resampler for this stream rate and clears its history (the stream restart
@@ -435,13 +546,15 @@ final class AudioEngine: NSObject {
             hpf.prepare(sampleRate: Float(format.sampleRate))
             gate.prepare(sampleRate: Float(format.sampleRate))
 
-            // Configure 5 EQ bands
+            // Configure 5 EQ bands, the same on the monitor's copy
             for (i, (freq, type, bw)) in AudioEngine.eqConfig.enumerated() {
-                eq.bands[i].frequency  = freq
-                eq.bands[i].filterType = type
-                eq.bands[i].bandwidth  = bw
-                eq.bands[i].gain       = lastEQGains[i]
-                eq.bands[i].bypass     = false
+                for unit in [eq, eqMon] {
+                    unit.bands[i].frequency  = freq
+                    unit.bands[i].filterType = type
+                    unit.bands[i].bandwidth  = bw
+                    unit.bands[i].gain       = lastEQGains[i]
+                    unit.bands[i].bypass     = false
+                }
             }
 
             reverb.loadFactoryPreset(.largeHall)
@@ -463,6 +576,10 @@ final class AudioEngine: NSObject {
                 capacity: AudioEngine.dspScratchCapacity * channels)
             mrBuf.initialize(repeating: 0, count: AudioEngine.dspScratchCapacity * channels)
             mrScratch = mrBuf
+            let corrBuf = UnsafeMutablePointer<Float>.allocate(
+                capacity: AudioEngine.dspScratchCapacity * channels)
+            corrBuf.initialize(repeating: 0, count: AudioEngine.dspScratchCapacity * channels)
+            corrScratch = corrBuf
 
             let sink = AVAudioSinkNode { [weak self] _, frameCount, audioBufferList in
                 guard let self = self, let ring = self.ringBuffer else { return noErr }
@@ -475,9 +592,10 @@ final class AudioEngine: NSObject {
             engine.connect(engine.inputNode, to: sink, format: inputFormat)
             sinkNode = sink
 
-            let source = AVAudioSourceNode(format: format) { [weak self] isSilence, _, frameCount, audioBufferList in
+            let source = AVAudioSourceNode(format: format) { [weak self] isSilence, timestamp, frameCount, audioBufferList in
                 isSilence.pointee = false
-                return self?.renderSource(frameCount: frameCount, audioBufferList: audioBufferList) ?? noErr
+                return self?.renderSource(sampleTime: timestamp.pointee.mSampleTime,
+                                          frameCount: frameCount, audioBufferList: audioBufferList) ?? noErr
             }
             engine.attach(source)
             sourceNode = source
@@ -495,10 +613,25 @@ final class AudioEngine: NSObject {
             engine.attach(mrSource)
             mrNode = mrSource
 
+            // The monitor's correction: a source that only copies the block renderSource built this cycle
+            // (preLimitMix pulls bus 0 before bus 2).
+            let corr = AVAudioSourceNode(format: format) { [weak self] isSilence, timestamp, frameCount, audioBufferList in
+                guard let self = self else {
+                    isSilence.pointee = true
+                    return noErr
+                }
+                return self.renderCorr(isSilence: isSilence, timestamp: timestamp,
+                                       frameCount: frameCount, audioBufferList: audioBufferList)
+            }
+            engine.attach(corr)
+            corrNode = corr
+
             engine.connect(source, to: eq, format: format)
             engine.connect(eq, to: reverb, format: format)
             engine.connect(reverb, to: preLimitMix, fromBus: 0, toBus: 0, format: format)
             engine.connect(mrSource, to: preLimitMix, fromBus: 0, toBus: 1, format: format)
+            engine.connect(corr, to: eqMon, format: format)
+            engine.connect(eqMon, to: preLimitMix, fromBus: 0, toBus: 2, format: format)
             engine.connect(preLimitMix, to: limiter, format: format)
             engine.connect(limiter, to: engine.mainMixerNode, format: format)
 
@@ -518,6 +651,11 @@ final class AudioEngine: NSObject {
             registerSessionObservers()
 
             isRunning = true
+            updateMonitor()
+            // The latencies settle a moment after the start.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                if let self = self, self.isRunning { self.updateMonitor() }
+            }
             return true
         } catch {
             NSLog("echomic: failed to start engine: \(error)")
@@ -823,6 +961,7 @@ final class AudioEngine: NSObject {
         engine.attach(reverb)
         engine.attach(preLimitMix)
         engine.attach(limiter)
+        engine.attach(eqMon)
         persistentNodesAttached = true
     }
 
@@ -855,6 +994,11 @@ final class AudioEngine: NSObject {
             engine.detach(s)
             mrNode = nil
         }
+        if let s = corrNode {
+            engine.disconnectNodeOutput(s)
+            engine.detach(s)
+            corrNode = nil
+        }
         // eq/reverb/limiter stay attached for this `engine` instance's
         // lifetime; only drop connections so start() can reconnect with a
         // new format. Detaching here would NSException-crash when stop()
@@ -863,6 +1007,7 @@ final class AudioEngine: NSObject {
         engine.disconnectNodeOutput(preLimitMix)
         engine.disconnectNodeOutput(reverb)
         engine.disconnectNodeOutput(eq)
+        engine.disconnectNodeOutput(eqMon)
 
         if engine.isRunning { engine.stop() }
 
@@ -871,6 +1016,8 @@ final class AudioEngine: NSObject {
         dspScratch = nil
         mrScratch?.deallocate()
         mrScratch = nil
+        corrScratch?.deallocate()
+        corrScratch = nil
         dspScratchCapacityFrames = 0
 
         try? AVAudioSession.sharedInstance().setActive(
@@ -889,11 +1036,14 @@ final class AudioEngine: NSObject {
         sinkNode = nil
         sourceNode = nil
         mrNode = nil
+        corrNode = nil
         ringBuffer = nil
         dspScratch?.deallocate()
         dspScratch = nil
         mrScratch?.deallocate()
         mrScratch = nil
+        corrScratch?.deallocate()
+        corrScratch = nil
         dspScratchCapacityFrames = 0
         isRunning = false
         speakerAecActive = false
@@ -903,6 +1053,12 @@ final class AudioEngine: NSObject {
     private func routeIsBuiltInSpeaker() -> Bool {
         AVAudioSession.sharedInstance().currentRoute.outputs.contains {
             $0.portType == .builtInSpeaker || $0.portType == .builtInReceiver
+        }
+    }
+
+    private func routeIsBluetooth() -> Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains {
+            $0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE
         }
     }
 
@@ -995,8 +1151,12 @@ final class AudioEngine: NSObject {
             // moment after the notification, so once more a second later).
             if self.isRunning {
                 self.updateMrRecordDelay()
+                self.updateMonitor()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                    if let self = self, self.isRunning { self.updateMrRecordDelay() }
+                    if let self = self, self.isRunning {
+                        self.updateMrRecordDelay()
+                        self.updateMonitor()
+                    }
                 }
             }
 
@@ -1169,9 +1329,42 @@ final class AudioEngine: NSObject {
         return noErr
     }
 
+    /// Monitor AVAudioSourceNode render callback, no DSP: the correction renderSource built for this very
+    /// block, else zeros. A miss (active but no matching block) leaves the full voice for that block.
+    private func renderCorr(isSilence: UnsafeMutablePointer<ObjCBool>,
+                            timestamp: UnsafePointer<AudioTimeStamp>,
+                            frameCount: AVAudioFrameCount,
+                            audioBufferList: UnsafeMutablePointer<AudioBufferList>) -> OSStatus {
+        let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+        let count = Int(frameCount)
+        let channels = channelCount
+        let active = em_active(monitor)
+
+        if active, let corr = corrScratch,
+           corrTime == timestamp.pointee.mSampleTime, corrCount == count {
+            for ch in 0..<min(channels, abl.count) {
+                guard let raw = abl[ch].mData else { continue }
+                let dst = raw.assumingMemoryBound(to: Float.self)
+                for f in 0..<count {
+                    dst[f] = corr[f * channels + ch]
+                }
+            }
+        } else {
+            if active { corrMisses += 1 }
+            for buffer in abl {
+                if let raw = buffer.mData {
+                    memset(raw, 0, Int(buffer.mDataByteSize))
+                }
+            }
+        }
+        isSilence.pointee = ObjCBool(!active)
+        return noErr
+    }
+
     /// AVAudioSourceNode render callback: pulls from the ring buffer, runs
     /// the DSP chain, and de-interleaves into the node's output buffer list.
-    private func renderSource(frameCount: AVAudioFrameCount,
+    private func renderSource(sampleTime: Float64,
+                              frameCount: AVAudioFrameCount,
                               audioBufferList: UnsafeMutablePointer<AudioBufferList>) -> OSStatus {
         let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
         let count = Int(frameCount)
@@ -1200,8 +1393,10 @@ final class AudioEngine: NSObject {
         pc_process(tuner, scratch, Int32(count), Int32(channels))
         // Speaker mode caps the input gain at 2x: the AEC cannot cancel
         // clipped output.
-        echo.process(scratch, frameCount: count,
-                     gain: min(boostEnabled ? gain : 1, speakerAecActive ? 2.0 : 4.0))
+        let echoGain = min(boostEnabled ? gain : 1, speakerAecActive ? 2.0 : 4.0)
+        // The monitor's copy of the echo loop needs the echo's input, so before echo.process.
+        em_capture(monitor, scratch, Int32(count), echoGain)
+        echo.process(scratch, frameCount: count, gain: echoGain)
         suppressor.process(scratch, frameCount: count, channels: channels)
         freqShifter.process(scratch, frameCount: count, channels: channels)
 
@@ -1214,6 +1409,19 @@ final class AudioEngine: NSObject {
             sumSq += scratch[i] * scratch[i]
         }
         currentRMSLevel = sqrt(sumSq / Float(total))
+
+        // The repeats' suppressor and shifter run on every block, active or not: run only while active,
+        // their stale state clicks at the next activation.
+        let repeats = em_repeats(monitor)
+        monSuppressor.process(repeats, frameCount: count, channels: channels)
+        monShifter.process(repeats, frameCount: count, channels: channels)
+        if em_active(monitor), let corr = corrScratch {
+            em_correction(monitor, scratch, corr, Int32(count), vol)
+            corrTime = sampleTime
+            corrCount = count
+        } else {
+            corrCount = 0
+        }
 
         for ch in 0..<min(channels, abl.count) {
             guard let raw = abl[ch].mData else { continue }

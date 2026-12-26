@@ -4,6 +4,7 @@
 
 // Relative include so no HEADER_SEARCH_PATHS build setting is needed.
 #include "../../android/app/src/main/cpp/pitch_corrector.h"
+#include "../../android/app/src/main/cpp/echo_monitor.h"
 #include "../../android/app/src/main/cpp/mr_player.h"
 #include "../../android/app/src/main/cpp/offline_fx.h"
 
@@ -121,6 +122,50 @@ bool ofx_finish(OfxHandle* h) {
 }
 
 void ofx_end(OfxHandle* h) { delete h; }
+
+struct EchoMonitorHandle {
+    EchoMonitor monitor;
+};
+
+EchoMonitorHandle* em_create(void) { return new EchoMonitorHandle(); }
+
+void em_destroy(EchoMonitorHandle* h) { delete h; }
+
+void em_prepare(EchoMonitorHandle* h, int sampleRate, int channels, int maxBlockFrames) {
+    h->monitor.prepare(sampleRate, channels, maxBlockFrames);
+}
+
+void em_reset(EchoMonitorHandle* h) { h->monitor.reset(); }
+
+void em_set_delay_ms(EchoMonitorHandle* h, float delayMs) { h->monitor.setDelayMs(delayMs); }
+
+void em_set_feedback(EchoMonitorHandle* h, float feedback) { h->monitor.setFeedback(feedback); }
+
+void em_set_tone(EchoMonitorHandle* h, float tone) { h->monitor.setTone(tone); }
+
+void em_set_reverb_mix(EchoMonitorHandle* h, float mix) { h->monitor.setReverbMix(mix); }
+
+void em_set_dry_gain(EchoMonitorHandle* h, float d) { h->monitor.setDryGain(d); }
+
+void em_set_enabled(EchoMonitorHandle* h, bool on) { h->monitor.setEnabled(on); }
+
+void em_set_autotune_hold(EchoMonitorHandle* h, bool held) { h->monitor.setAutotuneHold(held); }
+
+void em_set_round_trip_ms(EchoMonitorHandle* h, double ms) { h->monitor.setRoundTripMs(ms); }
+
+void em_capture(EchoMonitorHandle* h, const float* preEcho, int frames, float gain) {
+    h->monitor.capture(preEcho, frames, gain);
+}
+
+float* em_repeats(EchoMonitorHandle* h) { return h->monitor.repeats(); }
+
+void em_correction(EchoMonitorHandle* h, const float* full, float* out, int frames, float master) {
+    h->monitor.correction(full, out, frames, master);
+}
+
+bool em_active(const EchoMonitorHandle* h) { return h->monitor.active(); }
+
+int em_advance_ms(const EchoMonitorHandle* h) { return h->monitor.advanceMs(); }
 
 struct AtomicFloat {
     std::atomic<float> v;

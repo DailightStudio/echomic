@@ -74,6 +74,34 @@ bool ofx_finish(OfxHandle* _Nonnull h);
 // Frees the session (closes the file unpatched if ofx_finish was not reached).
 void ofx_end(OfxHandle* _Nullable h);
 
+// Bluetooth "echo and reverb only" correction signal (android/app/src/main/cpp/echo_monitor.h).
+// prepare / reset: control thread, streams stopped. Setters: any thread (atomic). capture / repeats /
+// correction / active: render thread only, no allocation/locking.
+typedef struct EchoMonitorHandle EchoMonitorHandle;
+
+EchoMonitorHandle* _Nonnull em_create(void);
+void em_destroy(EchoMonitorHandle* _Nullable h);
+// Allocates.
+void em_prepare(EchoMonitorHandle* _Nonnull h, int sampleRate, int channels, int maxBlockFrames);
+void em_reset(EchoMonitorHandle* _Nonnull h);
+void em_set_delay_ms(EchoMonitorHandle* _Nonnull h, float delayMs);
+void em_set_feedback(EchoMonitorHandle* _Nonnull h, float feedback);
+void em_set_tone(EchoMonitorHandle* _Nonnull h, float tone);
+void em_set_reverb_mix(EchoMonitorHandle* _Nonnull h, float mix);
+void em_set_dry_gain(EchoMonitorHandle* _Nonnull h, float d);
+void em_set_enabled(EchoMonitorHandle* _Nonnull h, bool on);
+void em_set_autotune_hold(EchoMonitorHandle* _Nonnull h, bool held);
+void em_set_round_trip_ms(EchoMonitorHandle* _Nonnull h, double ms);
+// Every block, with the echo's input (interleaved) and gain.
+void em_capture(EchoMonitorHandle* _Nonnull h, const float* _Nonnull preEcho, int frames, float gain);
+// Interleaved repeats of the last em_capture; may be processed in place. Valid after em_prepare.
+float* _Nonnull em_repeats(EchoMonitorHandle* _Nonnull h);
+// full, out: interleaved, the block given to the last em_capture.
+void em_correction(EchoMonitorHandle* _Nonnull h, const float* _Nonnull full, float* _Nonnull out,
+                   int frames, float master);
+bool em_active(const EchoMonitorHandle* _Nonnull h);
+int em_advance_ms(const EchoMonitorHandle* _Nonnull h);
+
 // Lock-free float cell for main-thread -> render-thread parameter handoff
 // (std::atomic<float>, relaxed store/load; same design as the Android echo
 // params). Create/destroy on the control thread only; store/load any thread.
