@@ -51,6 +51,44 @@ void main() {
     });
   });
 
+  group('bluetooth monitor parameters', () {
+    Map<String, Object> params = {};
+    setUp(() => Analytics.logTap = (_, p) => params = p);
+    tearDown(() => Analytics.logTap = null);
+
+    test('echo_latency has the raw readings and the switch on bluetooth', () {
+      Analytics.echoLatency(AudioOutput.bluetooth, false, 188.6,
+          outMs: 160.4, btMonitor: true);
+      expect(params['lat_ms'], 189);
+      expect(params['out_ms'], 160);
+      expect(params['bt_monitor'], 'on');
+      expect(params['latency_bucket'], '100-200');
+    });
+
+    test('echo_latency drops unusable readings and other routes', () {
+      Analytics.echoLatency(AudioOutput.bluetooth, false, double.nan);
+      for (final key in ['lat_ms', 'out_ms', 'bt_monitor']) {
+        expect(params.containsKey(key), isFalse, reason: key);
+      }
+      Analytics.echoLatency(AudioOutput.wired, false, 30, outMs: 10);
+      for (final key in ['lat_ms', 'out_ms', 'bt_monitor']) {
+        expect(params.containsKey(key), isFalse, reason: key);
+      }
+    });
+
+    test('echo_stop has bt_monitor only when it is passed', () {
+      void stop(bool? btMonitor) => Analytics.echoStop(
+          'user', null, AudioOutput.bluetooth, false,
+          freqShift: true, btMonitor: btMonitor);
+      stop(false);
+      expect(params['bt_monitor'], 'off');
+      stop(true);
+      expect(params['bt_monitor'], 'on');
+      stop(null);
+      expect(params.containsKey('bt_monitor'), isFalse);
+    });
+  });
+
   group('Analytics.saveFail', () {
     tearDown(() => Analytics.logTap = null);
 

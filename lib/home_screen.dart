@@ -78,6 +78,9 @@ const String _kFreqShiftKey = 'freqShift2';
 // Speaker mode: platform echo cancellation while the built-in speaker plays.
 const String _kSpeakerAecKey = 'speakerAec';
 const bool _kDefaultSpeakerAec = true;
+// Bluetooth: hear the echo and reverb without the late dry voice. Off until
+// asked for, and not part of the advanced reset.
+const String _kBtMonitorKey = 'btMonitor';
 // Echo-feedback ceiling in speaker mode: the comb's peak gain is 1/(1-fb), so
 // 0.35 (the karaoke preset) is +3.7 dB and leaves the frequency shifter's
 // ~6 dB anti-howl margin intact. The stored/UI value is left alone.
@@ -184,6 +187,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _speakerAecAuto = _kDefaultSpeakerAec; // user policy
   bool _reminderEnabled = true;
   bool _speakerAec = false; // what the engine is actually running
+  bool _btMonitor = false; // the user's switch, see [_btMonitorLive]
+  bool _btMonitorSupported = false; // what the platform says it can do
   // Level updates arrive every 50 ms; only the meter listens so the rest of
   // the screen (header image filter, ten sliders) is not rebuilt each time.
   final ValueNotifier<double> _rmsLevel = ValueNotifier(0.0); // 0.0~1.0 선형
@@ -349,6 +354,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 session?.output ?? _output,
                 session?.speakerAec ?? _speakerAec,
                 freqShift: _freqShiftEnabled,
+                btMonitor: _btMonitorParam(session?.output ?? _output),
               );
               var lapsed = false;
               _mr.setRunning(false);
@@ -624,17 +630,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _applyRoute(RouteInfo info) {
     if (!mounted) return;
-    final wasSpeakerOut = _output == AudioOutput.speaker;
+    final wasCapped = _capFeedback;
     final wasSpeakerAec = _speakerAec;
     _mr.onRoute(info.output);
     setState(() {
       _output = info.output;
       _latencyMs = info.latencyMs;
       _speakerAec = info.speakerAec;
+      _btMonitorSupported = info.btMonitorSupported;
       if (_running) _status = _runningStatus();
     });
-    if (info.speakerAec != wasSpeakerAec ||
-        (info.output == AudioOutput.speaker) != wasSpeakerOut) {
+    if (info.speakerAec != wasSpeakerAec || _capFeedback != wasCapped) {
       _sendFeedback();
     }
   }
@@ -642,7 +648,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // The one place route advice is given while singing (no snackbars).
   String? get _routeTip => switch (_output) {
         AudioOutput.speaker => '이어폰을 연결하면 하울링 없이 더 크게 들을 수 있어요',
-        AudioOutput.bluetooth => '블루투스 때문에 목소리가 늦게 들려요. 유선 이어폰은 지연이 더 짧아요',
+        AudioOutput.bluetooth => '블루투스 때문에 소리가 늦게 들려요. 유선 이어폰은 지연이 더 짧아요',
         _ => null,
       };
 
@@ -650,8 +656,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // speaker mode (AEC) is on: the loop gain is what howls.
   bool get _onSpeaker => _output == AudioOutput.speaker;
 
+  // Echo only is taking effect. The Bluetooth output may be a loudspeaker, and
+  // nothing tells: it is capped like the phone's own. Only what is sent is
+  // capped, the stored value is left alone.
+  bool get _btMonitorLive =>
+      _btMonitor && _btMonitorSupported && _output == AudioOutput.bluetooth;
+  bool get _capFeedback => _onSpeaker || _btMonitorLive;
+
+  // The switch's analytics value: null where it was not on offer.
+  bool? _btMonitorParam(AudioOutput output) =>
+      output == AudioOutput.bluetooth && _btMonitorSupported ? _btMonitor : null;
+
   Future<void> _sendFeedback() =>
-      _engine.setEchoFeedback(effectiveFeedback(_echoFeedback, _onSpeaker));
+      _engine.setEchoFeedback(effectiveFeedback(_echoFeedback, _capFeedback));
 
   // [since]: the _routeEvents count when this read was asked for; defaults to
   // now. Delayed reads pass the count from when they were scheduled.
@@ -703,7 +720,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (!mounted || !_running || sample != _latencyTimer) return;
       _latencyTimer = null;
       Analytics.echoLatency(_output, _speakerAec, info?.latencyMs,
-          estimated: info?.latencyEstimated ?? false);
+          estimated: info?.latencyEstimated ?? false,
+          outMs: info?.outLatencyMs,
+          btMonitor: _btMonitorParam(_output));
     });
   }
 
@@ -768,6 +787,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
       _freqShiftEnabled = p.getBool(_kFreqShiftKey) ?? _kDefaultFreqShift;
       _speakerAecAuto = p.getBool(_kSpeakerAecKey) ?? _kDefaultSpeakerAec;
+      _btMonitor = p.getBool(_kBtMonitorKey) ?? false;
       _pitchView = p.getBool(_kPitchViewKey) ?? true;
     });
     if (fellBack) _savePrefs();
@@ -790,6 +810,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     await p.setBool(_kFreqShiftKey, _freqShiftEnabled);
     await p.setBool(_kSpeakerAecKey, _speakerAecAuto);
+    await p.setBool(_kBtMonitorKey, _btMonitor);
     await p.setBool(_kPitchViewKey, _pitchView);
   }
 
@@ -840,7 +861,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   // Only worth saying when the slider asks for more than the speaker allows.
   bool get _capActive =>
-      _onSpeaker &&
+      _capFeedback &&
       (_echoFeedback * 100).round() > (kSpeakerMaxFeedback * 100).round();
 
   bool _isPresetActive(_Preset p) =>
@@ -1274,6 +1295,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             session?.output ?? _output,
             session?.speakerAec ?? false,
             freqShift: _freqShiftEnabled,
+            btMonitor: _btMonitorParam(session?.output ?? _output),
           );
           if (played != null) {
             _afterUserStop(played, pitchScore).whenComplete(over);
@@ -1329,6 +1351,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         }
         await _engine.setFrequencyShift(_freqShiftEnabled);
         await _engine.setSpeakerAec(_speakerAecAuto);
+        await _engine.setBtMonitor(_btMonitor);
 
         final bool ok = await _engine.start();
         engineStarted = ok;
@@ -1492,6 +1515,32 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                   ),
                                 ),
                               ],
+                            ),
+                          ),
+                        if (_running &&
+                            _output == AudioOutput.bluetooth &&
+                            _btMonitorSupported)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                            child: SwitchListTile(
+                              key: const Key('btMonitorSwitch'),
+                              title: const Text('목소리 울림만 듣기'),
+                              subtitle: Text(_btMonitor
+                                  ? '에코와 리버브만 들려요. 녹음에는 목소리도 들어가요. 원음에서는 목소리가 그대로 들려요'
+                                  : '늦게 들리는 내 목소리를 빼고 에코와 리버브만 들려줘요'),
+                              value: _btMonitor,
+                              // A take begun without it is recorded from what
+                              // is played: not on until that take ends.
+                              onChanged: _recording && !_btMonitor
+                                  ? null
+                                  : (v) {
+                                      setState(() => _btMonitor = v);
+                                      _engine.setBtMonitor(v);
+                                      _sendFeedback();
+                                      _savePrefs();
+                                    },
+                              contentPadding: EdgeInsets.zero,
+                              dense: true,
                             ),
                           ),
                         if (_running && _pitchView) ...[
@@ -1869,7 +1918,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                         volume: _masterVolume,
                                         echo: _echoFeedback,
                                         capNote: _capActive
-                                            ? '스피커에서는 에코 반복이 최대 ${(kSpeakerMaxFeedback * 100).round()}%예요'
+                                            ? '${_onSpeaker ? '스피커에서는' : '울림만 듣기에서는'} 에코 반복이 최대 ${(kSpeakerMaxFeedback * 100).round()}%예요'
                                             : null,
                                         stacked: plan.stacked,
                                         onVolume: _onVolume,

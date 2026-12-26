@@ -47,14 +47,22 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   MockStreamHandlerEventSink? sink;
   var nativeRoute = <String, Object?>{};
+  final calls = <MethodCall>[];
+  var noBtMonitor = false; // the platform has no setBtMonitor (Android)
 
   setUp(() {
     mockConsent();
     nativeRoute = {};
+    calls.clear();
+    noBtMonitor = false;
     SharedPreferences.setMockInitialValues({'guideShown': true});
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(_audio, (call) async {
+      calls.add(call);
+      if (call.method == 'setBtMonitor' && noBtMonitor) {
+        throw MissingPluginException();
+      }
       if (call.method == 'routeInfo') return nativeRoute;
       if (call.method == 'start' || call.method == 'startRecording') {
         return true;
@@ -94,11 +102,12 @@ void main() {
   }
 
   Future<void> route(WidgetTester tester, String output, String mode,
-      {double? latencyMs}) async {
+      {double? latencyMs, bool btMonitorSupported = false}) async {
     nativeRoute = {
       'output': output,
       'mode': mode,
       if (latencyMs != null) 'latencyMs': latencyMs,
+      if (btMonitorSupported) 'btMonitorSupported': true,
     };
     await emit(tester, {'type': 'route', ...nativeRoute});
     await tester.pump(const Duration(milliseconds: 800));
@@ -346,6 +355,160 @@ void main() {
       expect(find.bySemanticsLabel('끝내기'), findsOneWidget);
       expect(find.bySemanticsLabel('정지'), findsNothing);
       expect(find.byIcon(Icons.stop_rounded), findsOneWidget);
+    });
+  });
+
+  group('bluetooth echo-only monitor', () {
+    final tile = find.byKey(const Key('btMonitorSwitch'));
+    SwitchListTile tileOf(WidgetTester tester) =>
+        tester.widget<SwitchListTile>(tile);
+    List<Object?> sent(String method, String arg) => [
+          for (final c in calls)
+            if (c.method == method) (c.arguments as Map)[arg]
+        ];
+
+    Future<void> flip(WidgetTester tester) async {
+      await tester.ensureVisible(tile);
+      await tester.pump();
+      await tester.tap(tile);
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
+    }
+
+    testWidgets('the switch is there only on a supported bluetooth session',
+        (tester) async {
+      await pumpHome(tester);
+      await route(tester, 'bluetooth', 'raw', btMonitorSupported: true);
+      expect(tile, findsNothing, reason: 'stopped');
+
+      await emit(tester, {'type': 'state', 'running': true});
+      for (final output in ['speaker', 'wired', 'other']) {
+        await route(tester, output, 'raw', btMonitorSupported: true);
+        expect(tile, findsNothing, reason: output);
+      }
+      await route(tester, 'bluetooth', 'raw');
+      expect(tile, findsNothing, reason: 'unsupported');
+
+      await route(tester, 'bluetooth', 'raw', btMonitorSupported: true);
+      expect(tile, findsOneWidget);
+      expect(tileOf(tester).value, isFalse);
+      expect(find.text('목소리 울림만 듣기'), findsOneWidget);
+      expect(find.text('늦게 들리는 내 목소리를 빼고 에코와 리버브만 들려줘요'), findsOneWidget);
+    });
+
+    testWidgets('a tap tells native and persists; the tip stays, no snackbar',
+        (tester) async {
+      await pumpHome(tester, running: true);
+      await route(tester, 'bluetooth', 'raw', btMonitorSupported: true);
+      expect(find.textContaining('블루투스 때문에'), findsOneWidget);
+      await flip(tester);
+      expect(sent('setBtMonitor', 'on'), [true]);
+      expect(tileOf(tester).value, isTrue);
+      expect(find.textContaining('에코와 리버브만 들려요.'), findsOneWidget);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getBool('btMonitor'), isTrue);
+      expect(find.textContaining('블루투스 때문에'), findsOneWidget);
+      expect(find.byType(SnackBar), findsNothing);
+    });
+
+    testWidgets('mode on caps what is sent, never what is stored',
+        (tester) async {
+      SharedPreferences.setMockInitialValues(
+          {'guideShown': true, 'echoFeedback': 0.55});
+      await pumpHome(tester, running: true);
+      Object? last() => sent('setEchoFeedback', 'feedback').last;
+      final note = find.byKey(const Key('speakerCapNote'));
+
+      await route(tester, 'bluetooth', 'raw', btMonitorSupported: true);
+      expect(note, findsNothing);
+      await flip(tester);
+      expect(last(), kSpeakerMaxFeedback);
+      expect(tester.widget<Text>(note).data, '울림만 듣기에서는 에코 반복이 최대 35%예요');
+      await flip(tester);
+      expect(last(), 0.55);
+      expect(note, findsNothing);
+      await flip(tester);
+
+      await route(tester, 'wired', 'raw', btMonitorSupported: true);
+      expect(last(), 0.55);
+      await route(tester, 'bluetooth', 'raw', btMonitorSupported: true);
+      expect(last(), kSpeakerMaxFeedback);
+      calls.clear();
+      await route(tester, 'speaker', 'raw', btMonitorSupported: true);
+      expect(sent('setEchoFeedback', 'feedback').where((f) => f != 0.35),
+          isEmpty);
+      expect(tester.widget<Text>(note).data, '스피커에서는 에코 반복이 최대 35%예요');
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getDouble('echoFeedback'), 0.55);
+    });
+
+    testWidgets('no switching on during a take; switching off is allowed',
+        (tester) async {
+      await pumpHome(tester, running: true);
+      await route(tester, 'bluetooth', 'raw', btMonitorSupported: true);
+      await emit(tester, {'type': 'record', 'recording': true});
+      expect(tileOf(tester).onChanged, isNull);
+      await emit(tester, {'type': 'record', 'recording': false});
+
+      await flip(tester);
+      await emit(tester, {'type': 'record', 'recording': true});
+      expect(tileOf(tester).onChanged, isNotNull);
+      await flip(tester);
+      expect(tileOf(tester).value, isFalse);
+      expect(tileOf(tester).onChanged, isNull);
+      expect(sent('setBtMonitor', 'on'), [true, false]);
+    });
+
+    testWidgets('the saved value is sent at start; echo_stop carries it',
+        (tester) async {
+      SharedPreferences.setMockInitialValues(
+          {'guideShown': true, 'btMonitor': true});
+      final stops = <Map<String, Object>>[];
+      Analytics.logTap = (name, p) {
+        if (name == 'echo_stop') stops.add(p);
+      };
+      addTearDown(() => Analytics.logTap = null);
+      await pumpHome(tester);
+      nativeRoute = {
+        'output': 'bluetooth',
+        'mode': 'raw',
+        'btMonitorSupported': true,
+      };
+      await tester.tap(find.bySemanticsLabel('시작'));
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await settle(tester);
+      expect(sent('setBtMonitor', 'on'), [true]);
+      expect(calls.indexWhere((c) => c.method == 'setBtMonitor'),
+          lessThan(calls.indexWhere((c) => c.method == 'start')));
+      expect(tileOf(tester).value, isTrue);
+      await emit(tester, {'type': 'state', 'running': false});
+      expect(stops.single['bt_monitor'], 'on');
+    });
+
+    testWidgets('a platform without setBtMonitor still starts', (tester) async {
+      noBtMonitor = true;
+      await pumpHome(tester);
+      await tester.tap(find.bySemanticsLabel('시작'));
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await settle(tester);
+      expect(calls.where((c) => c.method == 'start'), hasLength(1));
+      expect(find.byKey(const Key('micLivePill')), findsOneWidget);
+    });
+
+    testWidgets('the switch does not overflow a small window at large text',
+        (tester) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 2.0;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await pumpHome(tester, running: true);
+      tester.view.physicalSize = const Size(320, 640);
+      await tester.pump();
+      await route(tester, 'bluetooth', 'raw', btMonitorSupported: true);
+      await flip(tester);
+      expect(tileOf(tester).value, isTrue);
+      expect(tester.takeException(), isNull);
     });
   });
 

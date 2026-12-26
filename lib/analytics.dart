@@ -97,12 +97,20 @@ class Analytics {
   }
 
   /// [estimated]: the reading includes a guessed input latency (lat_est: 1).
+  /// On Bluetooth the readings go unbucketed too: [ms] and the platform's
+  /// output latency [outMs]. [btMonitor]: the echo-only switch, null where it
+  /// is not on offer.
   static void echoLatency(AudioOutput output, bool speakerAec, double? ms,
-          {bool estimated = false}) =>
+          {bool estimated = false, double? outMs, bool? btMonitor}) =>
       _log('echo_latency', {
         ..._echoRoute(output, speakerAec),
         'latency_bucket': latencyBucket(ms),
         if (estimated) 'lat_est': 1,
+        if (output == AudioOutput.bluetooth) ...{
+          if (latencyBucket(ms) != 'invalid') 'lat_ms': ms!.round(),
+          if (latencyBucket(outMs) != 'invalid') 'out_ms': outMs!.round(),
+        },
+        if (btMonitor != null) 'bt_monitor': btMonitor ? 'on' : 'off',
       });
 
   static String durationBucket(Duration? d) {
@@ -117,6 +125,7 @@ class Analytics {
 
   /// [reason]: 'user' for the in-app button, otherwise the native stop reason.
   /// [howls]: howl episodes the suppressor reported during the session.
+  /// [btMonitor]: as in [echoLatency].
   static void echoStop(
     String reason,
     Duration? played,
@@ -124,6 +133,7 @@ class Analytics {
     bool speakerAec, {
     required bool freqShift,
     int howls = 0,
+    bool? btMonitor,
   }) =>
       _log('echo_stop', {
         ..._echoRoute(output, speakerAec),
@@ -132,6 +142,7 @@ class Analytics {
         'duration_bucket': durationBucket(played),
         'freq_shift': freqShift ? 'on' : 'off',
         'howl_n': howls,
+        if (btMonitor != null) 'bt_monitor': btMonitor ? 'on' : 'off',
       });
 
   /// [cause]: permission_denied, permission_permanent, engine, background, error.

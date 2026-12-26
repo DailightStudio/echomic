@@ -116,6 +116,17 @@ class AudioEngine {
     await _channel.invokeMethod<void>('setAutotuneHold', {'on': on});
   }
 
+  /// Bluetooth "echo and reverb only" monitor: the dry voice is left out of
+  /// what is heard, not of the recording. A no-op where the method is missing
+  /// (Android): a throw here would break Start.
+  Future<void> setBtMonitor(bool on) async {
+    try {
+      await _channel.invokeMethod<void>('setBtMonitor', {'on': on});
+    } on MissingPluginException {
+      // Nothing to switch.
+    }
+  }
+
   /// Pitch estimation for the on-screen tuner. While on, `level` events carry
   /// `'hz'` (0 = unvoiced/silent). Costs a little CPU; turn off when hidden.
   Future<void> setPitchMonitor(bool on) =>
@@ -155,6 +166,8 @@ class RouteInfo {
     this.latencyMs,
     this.speakerAec = false,
     this.latencyEstimated = false,
+    this.btMonitorSupported = false,
+    this.outLatencyMs,
   });
 
   final AudioOutput output;
@@ -170,6 +183,12 @@ class RouteInfo {
   /// platform gave no input timestamp (Android Oboe). iOS reads both sides.
   final bool latencyEstimated;
 
+  /// The platform can play the echo and reverb without the dry voice.
+  final bool btMonitorSupported;
+
+  /// The platform's output latency alone; null when it does not send one.
+  final double? outLatencyMs;
+
   static RouteInfo fromMap(Map raw) {
     final output = switch (raw['output']) {
       'speaker' => AudioOutput.speaker,
@@ -182,6 +201,8 @@ class RouteInfo {
       latencyMs: (raw['latencyMs'] as num?)?.toDouble(),
       speakerAec: raw['mode'] == 'speaker_aec',
       latencyEstimated: raw['latencyEstimated'] == true,
+      btMonitorSupported: raw['btMonitorSupported'] == true,
+      outLatencyMs: (raw['outLatencyMs'] as num?)?.toDouble(),
     );
   }
 }
