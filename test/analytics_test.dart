@@ -88,6 +88,24 @@ void main() {
       expect(params['lat_src'], 'measured');
     });
 
+    test('echo_latency has the monitor report on bluetooth only', () {
+      void log(AudioOutput output) => Analytics.echoLatency(output, false, 190,
+          btState: BtMonitorState.missing, btMisses: 7, btProbe: 'failed');
+      log(AudioOutput.bluetooth);
+      expect(params['bt_state'], 'missing');
+      expect(params['bt_misses'], 7);
+      expect(params['bt_probe'], 'failed');
+      log(AudioOutput.wired);
+      for (final key in ['bt_state', 'bt_misses', 'bt_probe']) {
+        expect(params.containsKey(key), isFalse, reason: key);
+      }
+      // A platform that reports none of it (Android).
+      Analytics.echoLatency(AudioOutput.bluetooth, false, 190);
+      for (final key in ['bt_state', 'bt_misses', 'bt_probe']) {
+        expect(params.containsKey(key), isFalse, reason: key);
+      }
+    });
+
     test('bt_delay_measure has the readings on ok only', () {
       Analytics.btDelayMeasure('ok', measuredMs: 251.6, extraMs: -10.4);
       expect(params, {'result': 'ok', 'measured_ms': 252, 'extra_ms': -10});
@@ -129,15 +147,19 @@ void main() {
       Analytics.mrImport('pick', 'no_space', 'unknown');
     }
 
-    test('is sent from iOS as the generic failure of each event', () {
+    test('is not a save_fail on iOS, and generic in the other events', () {
       debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
       logEveryPath();
       expect(sent, {
-        'save_fail record': 'other',
-        'save_fail file_echo': 'other',
         'record_stop': 'error',
         'mr_import': 'unreadable',
       });
+    });
+
+    test('a save that failed otherwise is still sent from iOS', () {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      Analytics.saveFail('record', Analytics.saveFailReason('error'));
+      expect(sent, {'save_fail record': 'other'});
     });
 
     test('is still named on Android', () {

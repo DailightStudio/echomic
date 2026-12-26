@@ -87,6 +87,7 @@ const double _kBtMonitorMaxDelayMs = 500;
 const String _kBtDelayNotHeard =
     '소리를 잘 못 들었어요. 볼륨을 조금 올리고 폰을 스피커 가까이 두세요. 이어폰은 한쪽을 폰 마이크에 대 주세요';
 const String _kBtDelayOtherAudio = '다른 앱의 음악을 잠깐 멈추고 다시 해 주세요';
+const String _kBtDelayInterrupted = '소리가 잠깐 끊겼어요. 다시 맞춰 주세요';
 // Echo-feedback ceiling in speaker mode: the comb's peak gain is 1/(1-fb), so
 // 0.35 (the karaoke preset) is +3.7 dB and leaves the frequency shifter's
 // ~6 dB anti-howl margin intact. The stored/UI value is left alone.
@@ -193,8 +194,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _speakerAecAuto = _kDefaultSpeakerAec; // user policy
   bool _reminderEnabled = true;
   bool _speakerAec = false; // what the engine is actually running
-  bool _btMonitor = false; // the user's switch, see [_btMonitorLive]
+  bool _btMonitor = false; // the user's switch, see [_btEngaged]
   bool _btMonitorSupported = false; // what the platform says it can do
+  BtMonitorState _btState = BtMonitorState.off; // what it says it is doing
   bool? _btDelayMeasured; // RouteInfo.btDelayMeasured of the current output
   bool _btDelayBusy = false; // a measurement has not answered yet
   String? _btDelayFail; // why the last one heard nothing
@@ -322,13 +324,25 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             });
             _announceCut(saved);
           } else if (type == 'route') {
-            _routeEvents++;
-            _dropBtDelayFail();
-            _applyRoute(RouteInfo.fromMap(event));
-            _refreshRouteAfterSwitch();
-            // The streams reopen after the event: only a read taken once they
-            // have settled is worth remembering (see _refreshRoute).
-            if (_running) _scheduleLatencySample();
+            final info = RouteInfo.fromMap(event);
+            // The platform also sends this when only btMonitorState changes.
+            // Same route and streams then: a failed measurement keeps its line
+            // and the latency is not read again.
+            final stateOnly = info.output == _output &&
+                info.speakerAec == _speakerAec &&
+                info.btDelayMeasured == _btDelayMeasured &&
+                (info.btMonitorState ?? BtMonitorState.off) != _btState;
+            if (stateOnly) {
+              _applyRoute(info);
+            } else {
+              _routeEvents++;
+              _dropBtDelayFail();
+              _applyRoute(info);
+              _refreshRouteAfterSwitch();
+              // The streams reopen after the event: only a read taken once they
+              // have settled is worth remembering (see _refreshRoute).
+              if (_running) _scheduleLatencySample();
+            }
           } else if (type == 'mr') {
             _mr.onMrEvent(event);
           } else if (type == 'state') {
@@ -650,6 +664,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _speakerAec = info.speakerAec;
       _btMonitorSupported = info.btMonitorSupported;
       _btDelayMeasured = info.btDelayMeasured;
+      _btState = info.btMonitorState ?? BtMonitorState.off;
       if (_running) _status = _runningStatus();
     });
     if (info.speakerAec != wasSpeakerAec || _capFeedback != wasCapped) {
@@ -668,12 +683,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // speaker mode (AEC) is on: the loop gain is what howls.
   bool get _onSpeaker => _output == AudioOutput.speaker;
 
-  // Echo only is taking effect. The Bluetooth output may be a loudspeaker, and
-  // nothing tells: it is capped like the phone's own. Only what is sent is
-  // capped, the stored value is left alone.
-  bool get _btMonitorLive =>
-      _btMonitor && _btMonitorSupported && _output == AudioOutput.bluetooth;
-  bool get _capFeedback => _onSpeaker || _btMonitorLive;
+  // Echo only is engaged, as the platform says: the switch and the route alone
+  // do not tell. The Bluetooth output may be a loudspeaker, and nothing tells:
+  // it is capped like the phone's own, also while the correction is missing and
+  // may come back any moment. Only what is sent is capped, the stored value is
+  // left alone.
+  bool get _btEngaged =>
+      _btState == BtMonitorState.on || _btState == BtMonitorState.missing;
+  bool get _capFeedback => _onSpeaker || _btEngaged;
 
   // The switch's analytics value: null where it was not on offer.
   bool? _btMonitorParam(AudioOutput output) =>
@@ -690,7 +707,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   // The button only: the chirps are audible, so never on its own. The platform
-  // refuses or cancels by itself; only "heard nothing" is worth a line.
+  // refuses or cancels by itself; only "heard nothing" and "chirps lost" are
+  // worth a line.
   Future<void> _measureBtDelay() async {
     if (_btDelayBusy) return;
     final epoch = _btDelayEpoch;
@@ -704,8 +722,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (!mounted) return;
     setState(() {
       _btDelayBusy = false;
-      if (r.reason == 'notHeard' && epoch == _btDelayEpoch) {
+      if (epoch != _btDelayEpoch) return;
+      if (r.reason == 'notHeard') {
         _btDelayFail = r.otherAudio ? _kBtDelayOtherAudio : _kBtDelayNotHeard;
+      } else if (r.reason == 'interrupted') {
+        _btDelayFail = _kBtDelayInterrupted;
       }
     });
   }
@@ -759,7 +780,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final info = await _engine.routeInfo();
       if (sample != null && sample != _latencyTimer) return null;
       _applyRoute(info);
-      if (sample != null && _routeEvents == asked) {
+      // A measured Bluetooth delay belongs to that one device, the memory to
+      // every Bluetooth output: not kept for the next start.
+      if (sample != null &&
+          _routeEvents == asked &&
+          info.btDelayMeasured != true) {
         unawaited(
             _latency.record(info.output, info.latencyMs, aec: info.speakerAec));
       }
@@ -801,7 +826,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           estimated: info?.latencyEstimated ?? false,
           outMs: info?.outLatencyMs,
           btMonitor: _btMonitorParam(_output),
-          btDelayMeasured: info?.btDelayMeasured ?? false);
+          btDelayMeasured: info?.btDelayMeasured ?? false,
+          btState: info?.btMonitorState,
+          btMisses: info?.btMonitorMisses,
+          btProbe: info?.btMonitorProbe);
     });
   }
 
@@ -1254,6 +1282,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // level.
   void _resetLiveState() {
     _dropBtDelayFail();
+    _btState = BtMonitorState.off; // the next session reports its own
     if (_tuneOn) _setTune(pressed: false, latched: false);
     _rmsLevel.value = 0.0;
     _setPitchMonitor(false);
@@ -1605,9 +1634,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             child: SwitchListTile(
                               key: const Key('btMonitorSwitch'),
                               title: const Text('목소리 울림만 듣기'),
-                              subtitle: Text(_btMonitor
-                                  ? '에코와 리버브만 들려요. 녹음에는 목소리도 들어가요. 원음에서는 목소리가 그대로 들려요'
-                                  : '늦게 들리는 내 목소리를 빼고 에코와 리버브만 들려줘요'),
+                              // Echo and reverb only is promised in `on` alone.
+                              subtitle: Text(!_btMonitor
+                                  ? '늦게 들리는 내 목소리를 빼고 에코와 리버브만 들려줘요'
+                                  : switch (_btState) {
+                                      BtMonitorState.on =>
+                                        '에코와 리버브만 들려요. 녹음에는 목소리도 들어가요. 원음에서는 목소리가 그대로 들려요',
+                                      BtMonitorState.held => '녹음이 끝나면 적용돼요',
+                                      BtMonitorState.missing ||
+                                      BtMonitorState.off =>
+                                        '지금은 원래 목소리도 같이 들려요',
+                                    }),
                               value: _btMonitor,
                               // A take begun without it is recorded from what
                               // is played: not on until that take ends.
@@ -1615,8 +1652,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                   ? null
                                   : (v) {
                                       setState(() => _btMonitor = v);
+                                      // The cap follows the state the
+                                      // platform then reports.
                                       _engine.setBtMonitor(v);
-                                      _sendFeedback();
                                       _savePrefs();
                                     },
                               contentPadding: EdgeInsets.zero,
@@ -1624,7 +1662,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             ),
                           ),
                         if (_running &&
-                            _btMonitorLive &&
+                            _btEngaged &&
                             _btDelayMeasured != null)
                           Padding(
                             padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),

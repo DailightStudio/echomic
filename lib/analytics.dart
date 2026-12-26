@@ -53,6 +53,8 @@ class Analytics {
   static void _log(String name, Map<String, Object> params) {
     // Apple's required reason E174.1 (ios/Runner/PrivacyInfo.xcprivacy): what
     // the disk space says, or anything derived from it, stays on the device.
+    // Events about something else are sent under their generic failure;
+    // [saveFail] is not sent at all.
     if (defaultTargetPlatform == TargetPlatform.iOS) {
       params = params.map((k, v) =>
           MapEntry(k, v == 'no_space' ? _genericReason[name] ?? 'other' : v));
@@ -113,12 +115,17 @@ class Analytics {
   /// On Bluetooth the readings go unbucketed too: [ms] and the platform's
   /// output latency [outMs]. [btMonitor]: the echo-only switch, null where it
   /// is not on offer. [btDelayMeasured]: [ms] includes a measured Bluetooth
-  /// delay (lat_src).
+  /// delay (lat_src). [btState], [btMisses], [btProbe]: what the echo-only
+  /// monitor reports, null where the platform does not (bt_state, bt_misses,
+  /// bt_probe).
   static void echoLatency(AudioOutput output, bool speakerAec, double? ms,
           {bool estimated = false,
           double? outMs,
           bool? btMonitor,
-          bool btDelayMeasured = false}) =>
+          bool btDelayMeasured = false,
+          BtMonitorState? btState,
+          int? btMisses,
+          String? btProbe}) =>
       _log('echo_latency', {
         ..._echoRoute(output, speakerAec),
         'latency_bucket': latencyBucket(ms),
@@ -127,6 +134,9 @@ class Analytics {
           if (latencyBucket(ms) != 'invalid') 'lat_ms': ms!.round(),
           if (latencyBucket(outMs) != 'invalid') 'out_ms': outMs!.round(),
           'lat_src': btDelayMeasured ? 'measured' : 'reported',
+          if (btState != null) 'bt_state': btState.name,
+          if (btMisses != null) 'bt_misses': btMisses,
+          if (btProbe != null) 'bt_probe': btProbe,
         },
         if (btMonitor != null) 'bt_monitor': btMonitor ? 'on' : 'off',
       });
@@ -189,10 +199,14 @@ class Analytics {
         'mr': mr ? 1 : 0,
       });
   /// A save that did not work out. [source]: record | file_echo; [reason]:
-  /// no_space | other (see [saveFailReason]); iOS never sends no_space, here or
-  /// in any other event (see [_log]).
-  static void saveFail(String source, String reason) =>
-      _log('save_fail', {'source': source, 'reason': reason});
+  /// no_space | other (see [saveFailReason]). iOS does not send a full disk at
+  /// all: an event under another reason would still tell of it (see [_log]).
+  static void saveFail(String source, String reason) {
+    if (reason == 'no_space' && defaultTargetPlatform == TargetPlatform.iOS) {
+      return;
+    }
+    _log('save_fail', {'source': source, 'reason': reason});
+  }
 
   /// The `save_fail` reason for a native code: `no_space` stays (Android), the
   /// rest is `other`.

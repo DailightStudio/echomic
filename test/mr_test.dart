@@ -1347,7 +1347,11 @@ void main() {
       SharedPreferences.setMockInitialValues(
           {'guideShown': true, 'btMonitor': true});
       routeOutput = 'bluetooth';
-      routeExtra = {'btMonitorSupported': true, 'btDelayMeasured': false};
+      routeExtra = {
+        'btMonitorSupported': true,
+        'btDelayMeasured': false,
+        'btMonitorState': 'on',
+      };
       nativeFiles = [_file('a.mp3')];
       await pumpHome(tester);
       await loadFromRecent(tester);

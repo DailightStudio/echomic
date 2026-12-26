@@ -110,16 +110,30 @@ void main() {
   Future<void> route(WidgetTester tester, String output, String mode,
       {double? latencyMs,
       bool btMonitorSupported = false,
-      bool? btDelayMeasured}) async {
+      bool? btDelayMeasured,
+      Object? btState,
+      int? btMisses,
+      String? btProbe}) async {
     nativeRoute = {
       'output': output,
       'mode': mode,
       if (latencyMs != null) 'latencyMs': latencyMs,
       if (btMonitorSupported) 'btMonitorSupported': true,
       if (btDelayMeasured != null) 'btDelayMeasured': btDelayMeasured,
+      if (btState != null) 'btMonitorState': btState,
+      if (btMisses != null) 'btMonitorMisses': btMisses,
+      if (btProbe != null) 'btMonitorProbe': btProbe,
     };
     await emit(tester, {'type': 'route', ...nativeRoute});
     await tester.pump(const Duration(milliseconds: 800));
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+
+  // What the platform pushes when only the monitor's state changes.
+  Future<void> push(WidgetTester tester, String state) async {
+    nativeRoute = {...nativeRoute, 'btMonitorState': state};
+    await emit(tester, {'type': 'route', ...nativeRoute});
     await tester.runAsync(() => Future<void>.delayed(Duration.zero));
     await tester.pump(const Duration(milliseconds: 100));
   }
@@ -414,6 +428,7 @@ void main() {
       await flip(tester);
       expect(sent('setBtMonitor', 'on'), [true]);
       expect(tileOf(tester).value, isTrue);
+      await push(tester, 'on');
       expect(find.textContaining('에코와 리버브만 들려요.'), findsOneWidget);
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getBool('btMonitor'), isTrue);
@@ -432,16 +447,20 @@ void main() {
       await route(tester, 'bluetooth', 'raw', btMonitorSupported: true);
       expect(note, findsNothing);
       await flip(tester);
+      await push(tester, 'on');
       expect(last(), kSpeakerMaxFeedback);
       expect(tester.widget<Text>(note).data, '울림만 듣기에서는 에코 반복이 최대 35%예요');
       await flip(tester);
+      await push(tester, 'off');
       expect(last(), 0.55);
       expect(note, findsNothing);
       await flip(tester);
+      await push(tester, 'on');
 
       await route(tester, 'wired', 'raw', btMonitorSupported: true);
       expect(last(), 0.55);
-      await route(tester, 'bluetooth', 'raw', btMonitorSupported: true);
+      await route(tester, 'bluetooth', 'raw',
+          btMonitorSupported: true, btState: 'on');
       expect(last(), kSpeakerMaxFeedback);
       calls.clear();
       await route(tester, 'speaker', 'raw', btMonitorSupported: true);
@@ -514,10 +533,115 @@ void main() {
       await pumpHome(tester, running: true);
       tester.view.physicalSize = const Size(320, 640);
       await tester.pump();
-      await route(tester, 'bluetooth', 'raw', btMonitorSupported: true);
+      await route(tester, 'bluetooth', 'raw',
+          btMonitorSupported: true, btDelayMeasured: false);
       await flip(tester);
       expect(tileOf(tester).value, isTrue);
+      for (final state in ['held', 'missing', 'on']) {
+        await push(tester, state);
+        expect(tester.takeException(), isNull, reason: state);
+      }
+      final button = find.byKey(const Key('btDelayButton'));
+      await tester.ensureVisible(button);
+      await tester.pump();
+      await tester.tap(button);
+      await tester.pump(const Duration(milliseconds: 100));
+      measure!.complete({'reason': 'interrupted'});
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
+      expect(find.text('소리가 잠깐 끊겼어요. 다시 맞춰 주세요'), findsOneWidget);
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('the state the platform reports drives text, cap and measure',
+        (tester) async {
+      SharedPreferences.setMockInitialValues(
+          {'guideShown': true, 'btMonitor': true, 'echoFeedback': 0.55});
+      const promise =
+          '에코와 리버브만 들려요. 녹음에는 목소리도 들어가요. 원음에서는 목소리가 그대로 들려요';
+      const held = '녹음이 끝나면 적용돼요';
+      const full = '지금은 원래 목소리도 같이 들려요';
+      await pumpHome(tester, running: true);
+      await route(tester, 'bluetooth', 'raw',
+          btMonitorSupported: true, btDelayMeasured: false);
+      Object? last() => sent('setEchoFeedback', 'feedback').lastOrNull ?? 0.55;
+      final button = find.byKey(const Key('btDelayButton'));
+
+      // No key at all, and one this version does not know, count as off.
+      void expectState(String? state, String subtitle, bool engaged) {
+        final why = '$state';
+        expect((tileOf(tester).subtitle! as Text).data, subtitle, reason: why);
+        expect(last(), engaged ? kSpeakerMaxFeedback : 0.55, reason: why);
+        expect(find.byKey(const Key('speakerCapNote')),
+            engaged ? findsOneWidget : findsNothing,
+            reason: why);
+        expect(button, engaged ? findsOneWidget : findsNothing, reason: why);
+      }
+
+      expectState(null, full, false);
+      for (final (state, subtitle, engaged) in [
+        ('on', promise, true),
+        ('held', held, false),
+        ('missing', full, true),
+        ('off', full, false),
+        ('on', promise, true),
+        ('later', full, false),
+      ]) {
+        await push(tester, state);
+        expectState(state, subtitle, engaged);
+      }
+    });
+
+    testWidgets('a stop forgets the state; the next session reports its own',
+        (tester) async {
+      SharedPreferences.setMockInitialValues(
+          {'guideShown': true, 'btMonitor': true});
+      await pumpHome(tester, running: true);
+      await route(tester, 'bluetooth', 'raw',
+          btMonitorSupported: true, btState: 'on');
+      await emit(tester, {'type': 'state', 'running': false});
+      nativeRoute = {...nativeRoute}..remove('btMonitorState');
+      await emit(tester, {'type': 'state', 'running': true});
+      await tester.pump(const Duration(milliseconds: 100));
+      expect((tileOf(tester).subtitle! as Text).data, '지금은 원래 목소리도 같이 들려요');
+    });
+
+    testWidgets('echo_latency carries what the monitor reports', (tester) async {
+      final events = <Map<String, Object>>[];
+      Analytics.logTap = (name, p) {
+        if (name == 'echo_latency') events.add(p);
+      };
+      addTearDown(() => Analytics.logTap = null);
+      await pumpHome(tester, running: true);
+      await route(tester, 'bluetooth', 'raw',
+          latencyMs: 200,
+          btMonitorSupported: true,
+          btState: 'held',
+          btMisses: 3,
+          btProbe: 'ok');
+      await settle(tester);
+      expect(events.single['bt_state'], 'held');
+      expect(events.single['bt_misses'], 3);
+      expect(events.single['bt_probe'], 'ok');
+
+      // A change of state is not a new route: nothing is read or logged again.
+      await push(tester, 'on');
+      await settle(tester);
+      expect(events, hasLength(1));
+    });
+
+    testWidgets('only an unmeasured bluetooth latency is remembered',
+        (tester) async {
+      await pumpHome(tester, running: true);
+      final prefs = await SharedPreferences.getInstance();
+      await route(tester, 'bluetooth', 'raw',
+          latencyMs: 320, btDelayMeasured: true);
+      await settle(tester);
+      expect(prefs.getInt('latencyMs.bluetooth'), isNull);
+      await route(tester, 'bluetooth', 'raw',
+          latencyMs: 180, btDelayMeasured: false);
+      await settle(tester);
+      expect(prefs.getInt('latencyMs.bluetooth'), 180);
     });
   });
 
@@ -544,10 +668,13 @@ void main() {
         ((buttonOf(tester).child) as Text).data!;
 
     Future<void> bt(WidgetTester tester,
-            {bool? measured = false, double? latencyMs}) =>
+            {bool? measured = false,
+            double? latencyMs,
+            String state = 'on'}) =>
         route(tester, 'bluetooth', 'raw',
             btMonitorSupported: true,
             btDelayMeasured: measured,
+            btState: state,
             latencyMs: latencyMs);
 
     Future<void> tap(WidgetTester tester) async {
@@ -577,13 +704,14 @@ void main() {
       await bt(tester);
       expect(button, findsNothing, reason: 'stopped');
       await emit(tester, {'type': 'state', 'running': true});
-      await bt(tester);
+      await bt(tester, state: 'off');
       expect(button, findsNothing, reason: 'switch off');
 
       final tile = find.byKey(const Key('btMonitorSwitch'));
       await tester.ensureVisible(tile);
       await tester.tap(tile);
       await tester.pump(const Duration(milliseconds: 100));
+      await push(tester, 'on');
       expect(button, findsOneWidget);
       expect(tester.getTopLeft(button).dy,
           greaterThanOrEqualTo(tester.getBottomLeft(tile).dy));
@@ -670,6 +798,31 @@ void main() {
       await bt(tester);
       expect(find.text(otherAudio), findsNothing, reason: 'stop');
       expect(find.text(unmeasured), findsOneWidget);
+    });
+
+    testWidgets('lost chirps are not blamed on the volume', (tester) async {
+      final events = <Map<String, Object>>[];
+      Analytics.logTap = (name, p) {
+        if (name == 'bt_delay_measure') events.add(p);
+      };
+      const interrupted = '소리가 잠깐 끊겼어요. 다시 맞춰 주세요';
+      await pumpHome(tester, running: true);
+      await bt(tester);
+      await tap(tester);
+      // The lost blocks can flip the state before the answer, and after it.
+      await push(tester, 'missing');
+      await answer(tester, 'interrupted');
+      expect(find.text(interrupted), findsOneWidget);
+      expect(find.text(notHeard), findsNothing);
+      expect(label(tester), '다시 맞추기');
+      await push(tester, 'on');
+      expect(find.text(interrupted), findsOneWidget);
+      expect(events, [
+        {'result': 'interrupted'}
+      ]);
+
+      await bt(tester);
+      expect(find.text(interrupted), findsNothing, reason: 'route change');
     });
 
     testWidgets('a cancel or a refusal leaves no error text', (tester) async {

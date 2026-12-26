@@ -129,7 +129,7 @@ class AudioEngine {
 
   /// Measures the Bluetooth round trip with a few chirps: answers after about
   /// 4.5 s, or at once when refused. The platform cancels it on a stop, a route
-  /// change, a recording or MR play.
+  /// change, a recording, MR play or [setBtMonitor] off.
   Future<BtDelayResult> measureBtDelay() async {
     try {
       final raw = await _channel.invokeMethod<Map>('measureBtDelay');
@@ -180,7 +180,8 @@ class BtDelayResult {
       this.extraMs});
 
   /// ok | notRunning | notBluetooth | recording | mrPlaying | busy |
-  /// cancelled | notHeard from the platform; failed when it could not answer.
+  /// cancelled | notHeard | interrupted (chirp blocks were lost) from the
+  /// platform; failed when it could not answer.
   final String reason;
 
   /// Another app was playing sound.
@@ -201,6 +202,22 @@ class BtDelayResult {
 
 enum AudioOutput { speaker, wired, bluetooth, other }
 
+/// What the echo-only monitor is doing, as the platform reports it.
+enum BtMonitorState {
+  /// Switch off, not Bluetooth, mode unavailable, or AEC on.
+  off,
+
+  /// Switch on, but the take being recorded keeps the full voice until it ends.
+  held,
+
+  /// Enabled, but the correction does not reach the mixer: the full voice is
+  /// heard.
+  missing,
+
+  /// The dry voice is being taken out of what is played.
+  on,
+}
+
 /// Where the sound is going and how late it gets there.
 class RouteInfo {
   const RouteInfo({
@@ -212,6 +229,9 @@ class RouteInfo {
     this.outLatencyMs,
     this.btDelayMeasured,
     this.btDelayExtraMs,
+    this.btMonitorState,
+    this.btMonitorMisses,
+    this.btMonitorProbe,
   });
 
   final AudioOutput output;
@@ -241,6 +261,16 @@ class RouteInfo {
   /// What the measurement added to the reported latency; null if unmeasured.
   final double? btDelayExtraMs;
 
+  /// Null when the platform does not send it, which counts as
+  /// [BtMonitorState.off]; so does a value this version does not know.
+  final BtMonitorState? btMonitorState;
+
+  /// Blocks the correction missed; null when not sent.
+  final int? btMonitorMisses;
+
+  /// none | ok | failed (every retry used up); null when not sent.
+  final String? btMonitorProbe;
+
   static RouteInfo fromMap(Map raw) {
     final output = switch (raw['output']) {
       'speaker' => AudioOutput.speaker,
@@ -257,6 +287,15 @@ class RouteInfo {
       outLatencyMs: (raw['outLatencyMs'] as num?)?.toDouble(),
       btDelayMeasured: raw['btDelayMeasured'] as bool?,
       btDelayExtraMs: (raw['btDelayExtraMs'] as num?)?.toDouble(),
+      btMonitorState: switch (raw['btMonitorState']) {
+        null => null,
+        'held' => BtMonitorState.held,
+        'missing' => BtMonitorState.missing,
+        'on' => BtMonitorState.on,
+        _ => BtMonitorState.off,
+      },
+      btMonitorMisses: (raw['btMonitorMisses'] as num?)?.toInt(),
+      btMonitorProbe: raw['btMonitorProbe'] as String?,
     );
   }
 }
