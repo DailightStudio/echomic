@@ -27,6 +27,7 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
 #include <vector>
 #include "delay_probe.h"
@@ -483,17 +484,33 @@ static void cancelWait() {
     capture();
     auto t0 = Clock::now();
     const double whole = p.analyse(), full = since(t0);
+    // CPU time, so that a preempted worker does not pass for one that was inside analyse().
+    const auto cpu = [] {
+        timespec t{};
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+        return t.tv_sec * 1e3 + t.tv_nsec * 1e-6;
+    };
     std::vector<double> waits;
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 40 && waits.size() < 9; ++i) {
         capture();
-        double result = 0;
-        std::thread worker([&] { result = p.analyse(); });
-        std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(full / 4));
+        double result = 0, ran = 0;
+        std::atomic<bool> started{false};
+        std::thread worker([&] {
+            const double from = cpu();
+            started = true;
+            result = p.analyse();
+            ran = cpu() - from;
+        });
+        while (!started) {}
+        // No sleep: it overshoots by more than a fast analyse() lasts.
+        t0 = Clock::now();
+        while (since(t0) < full / 4) {}
         t0 = Clock::now();
         p.cancel();
         worker.join();
         const double ms = since(t0);
-        if (result < 0) waits.push_back(ms);  // else it was done before the cancel
+        // result >= 0: done before the cancel. No CPU spent: cancelled before it started.
+        if (result < 0 && ran > 0.1) waits.push_back(ms);
     }
     std::sort(waits.begin(), waits.end());
     const double median = waits.empty() ? -1 : waits[waits.size() / 2];
