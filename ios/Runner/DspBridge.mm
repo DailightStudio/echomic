@@ -5,6 +5,7 @@
 // Relative include so no HEADER_SEARCH_PATHS build setting is needed.
 #include "../../android/app/src/main/cpp/pitch_corrector.h"
 #include "../../android/app/src/main/cpp/echo_monitor.h"
+#include "../../android/app/src/main/cpp/delay_probe.h"
 #include "../../android/app/src/main/cpp/mr_player.h"
 #include "../../android/app/src/main/cpp/offline_fx.h"
 
@@ -166,6 +167,32 @@ void em_correction(EchoMonitorHandle* h, const float* full, float* out, int fram
 bool em_active(const EchoMonitorHandle* h) { return h->monitor.active(); }
 
 int em_advance_ms(const EchoMonitorHandle* h) { return h->monitor.advanceMs(); }
+
+struct DelayProbeHandle {
+    DelayProbe probe;
+};
+
+DelayProbeHandle* dp_create(void) { return new DelayProbeHandle(); }
+
+void dp_destroy(DelayProbeHandle* h) { delete h; }
+
+void dp_prepare(DelayProbeHandle* h, int sampleRate) { h->probe.prepare(sampleRate); }
+
+void dp_start(DelayProbeHandle* h) { h->probe.start(); }
+
+void dp_cancel(DelayProbeHandle* h) { h->probe.cancel(); }
+
+float dp_process(DelayProbeHandle* h, const float* mic, float* out, int frames, int channels) {
+    return h->probe.process(mic, out, frames, channels);
+}
+
+bool dp_running(const DelayProbeHandle* h) { return h->probe.state() == DelayProbe::kRunning; }
+
+bool dp_captured(const DelayProbeHandle* h) { return h->probe.state() == DelayProbe::kCaptured; }
+
+double dp_analyse(const DelayProbeHandle* h) { return h->probe.analyse(); }
+
+void dp_finish(DelayProbeHandle* h) { h->probe.finish(); }
 
 struct AtomicFloat {
     std::atomic<float> v;

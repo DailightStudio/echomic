@@ -1210,5 +1210,110 @@ void main() {
         await sub.cancel();
       }
     }, timeout: _long);
+
+    // The delay measurement: the simulator has no speaker to hear, so loopbackMs feeds the probe its own
+    // chirps that much later (port uid 'debug' while forced).
+    test('delay measurement: loopback, nothing heard, refused and cancelled by a recording', () async {
+      const eventChannel = EventChannel('com.dailightstudio.echomic/events');
+      final records = <Map<Object?, Object?>>[];
+      var engineStopped = false;
+      final sub = eventChannel.receiveBroadcastStream().listen((e) {
+        final m = e as Map<Object?, Object?>;
+        if (m['type'] == 'record' && m['recording'] == false) records.add(m);
+        if (m['type'] == 'state' && m['running'] == false) engineStopped = true;
+      });
+      Future<Map<Object?, Object?>> measure() async =>
+          (await audio.invokeMethod<Map<Object?, Object?>>('measureBtDelay'))!;
+      Future<void> loopback(double ms) => audio.invokeMethod<void>('debugBtMonitor', {'loopbackMs': ms});
+      Future<void> stopTake() async {
+        final before = records.length;
+        await audio.invokeMethod<void>('stopRecording');
+        for (var i = 0; i < 40 && records.length == before; i++) {
+          await wait(50);
+        }
+        expect(records.length, before + 1);
+        final r = records.last;
+        cleanup.add(r['path'] as String);
+        // The engine deletes an unreadable take and reports 'error' with 0 ms.
+        expect(r['reason'], 'user', reason: '$r');
+        expect(r['durationMs'] as int, greaterThan(1000), reason: '$r');
+      }
+
+      var started = false;
+      try {
+        await audio.invokeMethod<void>('setSpeakerAec', {'enabled': false});
+        try {
+          started = await audio.invokeMethod<bool>('start') ?? false;
+        } on PlatformException catch (e) {
+          print('engine start threw ${e.code}: ${e.message}');
+        }
+        if (!started) {
+          print('SKIPPED bt delay asserts: audio engine did not start on this runner '
+              '(no audio device or no microphone permission)');
+          return;
+        }
+        expect((await measure())['reason'], 'notBluetooth');
+        await force(true);
+        await wait(2000);
+
+        await loopback(230);
+        final heard = await measure();
+        print('RESULT bt delay loopback: $heard');
+        expect(heard['ok'], isTrue, reason: '$heard');
+        expect((heard['measuredMs'] as double) - 230, inInclusiveRange(-3.0, 3.0));
+        var info = await route();
+        expect(info['btDelayMeasured'], isTrue);
+        final extra = info['btDelayExtraMs'] as double;
+        expect(extra, heard['extraMs']);
+        expect((info['latencyMs'] as double) - 230, inInclusiveRange(-15.0, 15.0), reason: '$info');
+
+        // Still used after stop and start.
+        await audio.invokeMethod<void>('stop');
+        await wait(500);
+        engineStopped = false;
+        expect(await audio.invokeMethod<bool>('start'), isTrue);
+        await wait(2000);
+        info = await route();
+        expect(info['btDelayMeasured'], isTrue);
+        expect(info['btDelayExtraMs'], extra);
+        expect((info['latencyMs'] as double) - 230, inInclusiveRange(-15.0, 15.0), reason: '$info');
+
+        await loopback(0);
+        final silent = await measure();
+        print('RESULT bt delay no loopback: $silent');
+        expect(silent['ok'], isFalse);
+        expect(silent['reason'], 'notHeard', reason: '$silent');
+        expect((await route())['btDelayExtraMs'], extra);
+
+        expect(await audio.invokeMethod<bool>('startRecording'), isTrue);
+        expect((await measure())['reason'], 'recording');
+        await wait(1500);
+        await stopTake();
+
+        await loopback(230);
+        final running = measure();
+        await wait(1000);
+        expect((await measure())['reason'], 'busy');
+        expect(await audio.invokeMethod<bool>('startRecording'), isTrue);
+        expect((await running)['reason'], 'cancelled');
+        await wait(2000);
+        await stopTake();
+        expect((await route())['btDelayExtraMs'], extra);
+
+        await wait(500);
+        final first = await route();
+        await wait(1500);
+        final second = await route();
+        expect(second['btMonitorMisses'], first['btMonitorMisses'], reason: '$second');
+        expect(second['latencyMs'], isNotNull, reason: 'not running');
+        expect(engineStopped, isFalse);
+      } finally {
+        await loopback(0);
+        await force(false);
+        if (started) await audio.invokeMethod<void>('stop');
+        await audio.invokeMethod<void>('setSpeakerAec', {'enabled': true});
+        await sub.cancel();
+      }
+    }, timeout: _long);
   });
 }

@@ -102,6 +102,26 @@ void em_correction(EchoMonitorHandle* _Nonnull h, const float* _Nonnull full, fl
 bool em_active(const EchoMonitorHandle* _Nonnull h);
 int em_advance_ms(const EchoMonitorHandle* _Nonnull h);
 
+// Round trip measurement (android/app/src/main/cpp/delay_probe.h). Thread contract as in delay_probe.h:
+// prepare/start/finish from the control thread (prepare with the stream stopped and no analyse running),
+// process from the render thread, analyse from a worker while captured, cancel and the queries anywhere.
+typedef struct DelayProbeHandle DelayProbeHandle;
+
+DelayProbeHandle* _Nonnull dp_create(void);
+void dp_destroy(DelayProbeHandle* _Nullable h);
+// Allocates.
+void dp_prepare(DelayProbeHandle* _Nonnull h, int sampleRate);
+void dp_start(DelayProbeHandle* _Nonnull h);
+void dp_cancel(DelayProbeHandle* _Nonnull h);
+// mic: raw input, interleaved. Adds the chirp to out (every channel). Returns the voice's gain target.
+float dp_process(DelayProbeHandle* _Nonnull h, const float* _Nonnull mic, float* _Nonnull out,
+                 int frames, int channels);
+bool dp_running(const DelayProbeHandle* _Nonnull h);
+bool dp_captured(const DelayProbeHandle* _Nonnull h);
+// Milliseconds, or -1 when rejected.
+double dp_analyse(const DelayProbeHandle* _Nonnull h);
+void dp_finish(DelayProbeHandle* _Nonnull h);
+
 // Lock-free float cell for main-thread -> render-thread parameter handoff
 // (std::atomic<float>, relaxed store/load; same design as the Android echo
 // params). Create/destroy on the control thread only; store/load any thread.

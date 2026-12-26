@@ -71,7 +71,8 @@ final class AudioEnginePlugin: NSObject {
             result(probe.report.merging(checks) { $1 })
         case "debugBtMonitor":
             // simulator tests only: they have no Bluetooth route
-            result(engine.debugBtMonitor(force: (call.arguments as? [String: Any])?["force"] as? Bool))
+            result(engine.debugBtMonitor(force: (call.arguments as? [String: Any])?["force"] as? Bool,
+                                         loopbackMs: doubleArg(call, "loopbackMs")))
         #endif
         case "setGain":
             if let gain = doubleArg(call, "gain") {
@@ -137,6 +138,12 @@ final class AudioEnginePlugin: NSObject {
             let on = (call.arguments as? [String: Any])?["on"] as? Bool ?? false
             engine.setBtMonitor(on)
             result(nil)
+        case "measureBtDelay":
+            // Answers when the measurement ends (about 4.5 s), also when it is refused or cancelled.
+            engine.measureBtDelay { [weak self] r in
+                if r["ok"] as? Bool == true { self?.pushRoute() }  // latencyMs and btDelayMeasured changed
+                result(r)
+            }
         case "setPitchMonitor":
             let on = (call.arguments as? [String: Any])?["on"] as? Bool ?? false
             engine.setPitchMonitor(on)
@@ -927,6 +934,7 @@ final class MrController {
         if s == MrPlayState.stateNone || s == MrPlayState.stateError { return false }
         // Ended and no seek of the user waiting: replay from the start.
         if state.onPlay(s, ends: Int(mr_end_count(engine.mr))) { transport.seek(ms: 0) }
+        engine.cancelBtMeasurement()  // the MR would play into the measurement
         mr_set_playing(engine.mr, true)
         transport.wake()
         return true
