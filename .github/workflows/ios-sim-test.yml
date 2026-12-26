@@ -78,6 +78,11 @@ jobs:
           wait $PID; RC=$?
           sleep 2; kill $TAIL || true
           exit $RC
+      # Portable C++, no simulator needed. Last, so a failing gate does not stop the tests above.
+      - name: Echo monitor DSP sim
+        if: ${{ !cancelled() }}
+        run: |
+          clang++ -std=c++17 -O2 -I android/app/src/main/cpp tools/dsp_sim/echo_monitor_sim.cpp -o "$RUNNER_TEMP/ems" && "$RUNNER_TEMP/ems"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
