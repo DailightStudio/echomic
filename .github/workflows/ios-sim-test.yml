@@ -84,6 +84,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           clang++ -std=c++17 -O2 -I android/app/src/main/cpp tools/dsp_sim/echo_monitor_sim.cpp -o "$RUNNER_TEMP/ems" && "$RUNNER_TEMP/ems"
+          clang++ -std=c++17 -O2 -I android/app/src/main/cpp tools/dsp_sim/delay_probe_sim.cpp -o "$RUNNER_TEMP/dps" && "$RUNNER_TEMP/dps"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
