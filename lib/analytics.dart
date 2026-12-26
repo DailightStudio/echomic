@@ -43,7 +43,20 @@ class Analytics {
     });
   }
 
+  /// What an event calls a failure it has no name for, where that is not
+  /// `other`.
+  static const _genericReason = {
+    'record_stop': 'error',
+    'mr_import': 'unreadable',
+  };
+
   static void _log(String name, Map<String, Object> params) {
+    // Apple's required reason E174.1 (ios/Runner/PrivacyInfo.xcprivacy): what
+    // the disk space says, or anything derived from it, stays on the device.
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      params = params.map((k, v) =>
+          MapEntry(k, v == 'no_space' ? _genericReason[name] ?? 'other' : v));
+    }
     logTap?.call(name, params);
     final fa = _fa;
     if (fa == null) return;
@@ -176,11 +189,13 @@ class Analytics {
         'mr': mr ? 1 : 0,
       });
   /// A save that did not work out. [source]: record | file_echo; [reason]:
-  /// no_space | other (see [saveFailReason]).
+  /// no_space | other (see [saveFailReason]); iOS never sends no_space, here or
+  /// in any other event (see [_log]).
   static void saveFail(String source, String reason) =>
       _log('save_fail', {'source': source, 'reason': reason});
 
-  /// The `save_fail` reason for a native code: `no_space` stays, the rest is `other`.
+  /// The `save_fail` reason for a native code: `no_space` stays (Android), the
+  /// rest is `other`.
   static String saveFailReason(String? code) => code == 'no_space' ? 'no_space' : 'other';
 
   /// [src]: pick | device | share | open; [result]: ok | cancel | unreadable |

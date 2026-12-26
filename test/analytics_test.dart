@@ -1,5 +1,8 @@
-﻿import 'package:echomic/analytics.dart';
+﻿import 'dart:io';
+
+import 'package:echomic/analytics.dart';
 import 'package:echomic/audio_engine.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -103,6 +106,56 @@ void main() {
       stop(null);
       expect(params.containsKey('bt_monitor'), isFalse);
     });
+  });
+
+  // Apple's E174.1 (ios/Runner/PrivacyInfo.xcprivacy): disk space, and what is
+  // derived from it, does not leave an iPhone.
+  group('a full disk', () {
+    final sent = <String, Object?>{};
+    setUp(() {
+      sent.clear();
+      Analytics.logTap = (name, p) => sent['$name ${p['source'] ?? ''}'.trim()] =
+          p['reason'] ?? p['mr_result'];
+    });
+    tearDown(() {
+      Analytics.logTap = null;
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    void logEveryPath() {
+      Analytics.saveFail('record', 'no_space');
+      Analytics.saveFail('file_echo', Analytics.saveFailReason('no_space'));
+      Analytics.recordStop('no_space', 3000);
+      Analytics.mrImport('pick', 'no_space', 'unknown');
+    }
+
+    test('is sent from iOS as the generic failure of each event', () {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      logEveryPath();
+      expect(sent, {
+        'save_fail record': 'other',
+        'save_fail file_echo': 'other',
+        'record_stop': 'error',
+        'mr_import': 'unreadable',
+      });
+    });
+
+    test('is still named on Android', () {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      logEveryPath();
+      expect(sent.values, everyElement('no_space'));
+      expect(sent, hasLength(4));
+    });
+  });
+
+  test('the privacy manifest gives both file timestamp reasons', () {
+    final manifest =
+        File('ios/Runner/PrivacyInfo.xcprivacy').readAsStringSync();
+    final entry = RegExp(r'CategoryFileTimestamp</string>.*?</array>',
+            dotAll: true)
+        .firstMatch(manifest)![0]!;
+    expect(entry, contains('<string>C617.1</string>'));
+    expect(entry, contains('<string>DDA9.1</string>'));
   });
 
   group('Analytics.saveFail', () {
