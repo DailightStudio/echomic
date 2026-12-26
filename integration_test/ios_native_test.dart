@@ -1068,13 +1068,22 @@ void main() {
   group('reverb probe', () {
     const audio = MethodChannel('com.dailightstudio.echomic/audio');
 
-    for (final rate in const [48000, 44100]) {
-      test('dry path and monitor graph, $rate Hz mono', () async {
+    for (final (rate, channels) in const [
+      (48000, 1),
+      (44100, 1),
+      (48000, 2),
+      (44100, 2),
+    ]) {
+      test('dry path and monitor graph, $rate Hz ${channels}ch', () async {
         final r = await audio.invokeMethod<Map<Object?, Object?>>(
-            'debugReverbProbe', {'sampleRate': rate.toDouble(), 'channels': 1});
-        print('RESULT reverb probe: rate=$rate $r');
+            'debugReverbProbe',
+            {'sampleRate': rate.toDouble(), 'channels': channels});
+        print('RESULT reverb probe: rate=$rate channels=$channels $r');
         expect(r, isNotNull, reason: 'the offline engine failed');
-        expect(r!['dryAtZero'], isTrue);
+        final refGain = r!['refGain'] as num;
+        expect(refGain.isFinite, isTrue);
+        expect(refGain, greaterThan(0));
+        expect(r['dryAtZero'], isTrue);
         expect(r['wetAtZero'] as num, lessThan(0.001));
         expect(r['interpErr'] as num, lessThan(0.01));
         expect((r['table'] as List).first as num, closeTo(1, 0.01));

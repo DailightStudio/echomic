@@ -1234,7 +1234,8 @@ final class AudioEngine: NSObject {
 enum ReverbDryProbe {
     private static let chunk: AVAudioFrameCount = 512
 
-    /// `table[i]` is d at wetDryMix 5 * i (21 points). nil = the offline engine failed. Not for the render
+    /// `table[i]` is d at wetDryMix 5 * i (21 points), relative to the same impulse reaching the same mixer
+    /// without the reverb. nil = the offline engine failed or that reference is unusable. Not for the render
     /// thread.
     static func run(sampleRate: Double,
                     channels: AVAudioChannelCount) -> (table: [Float], report: [String: Any])? {
@@ -1244,17 +1245,32 @@ enum ReverbDryProbe {
         // The impulse's frame: the 0.25 s before it lets the mix settle.
         let at = Int(sampleRate / 4)
 
-        func impulseResponse(_ mix: Float) -> [Float]? {
+        // Wired like the live graph: bus 0 of a mixer of its own (preLimitMix). mix nil = no reverb.
+        func impulseResponse(_ mix: Float?) -> [Float]? {
             return render(format: format, frames: at + Int(chunk)) { engine in
                 let impulse = source(format, sample: { $0 == at ? 1 : 0 })
-                let reverb = AVAudioUnitReverb()
+                let mixer = AVAudioMixerNode()
                 engine.attach(impulse)
-                engine.attach(reverb)
-                reverb.loadFactoryPreset(.largeHall)
-                reverb.wetDryMix = mix
-                engine.connect(impulse, to: reverb, format: format)
-                engine.connect(reverb, to: engine.mainMixerNode, format: format)
+                engine.attach(mixer)
+                if let mix = mix {
+                    let reverb = AVAudioUnitReverb()
+                    engine.attach(reverb)
+                    reverb.loadFactoryPreset(.largeHall)
+                    reverb.wetDryMix = mix
+                    engine.connect(impulse, to: reverb, format: format)
+                    engine.connect(reverb, to: mixer, fromBus: 0, toBus: 0, format: format)
+                } else {
+                    engine.connect(impulse, to: mixer, fromBus: 0, toBus: 0, format: format)
+                }
+                engine.connect(mixer, to: engine.mainMixerNode, format: format)
             }
+        }
+
+        guard let reference = impulseResponse(nil) else { return nil }
+        let refGain = reference[at]
+        guard refGain != 0, refGain.isFinite else {
+            NSLog("echomic: reverb probe reference gain is \(refGain)")
+            return nil
         }
 
         var table: [Float] = []
@@ -1263,7 +1279,7 @@ enum ReverbDryProbe {
         var dryOffsets: [Int] = []
         for i in 0...20 {
             guard let h = impulseResponse(Float(i * 5)) else { return nil }
-            table.append(h[at])
+            table.append(h[at] / refGain)
             if i >= 1 && i <= 10 {
                 let first = h.firstIndex(where: { abs($0) > 1e-6 }) ?? h.count
                 dryOffsets.append(first - at)
@@ -1274,13 +1290,14 @@ enum ReverbDryProbe {
         for mix: Float in [12.5, 37.5, 62.5, 87.5] {
             guard let h = impulseResponse(mix) else { return nil }
             let i = Int(mix / 5)
-            interpErr = max(interpErr, abs(h[at] - (table[i] + table[i + 1]) / 2))
+            interpErr = max(interpErr, abs(h[at] / refGain - (table[i] + table[i + 1]) / 2))
         }
         let report: [String: Any] = [
             "dryAtZero": dryAtZero,
             "dryOffsets": dryOffsets,
             "wetAtZero": Double(abs(table[20])),
             "interpErr": Double(interpErr),
+            "refGain": Double(refGain),
             "table": table.map { Double($0) },
             "elapsedMs": Date().timeIntervalSince(started) * 1000,
         ]
@@ -1429,6 +1446,9 @@ enum ReverbDryProbe {
         let engine = AVAudioEngine()
         do {
             try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: chunk)
+            // Explicit: left implicit, a 44.1 kHz mono render came out at 1/sqrt(2), which fits the main
+            // mixer keeping its default stereo output (pan law on a mono input).
+            engine.connect(engine.mainMixerNode, to: engine.outputNode, format: format)
             build(engine)
             try engine.start()
             defer { engine.stop() }
