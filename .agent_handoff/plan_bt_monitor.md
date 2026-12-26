@@ -808,3 +808,18 @@ parallel on disjoint files; the contract below is fixed.
 - F15 (cannot switch on again during a take): harmless.
 - F13: before the stores, measure the render time per block with the switch off on the oldest iPhone available. If it
   matters, run the monitor's chain only on a Bluetooth output. Not a reason to hold TestFlight (iPhone 16 Pro).
+
+## Step 6d: re-review fixes (2026-12-26)
+
+Re-review of ace8f98 + 4edd91a: five low findings, all fixed here by one coder (native and Dart together).
+- A. Feedback cap at start: `_toggle` sends the feedback before `start()` with the state still `off`, so the mode runs
+  uncapped until the route is read. When the switch is on, the mode supported and the output Bluetooth, send the capped
+  value first; relax it once the real state says otherwise.
+- B. The auto-tune hold keeps the full voice, but the state says `on`. New state `tuned`: enabled, but the auto-tune
+  hold keeps the voice in. Subtitle in the wording the app uses for auto-tune: with it on, the own voice is heard too.
+  The cap and the measure block behave as in `on`. A hold shorter than about 0.5 s does not flip the state.
+- C. `btMonitorState` is `off` while the engine is not running, and a stop followed by a quick start still pushes `on`.
+- D. A route event equal to the values Dart already has is not a route change (keeps the failure line, no new latency
+  sample).
+- E. The miss count for a measurement is taken when the capture ends, not after the analysis. In `missing` the measure
+  block is hidden, and native refuses with `interrupted` at once.
