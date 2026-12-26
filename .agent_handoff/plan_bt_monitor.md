@@ -422,7 +422,7 @@ This does not prove that every passive method fails. A combination was not chose
 
 In render-clock frames: from the frame where a chirp is emitted to the frame where it appears in the raw ring read (`ring.readInterleaved`, `AudioEngine.swift:1192`). That covers the speaker's own delay, the codec, both IO sides, the ring, and the air path from speaker to phone. It is the same loop that L stands for, and it needs no host clocks.
 
-Detection rule (use these values, they were modelled together):
+Detection rule (**the matching, acceptance and result bullets are replaced by "Step 3b revision"**; chirp and gaps stand, and the table below is for the original rule):
 - Chirp: linear 700 to 3500 Hz, 80 ms, Hann window, peak 0.1.
 - Start gaps 700, 770, 730, 810 ms. The uneven spacing rejects periodic music.
 - For each chirp, matched filter over lags 20-600 ms, take the largest |r|.
@@ -519,6 +519,52 @@ public:
 8. Print the time of one `analyse()`.
 
 **Test:** `SRC=delay_probe_sim.cpp sh tools/dsp_sim/run.sh`, and a second line in the existing CI step "Echo monitor DSP sim", same `clang++` command with the new file. **If gate 2, 3 or 4 fails, do not loosen it; report the table to the architect.**
+
+### Step 3b revision (after fc9c1e1): replace the acceptance rule in `analyse()`
+
+**Decision: change the detection, keep every gate limit.** Gate 3 found a real weakness. The per-chirp "largest peak" vote throws away good measurements when two reflections are almost equally strong. The added 600-640 ms check is right in principle, but it moves from the single chirps to the summed curve.
+
+**Evidence** (NumPy port of `delay_probe_sim.cpp`, 44.1 kHz only, not the C++ itself). The port reproduces the reported failure: 91 / 91 / 97% accepted for white / singing / music. All 995 rejected gate 3 runs in the first model run had at least 4 of 5 top lags on true returns. The table is a separate run with new seeds, made after the thresholds were chosen. Cells are accepted / of those more than 10 ms wrong:
+
+| Case | runs | fc9c1e1 | new rule |
+|---|---|---|---|
+| Gate 2, all backgrounds | 4800 | 4800 / 0 | 4800 / 0 |
+| Gate 3 white | 3200 | 2939 / 5 | 3184 / 4 |
+| Gate 3 singing | 3200 | 2915 / 3 | 3181 / 4 |
+| Gate 3 music | 3200 | 3096 / 2 | 3186 / 2 |
+| Gate 4 no path, all backgrounds | 96000 | 1 / 1 | **0** |
+| Gate 5 one lost | 4800 | 4800 / 0 | 4800 / 0 |
+| Gate 5 two lost | 9600 | 285 / 0 | 550 / 0 |
+| L 601-1200, no reflections, background +12 to -40 dB | 38400 | 0 | 0 |
+| L 601-1200 **with reflections**, clean | 4800 | 11 / 11 | 0 |
+| L 601-760 **with reflections**, music | 9600 | 29 / 29 | 1 / 1 |
+
+What was tried and rejected:
+- Counting support on the summed curve alone (4 of 5 chirps reach 0.5-0.8 of their own peak there): with no path it accepted up to 92% of singing runs, and still 14% at its strictest setting. Conditions 1 and 3 below are what make it safe.
+- Keeping the old rule as an alternative way in ("old or new"): it brings the old rule's false accepts back.
+- Dropping the check past 600 ms: 413 of 4800 clean late runs with reflections were accepted, 376 of them wrong.
+
+**Change `delay_probe.h`, `analyse()` and constants only.** Timeline, chirps, class API and `match()` stay.
+
+1. In `prepare`, size the curves up to the guard: `lagCount_ = (frames(kGuardLagMs) - frames(kMinLagMs)) / kLagStep + 1`. Add `usableCount_ = (frames(kMaxLagMs) - frames(kMinLagMs)) / kLagStep + 1`.
+2. Compute each chirp's curve over 20-**640** ms and its largest value. Remove the per-chirp guard loop. A chirp whose peak is not > 0 has no lag and is left out of every sum.
+3. Divide each curve by its own peak. Sum all of them into `S`. Let `p` be the index of the largest `S`.
+4. Reject if `p >= usableCount_`. **This replaces the coder's 600-640 ms rule.**
+5. Reject unless all three hold:
+   - **Cluster:** some 4 of the 5 top lags lie within one 60 ms span (sorted lags: `t[3]-t[0]` or `t[4]-t[1]`).
+   - **Support:** at least 4 chirps reach >= 0.85 of their own peak within +-0.5 ms of `p`.
+   - **Uniqueness:** the largest `S` more than 60 ms away from `p`, searched up to 640 ms, is <= 0.6 of `S[p]`.
+6. Sum again, only the 4 chirps with the best support. Return the earliest lag that reaches 0.6 of that sum's maximum (`kFirstArrival`, unchanged).
+
+New constants: `kClusterMs = 60`, `kSupport = 0.85f`, `kSupportMs = 0.5`, `kUnique = 0.6f`. Remove `kAgreeMs`. `analyse()` needs one more preallocated curve (`S` and the second sum can share it, one after the other). Update the class comment, which still says "agree within 5 ms".
+
+**Change `delay_probe_sim.cpp`:**
+- Gates 1 to 8 keep their limits and cells. Splitting by block size is redundant, as reported, but harmless: do not loosen or merge it.
+- Add gate 9: L 601-760 ms with reflections, clean and all three backgrounds, 1200 runs each: at most 3 of 4800 accepted. The present gate 6 has no reflections and so cannot see this case.
+
+**Test:** as step 3b. Report the gate 3 table and the gate 4, 6 and 9 counts. If a gate fails, do not move a threshold; return the table to the architect.
+
+**Remaining limits:** 48 kHz was not modelled, the C++ gates cover it. Reflections more than 60 ms late and above 0.6 of the peak cause a rejection, which is the safe direction. About 0.1% of accepted runs with strong reflections are still more than 10 ms wrong, the same as before. With two chirps lost **and** strong reflections, 4 of 3200 runs were wrong (old rule: 0); that is outside gate 5, and the button can be pressed again.
 
 ---
 
