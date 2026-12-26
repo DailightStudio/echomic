@@ -187,13 +187,70 @@ Copy `Chain`, `Voice`, `Res`, `Room` and the loop from `speaker_sim.cpp:45-162`,
 
 Matrix: L 150 / 200 / 300 ms; all presets except 원음; plus feedback 0.8 (UI maximum) with reverb 0 and 1.0; each with the cap (0.35) off and on; shifter on and off; at least 3 rooms.
 
-9. Maximum stable gain found by bisection: echo only >= today - 1.0 dB in every cell, and median difference >= 0. (Existing sims show 0.5-0.94 dB noise from loops that are not monotonic, see `echo_tone_sim.cpp:9-13`.) Print the full table for today and echo only.
+9. *(Measurement replaced in the step 3 revision.)* Maximum stable gain found by bisection: echo only >= today - 1.0 dB in every cell, and median difference >= 0. (Existing sims show 0.5-0.94 dB noise from loops that are not monotonic, see `echo_tone_sim.cpp:9-13`.) Print the full table for today and echo only.
 10. Feedback 0.8, reverb 1.0, cap off, gain 6 dB above the stable limit: output stays finite and <= 0.98.
 11. Arrival, shifter off, reverb 0, D = 300, G = -12 dB, impulse: exact L gives arrivals only at `k*D`. With true L 60 ms longer than reported, arrivals appear at D + 60. A = 0 gives arrivals at D + L. Print the times.
-12. Toggling the mode every 2 s while singing at 3 dB below the limit: no howl, no click (measure as in gate 7).
-13. Falling back to full voice gives the same maximum stable gain as today within one bisection step.
+12. *(Replaced in the step 3 revision.)* Toggling the mode every 2 s while singing at 3 dB below the limit: no howl, no click (measure as in gate 7).
+13. *(Replaced in the step 3 revision.)* Falling back to full voice gives the same maximum stable gain as today within one bisection step.
 
 **Test:** as step 2. **If gate 9 fails by more than the tolerance, do not loosen it; report the table to the architect.**
+
+### Step 3 revision (gates 9, 12, 13): replaces gates 9, 12 and 13 above
+
+**Result: no change to `echo_monitor.h`. One change to steps 4 and 7: the monitor's suppressor and shifter must run on every block, active or not.** Gate limits stay (-1.0 dB, 3x, one path back to today's sound); the measurements change, because today's chain compared with itself fails the old ones.
+
+**Gate 12, clicks. Cause: notch switching in the feedback suppressors, not the toggle.**
+- Two modes that were *never* toggled, compared with themselves after a start 3 dB quieter, differ by more than 3x (either way) in 46 of 192 runs, up to 930x and more. Toggled: 9 of 192, worst 5.78. In 5 of the 7 runs where the output exceeds 3x, the peak is in the very block in which a notch changed; in all 7 it is 168 to 1656 ms after the last toggle.
+- Decisive test: record the mic signal of the toggled loop, then feed that same signal to a chain with the mode always off, always on, and toggled. Worst ratio over all 192 runs, the 9 failing ones included: 1.000 over the whole run, 1.82 around a toggle. The same peaks are there without toggling.
+- Notch steps are in `FeedbackSuppressor` today, on every route. Changing them is outside this feature.
+- The coder's fix is confirmed on fixed mic signals with EQ gains set: filters every block, worst 2.44, 0 of 96 runs over 3x; filters only while active, worst 66, 93 of 96 over 3x. Running `eqMon` every block as well changes nothing, so it may stay "only while active". Cost of both filters: 32 us per 4 ms block on the emulator.
+
+**Gate 9. Cause: one melody per cell is a lottery.**
+- Over 8 melodies, today's own limit spreads by a median of 1.9 dB per cell, up to 5.9 dB. Today against today with another melody puts 11 to 140 of 468 cells below -1.0 dB. Echo only against today, same melody: 4 to 9.
+- Mean of 8 melodies: **0 of 468 distinct cells below -1.0 dB**, worst -0.94, median +1.77. The worst cell sits close to the limit; it is a cap-off cell.
+- Vintage, L 200, 700 Hz room, cap off, no shifter: per melody -3.5 to +2.6 dB, mean -0.94 +- 0.86 (standard error). With both suppressors switched off the same cell is +2.11 dB, so the loss comes from how the notches happen to fall, not from the echo path. The app cannot reach this cell: step 6 forces the 0.35 cap whenever the mode is live. Mode on with the cap against today without it: -1.70 against -3.57 dB, so better by 1.9 dB. **No extra cap or level change.**
+- The feedback 0.8 / reverb 1.0 cells are a small real loss with the cap off (up to -0.82, standard error 0.2). With the cap on, against today without it: at least +1.1 dB.
+- What the owner gets (mode on with cap, against mode off as today): median +3.8 dB, worst cell -0.41 dB (우주). Per preset, median: 노래방 +5.0, 콘서트홀 +1.8, 동굴 +4.3, vintage +5.1, tunnel +1.6, 우주 +0.7. For one single melody it can still howl up to 1.6 dB earlier (more than 1 dB earlier in 0.4 % of the 2304 cell and melody pairs).
+
+**Gate 13.** After the fallback the chain is today's chain: on the same mic signal the output is **bit-identical** to a chain whose mode was never on, from 87 ms after the hold at the latest (156 cells). The stable limit is then the same by construction. The old gate compared two different histories.
+
+#### Work for the coder
+
+Only `tools/dsp_sim/echo_monitor_sim.cpp` (the uncommitted version is the base), `tools/dsp_sim/run.sh` and the header comment of the sim. A working prototype of the short run is in `.scratch/bt_step3_proto/f1.cpp` (local, not in git; builds with the include path of `run.sh`). Rewrite it in the sim's style; do not include it.
+
+1. **Songs.** `howls()` and `maxStable()` (514-540) get `int song`: `voice.t = 0.5 * song; voice.ph = 0.7 * song`. Remove the `FALLBACK` mode (509, 512, 524) and its use in `boundaries` (603, 608-609, 619-620).
+2. **Two sizes.** `static const bool full = getenv("SIM_FULL") != nullptr;`
+
+| | Short (default, CI) | Full (`SIM_FULL=1`, on demand) |
+|---|---|---|
+| gates 1-8, 10, 11 | same | same |
+| gate 9 cells | 8: cap on, L 200, room 2200+3100, gain 1, one per setting, shifter on for odd setting index | all 576 (468 distinct, `canonical`) |
+| gate 9 melodies | 4 | 8 |
+| gates 12a, 13 cells | the same 8 | the 48 with cap on and L 200 |
+| gate 12b | not run | run |
+
+3. **Gate 9.** Per cell, the mean over the songs of (echo only - today). Pass: every cell >= -1.0 dB and median >= 0. In the full run print the table of means, and as information only, without a gate: today's mean of songs 0-3 minus its mean of songs 4-7 (worst, count below -1.0), and mode on with cap against today without cap (worst, median).
+   Limit for the gates below = min(mean today, mean echo only) of that cell.
+4. **Gate 10.** Fixed loop level +6 dB instead of a level from gate 9. It is at least 6 dB above the limit of all 36 cells.
+5. **Gate 12a, clicks, same mic signal.** For each cell, a melody and a 220 Hz sine (10 s, sine faded over 50 ms, 14 s in total):
+   - Record the mic signal of a closed loop at limit - 3 dB: mode on for the melody, off for the sine.
+   - Feed it without a loop to four chains with EQ gains 6, -4, 5, -6, 8 on `eq` and `eqMon`: off, on, toggled, and toggled with the filters running only while active. First toggle at 1.37 s, then every 1.03 s.
+   - For the last one give `Chain` a member `bool filtersAlways = true` and use `if (monitor && (filtersAlways || act))` at line 468.
+   - Window per toggle: 50 ms before to 250 ms after. Skip it if neither steady run reaches 0.001 there.
+   - Ratio of largest second differences in the window: correction against the always-on run, output against the larger of on and off. Pass: <= 3.0.
+   - **Control: the "only while active" chain must exceed 3.0 in at least one run**, otherwise the gate measures nothing and fails.
+6. **Gate 12b, howls (full only).** The current `toggleRun` with songs, all cells with cap on and L 200, 8 songs each, melody only, at limit - 3 dB, modes off, on, toggled every 2 s. Pass: total howls toggled <= max(off, on). A limit averaged over melodies still leaves a few howls in steady modes, so zero is not a valid demand. Measured, 768 runs per mode with gain 1 and 2, shifter on and off: off 9, on 2, toggled 5; at 6 dB below the limit 0, 0, 0.
+7. **Gate 13.** Same mic signals: one chain with the mode never on, one with it on and `setAutotuneHold(true)` at 3 s. Pass: the outputs differ before 3 s, and are bit-identical from 3.25 s to the end.
+8. **run.sh**, last line: `adb -s "$DEV" shell "SIM_FULL=$SIM_FULL /data/local/tmp/sim"`; test for a non-empty value in the sim (`getenv` returns an empty string otherwise).
+9. The CI step in `ios-sim-test.yml` stays as it is: the default is the short run.
+
+**Expected.** Prototype on the emulator, 4 processes: 38 s for the whole short run (open loop 14, gate 9 17, gates 12a and 13 5.5). All pass: gate 9 worst +0.12 dB (우주), gate 12a worst 2.44 with the control at 31, gate 13 identical from 80 ms. Not timed on the CI machine. The full run is about 35 minutes, calculated from the short one. If CI takes more than about a minute, drop gate 9 to 3 songs before touching anything else.
+
+**Test:** the short run on CI, the full run once locally. Its log goes to `.agent_handoff/bt_monitor_step3_gates.log`. If gate 9 or 12a fails in the full run, report it; do not loosen it.
+
+**Step 4 can start now, in parallel.** The header and its API do not change, and the files do not overlap.
+
+**Not covered:** the sim uses Android's reverb and limiter; iOS has Apple's.
 
 ---
 
@@ -231,8 +288,9 @@ engine.connect(eqMon, to: preLimitMix, fromBus: 0, toBus: 2, format: format)
 
 **renderSource (1175-1225).** Order and arithmetic of the existing code do not change. Add:
 - Between `pc_process` (1199) and `echo.process` (1202): `em_capture(monitor, scratch, count, sameGain)`. Compute the gain expression at 1203 once and use it for both.
-- After the master loop (1211-1214), if `em_active`: run `monSuppressor` then `monShifter` on `em_repeats`, then `em_correction(monitor, scratch, corrScratch, count, vol)`. Then store `corrTime` and `corrCount`.
-- If not active: `corrCount = 0`.
+- After the master loop (1211-1214): run `monSuppressor` then `monShifter` on `em_repeats` **on every block, active or not**. Run only while active, their stale state clicks at the next activation (up to 66x, step 3 revision).
+- Then, only if `em_active`: `em_correction(monitor, scratch, corrScratch, count, vol)`, and store `corrTime` and `corrCount`.
+- If not active: `corrCount = 0`. The filters above still run; `scratch` is not touched.
 
 **renderCorr.** Render thread, no DSP. If active and `corrTime == timestamp.mSampleTime` and `corrCount == frameCount`, copy `corrScratch` de-interleaved. Otherwise write zeros. `isSilence` is true only when not active. Active but not matching: `corrMisses += 1`. A miss means the full voice is heard for that block, which is the safe direction. **Do not run the chain from this node.**
 
@@ -365,9 +423,9 @@ Checks for the owner, iPhone 16 Pro and the Sony speaker, phone near the mouth, 
 **runDsp**
 - After line 374: `monitor_.setEnabled(btMonitor_ && outputRoute_ == kRouteBluetooth && !aec)`.
 - Before `echo_.process(buf, numFrames, g)` (375): `monitor_.capture(buf, numFrames, g)`.
-- After `freqShifter_.process` (377), if `monitor_.active()`: `monSuppressor_`, `monShifter_` on `repeats()`; `correction(buf, corr_, numFrames, 1.0f)`; `eqMon_.process(corr_)`. Then multiply `corr_` by `master` where `buf` is (384-386).
+- After `freqShifter_.process` (377), **on every block, active or not**: `monSuppressor_`, `monShifter_` on `repeats()` (reason: step 3 revision). Then, only if `monitor_.active()`: `correction(buf, corr_, numFrames, 1.0f)`; `eqMon_.process(corr_)`. Then multiply `corr_` by `master` where `buf` is (384-386).
 - The meter (391-395) stays on the full voice.
-- No-MR branch (407-413). Not active: the current code, unchanged. Active:
+- No-MR branch (407-413). Not active: the current code, unchanged (the monitor's filters have run, `buf` is untouched). Active:
   1. on the first active block, `monLimiter_ = comp_` (plain floats, no allocation)
   2. `recMix_` = copy of `buf`; `comp_.limit(recMix_)`; `recorder_.push(recMix_)`. The recording is bit-identical to today.
   3. `buf += corr_`; `monLimiter_.limit(buf)`; `renderFrames_ += numFrames; return;`
@@ -585,6 +643,7 @@ hpf.process(scratch, frameCount: count, channels: channels)
 - Apply the same gain to `scratch` after the master loop (`scratch[i] *= vol`) and to `corrScratch`, so old repeats are silent too. The reverb tail rings out by itself.
 - Add the chirp buffer to `corrScratch` and set `corrTime` / `corrCount`, even when `em_active` is false (zero `corrScratch` first). The chirp then passes `eqMon` but not the reverb. `renderCorr` must treat "probe running" as active.
 - When no probe runs and the gain is exactly 1, none of this code changes a sample.
+- The monitor's suppressor and shifter keep running on every block during the probe too (step 4).
 
 **Control, main thread, `measureBtDelay(completion:)`.** Refuse with a reason: `notRunning`, `notBluetooth`, `recording` (`isRecording`), `mrPlaying` (`mr_state(mr) == 2`), `busy`.
 1. Remember the output port uid, the reported ms and `corrMisses`.
