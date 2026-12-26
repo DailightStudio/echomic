@@ -26,6 +26,7 @@ final class AudioEnginePlugin: NSObject {
     private var lastRecording = false
     private var lastSpeakerAecActive = false
     private var lastBtMonitorSupported = false
+    private var lastBtMonitorState = "off"
     // MR transport (decode queue, Dart-facing methods) and the MR state the poll last saw (state 4 =
     // loaded but unusable at the stream rate -> one {type: mr, error: unsupportedRate} event per entry).
     private var lastMrState = 0
@@ -73,6 +74,10 @@ final class AudioEnginePlugin: NSObject {
             // simulator tests only: they have no Bluetooth route
             result(engine.debugBtMonitor(force: (call.arguments as? [String: Any])?["force"] as? Bool,
                                          loopbackMs: doubleArg(call, "loopbackMs")))
+        case "debugTestTone":
+            // simulator tests only
+            let args = call.arguments as? [String: Any]
+            result(engine.debugTestTone(on: args?["on"] as? Bool, file: args?["file"] as? String))
         #endif
         case "setGain":
             if let gain = doubleArg(call, "gain") {
@@ -248,6 +253,7 @@ final class AudioEnginePlugin: NSObject {
         guard let sink = eventSink else { return }
         var event: [String: Any] = ["type": "route"]
         for (k, v) in engine.routeInfo() { event[k] = v }
+        if let state = event["btMonitorState"] as? String { lastBtMonitorState = state }
         sink(event)
     }
 
@@ -269,16 +275,15 @@ final class AudioEnginePlugin: NSObject {
                 sink(event)
                 self.expectedRunning = running
             }
-            // Speaker mode flipped (live reconfigure finished): same 'route'
-            // event, so the UI re-applies the speaker feedback cap.
+            // One 'route' event when any of these changed: speaker mode flipped (live reconfigure
+            // finished; the UI re-applies the speaker feedback cap), the reverb probe finished after the
+            // first route event (the switch appears), or the Bluetooth monitor's state moved.
             let aec = running && self.engine.speakerAecActive
-            if aec != self.lastSpeakerAecActive {
-                self.lastSpeakerAecActive = aec
-                self.pushRoute()
-            }
-            // The reverb probe finishes after the first route event: 'route' again, so the switch appears.
             let btSupported = self.engine.btMonitorSupported
-            if btSupported != self.lastBtMonitorSupported {
+            let btState = self.engine.pollBtMonitor()
+            if aec != self.lastSpeakerAecActive || btSupported != self.lastBtMonitorSupported
+                || btState != self.lastBtMonitorState {
+                self.lastSpeakerAecActive = aec
                 self.lastBtMonitorSupported = btSupported
                 self.pushRoute()
             }

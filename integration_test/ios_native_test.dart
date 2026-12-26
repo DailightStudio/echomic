@@ -1119,11 +1119,14 @@ void main() {
       const eventChannel = EventChannel('com.dailightstudio.echomic/events');
       final records = <Map<Object?, Object?>>[];
       var engineStopped = false;
+      final states = <Object?>[]; // btMonitorState of the route events
       final sub = eventChannel.receiveBroadcastStream().listen((e) {
         final m = e as Map<Object?, Object?>;
         if (m['type'] == 'record' && m['recording'] == false) records.add(m);
         if (m['type'] == 'state' && m['running'] == false) engineStopped = true;
+        if (m['type'] == 'route') states.add(m['btMonitorState']);
       });
+      Future<Object?> state() async => (await route())['btMonitorState'];
 
       // One take; `during` runs while it records.
       Future<void> take(Future<void> Function() during) async {
@@ -1180,6 +1183,8 @@ void main() {
         expect(engineStopped, isFalse);
         expect(first['latencyMs'], isNotNull, reason: 'not running');
         expect(await active(), isTrue);
+        expect(first['btMonitorState'], 'on', reason: '$first');
+        expect(first['btMonitorProbe'], 'ok', reason: '$first');
         await wait(2000);
         final second = await route();
         expect(second['btMonitorMisses'], first['btMonitorMisses'], reason: '$second');
@@ -1187,9 +1192,11 @@ void main() {
         await take(() async {
           await wait(2000);
           expect(await active(), isTrue, reason: 'a take that keeps the dry voice leaves the mode on');
+          expect(await state(), 'on');
         });
         await mode(false);
         await wait(500);
+        expect(await state(), 'off');
         await take(() => wait(2000));
         // Started with the mode off: the take taps the limiter, so the dry voice stays until it ends.
         await take(() async {
@@ -1197,10 +1204,13 @@ void main() {
           await mode(true);
           await wait(800);
           expect(await active(), isFalse, reason: 'held at the full voice during this take');
+          expect(await state(), 'held');
           await wait(700);
         });
         await wait(500);
         expect(await active(), isTrue, reason: 'the hold ends with the take');
+        expect(await state(), 'on');
+        expect(states, containsAllInOrder(<Object>['held', 'on']), reason: 'pushed on each change');
         expect(engineStopped, isFalse);
       } finally {
         await mode(false);
@@ -1211,9 +1221,125 @@ void main() {
       }
     }, timeout: _long);
 
+    // What is heard and what is recorded, with the native test tone in place of the mic (a 100 ms burst every
+    // 1.3 s). debugTestTone returns the mean square folded on that period in 10 ms bins: of the output since
+    // the last call, or of a take.
+    test('audio content: the dry voice leaves the output and stays in a take', () async {
+      const eventChannel = EventChannel('com.dailightstudio.echomic/events');
+      final records = <Map<Object?, Object?>>[];
+      final sub = eventChannel.receiveBroadcastStream().listen((e) {
+        final m = e as Map<Object?, Object?>;
+        if (m['type'] == 'record' && m['recording'] == false) records.add(m);
+      });
+      Future<List<double>> tone({bool? on, String? file}) async {
+        final r = await audio.invokeMethod<Map<Object?, Object?>>('debugTestTone', {'on': on, 'file': file});
+        return (r!['bins'] as List<Object?>).cast<double>();
+      }
+
+      // Six bins inside the burst: two past its first bin above half the maximum (echoes are 10 dB down).
+      int burst(List<double> bins) {
+        final half = bins.isEmpty ? 0.0 : bins.reduce(math.max) / 2;
+        expect(half, greaterThan(0), reason: 'silence: $bins');
+        for (var i = 0; i < bins.length; i++) {
+          if (bins[i] > half && bins[(i + bins.length - 1) % bins.length] <= half) return i + 2;
+        }
+        fail('no burst: $bins');
+      }
+
+      double level(List<double> bins, int at) {
+        var sum = 0.0;
+        for (var i = 0; i < 6; i++) {
+          sum += bins[(at + i) % bins.length];
+        }
+        return 10 * math.log(sum / 6 + 1e-20) / math.ln10;
+      }
+
+      Future<List<double>> heard() async {
+        await wait(2000); // the switch and the tails settle
+        await tone(); // drop what came before
+        await wait(3900);
+        return tone();
+      }
+
+      Future<String> take() async {
+        final before = records.length;
+        expect(await audio.invokeMethod<bool>('startRecording'), isTrue);
+        await wait(4500);
+        await audio.invokeMethod<void>('stopRecording');
+        for (var i = 0; i < 40 && records.length == before; i++) {
+          await wait(50);
+        }
+        expect(records.length, before + 1);
+        final r = records.last;
+        final path = r['path'] as String;
+        cleanup.add(path);
+        expect(r['reason'], 'user', reason: '$r');
+        return path;
+      }
+
+      var started = false;
+      try {
+        await audio.invokeMethod<void>('setSpeakerAec', {'enabled': false});
+        await audio.invokeMethod<void>('setBoost', {'enabled': false});
+        await audio.invokeMethod<void>('setFrequencyShift', {'enabled': false});
+        // Feedback 0.3 takes the dry voice out completely; without reverb the burst's window holds it alone.
+        await audio.invokeMethod<void>('setReverbMix', {'mix': 0.0});
+        await audio.invokeMethod<void>('setEchoDelay', {'delayMs': 400.0});
+        await audio.invokeMethod<void>('setEchoFeedback', {'feedback': 0.3});
+        try {
+          started = await audio.invokeMethod<bool>('start') ?? false;
+        } on PlatformException catch (e) {
+          print('engine start threw ${e.code}: ${e.message}');
+        }
+        if (!started) {
+          print('SKIPPED bt audio asserts: audio engine did not start on this runner '
+              '(no audio device or no microphone permission)');
+          return;
+        }
+        await wait(2000);
+        await force(true);
+        for (var i = 0; i < 600 && (await route())['btMonitorSupported'] != true; i++) {
+          await wait(100);
+        }
+        expect((await route())['btMonitorSupported'], isTrue, reason: 'the reverb probe did not pass');
+
+        await tone(on: true);
+        final off = await heard();
+        final at = burst(off);
+        await mode(true);
+        final on = await heard();
+        expect((await route())['btMonitorState'], 'on');
+        await mode(false);
+        final back = await heard();
+        print('RESULT bt audio output: off ${level(off, at).toStringAsFixed(1)} dB, '
+            'on ${level(on, at).toStringAsFixed(1)} dB, off again ${level(back, at).toStringAsFixed(1)} dB');
+        expect(level(on, at), lessThanOrEqualTo(level(off, at) - 30));
+        expect(on.reduce(math.max), greaterThan(off.reduce(math.max) * 0.03), reason: 'the echo is still heard');
+        expect(level(back, at), closeTo(level(off, at), 1.0));
+
+        await mode(true);
+        await wait(1000);
+        final withMode = await tone(file: await take());
+        await mode(false);
+        await wait(1000);
+        final without = await tone(file: await take());
+        final a = level(withMode, burst(withMode));
+        final b = level(without, burst(without));
+        print('RESULT bt audio takes: mode on ${a.toStringAsFixed(1)} dB, off ${b.toStringAsFixed(1)} dB');
+        expect(a, closeTo(b, 1.0));
+      } finally {
+        if (started) await tone(on: false);
+        await mode(false);
+        await force(false);
+        if (started) await audio.invokeMethod<void>('stop');
+        await audio.invokeMethod<void>('setSpeakerAec', {'enabled': true});
+        await sub.cancel();
+      }
+    }, timeout: _long);
+
     // The delay measurement: the simulator has no speaker to hear, so loopbackMs feeds the probe its own
     // chirps that much later (port uid 'debug' while forced).
-    test('delay measurement: loopback, nothing heard, refused and cancelled by a recording', () async {
+    test('delay measurement: loopback, nothing heard, refused and cancelled', () async {
       const eventChannel = EventChannel('com.dailightstudio.echomic/events');
       final records = <Map<Object?, Object?>>[];
       var engineStopped = false;
@@ -1298,6 +1424,13 @@ void main() {
         expect((await running)['reason'], 'cancelled');
         await wait(2000);
         await stopTake();
+        expect((await route())['btDelayExtraMs'], extra);
+
+        // Switching the mode off cancels too.
+        final switchedOff = measure();
+        await wait(1000);
+        await mode(false);
+        expect((await switchedOff)['reason'], 'cancelled');
         expect((await route())['btDelayExtraMs'], extra);
 
         await wait(500);

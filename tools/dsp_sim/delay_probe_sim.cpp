@@ -12,6 +12,8 @@
 //  7. Output is exactly the five chirps (zero elsewhere, peak <= 0.1, no NaN); cancel() works.
 //  8. Time of one analyse() (printed).
 //  9. L 601-760 ms with reflections, clean and at -12 dB (1200 runs each): at most 3 of 4800 accepted.
+// 10. A chirp cut by cancel() is ramped to zero over 5 ms, also when finish() and start() follow at once.
+// 11. cancel() during analyse() ends it: median wait under 10 ms.
 // Exit code != 0 if any gate fails.
 #include <algorithm>
 #include <atomic>
@@ -24,6 +26,7 @@
 #include <random>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 #include "delay_probe.h"
@@ -103,7 +106,7 @@ static void makeBackgrounds(int ri) {
 
 // Rms of one chirp as delay_probe.h emits it: Hann-windowed sine, peak 0.1.
 static const double kChirpRms = 0.1 * std::sqrt(0.375 * 0.5);
-static const int kStartMs[] = {600, 1300, 2070, 2800, 3610}, kEndMs = 4290, kChirpMs = 80;
+static const int kStartMs[] = {600, 1300, 2070, 2800, 3610}, kEndMs = 4290, kChirpMs = 80, kFadeMs = 5;
 static int msToFrames(int sr, int ms) { return (int)((long long)sr * ms / 1000); }
 
 struct Trial {
@@ -360,11 +363,12 @@ static void output() {
                     int pos = 0;
                     for (; pos < msToFrames(sr, atMs); pos += bl) p.process(mic.data(), out.data(), bl, ch);
                     p.cancel();
+                    const int quiet = pos + msToFrames(sr, kFadeMs);  // a cut chirp fades out (gate 10)
                     for (; pos < end + bl; pos += bl) {
                         std::fill(out.begin(), out.end(), 0.f);
                         if (p.process(mic.data(), out.data(), bl, ch) != 1.f) ++bad;
-                        for (float x : out)
-                            if (x != 0.f) ++bad;
+                        for (int f = 0; f < bl; ++f)
+                            if (pos + f >= quiet && (out[f * ch] != 0.f || out[f * ch + ch - 1] != 0.f)) ++bad;
                     }
                     if (p.state() != DelayProbe::kCancelled || p.analyse() != -1.0) ++bad;
                     p.start();  // ignored until finish()
@@ -400,11 +404,111 @@ static void timing() {
     }
 }
 
+// What is left of a measurement cancelled at `at`: the reference output ramped to zero over the fade.
+// restart: 0 = none, 1 = finish() + start() before the next block, 2 = one block of the fade first.
+// The new run must then put out its own chirps, on top of the fade and afterwards.
+static void cutFade() {
+    long bad = 0;
+    int cuts = 0;
+    for (int sr : kRates)
+        for (int bl : kBlocks)
+            for (int ch : {1, 2}) {
+                DelayProbe p;
+                p.prepare(sr);
+                const int end = msToFrames(sr, kEndMs), fade = msToFrames(sr, kFadeMs);
+                std::vector<float> mic((size_t)bl * ch, 0.f), out(mic.size()), ref((size_t)end + bl, 0.f);
+                const auto block = [&] {
+                    std::fill(out.begin(), out.end(), 0.f);
+                    p.process(mic.data(), out.data(), bl, ch);
+                };
+                p.start();
+                for (int pos = 0; pos < end; pos += bl) {
+                    block();
+                    for (int f = 0; f < bl; ++f) ref[pos + f] = out[f * ch];
+                }
+                p.finish();
+                for (int atMs : {603, 1340, 2110, 3660})
+                    for (int restart = 0; restart < 3; ++restart) {
+                        if (!p.start()) ++bad;
+                        int cut = 0;
+                        for (; cut < msToFrames(sr, atMs); cut += bl) block();
+                        if (!p.sounding()) ++bad;
+                        ++cuts;
+                        p.cancel();
+                        int next = 0;  // frames of the new run so far
+                        for (int k = 0; k < end + bl; k += bl) {
+                            const bool again = restart != 0 && k >= (restart == 1 ? 0 : bl);
+                            if (restart != 0 && k == (restart == 1 ? 0 : bl)) {
+                                p.finish();
+                                if (!p.start()) ++bad;
+                            }
+                            block();
+                            for (int f = 0; f < bl; ++f) {
+                                float want = 0.f;
+                                if (k + f < fade) want = ref[cut + k + f] * (float)(fade - k - f) / fade;
+                                if (again && next + f < end) want += ref[next + f];
+                                for (int c = 0; c < ch; ++c)
+                                    if (!(std::fabs(out[f * ch + c] - want) <= 1e-6f)) ++bad;
+                            }
+                            if (again) next += bl;
+                            if (restart == 0 && k >= fade && p.sounding()) ++bad;
+                        }
+                        p.cancel();
+                        p.finish();
+                    }
+            }
+    gate(10, "cut chirp: 5 ms ramp to zero, also across finish() + start()", bad == 0 && cuts > 0,
+         "%ld bad samples in %d cuts", bad, cuts);
+}
+
+static void cancelWait() {
+    using Clock = std::chrono::steady_clock;
+    const auto since = [](Clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+    };
+    const int sr = 48000, bl = 192, end = msToFrames(sr, kEndMs), delay = sr / 10;
+    DelayProbe p;
+    p.prepare(sr);
+    std::vector<float> mic(bl), out(bl), sent((size_t)end + bl, 0.f);
+    const auto capture = [&] {  // a loop 100 ms late: an analyse() left to finish accepts it
+        p.finish();
+        p.start();
+        for (int pos = 0; pos < end; pos += bl) {
+            for (int f = 0; f < bl; ++f) mic[f] = pos + f >= delay ? sent[pos + f - delay] : 0.f;
+            std::fill(out.begin(), out.end(), 0.f);
+            p.process(mic.data(), out.data(), bl, 1);
+            std::copy(out.begin(), out.end(), sent.begin() + pos);
+        }
+    };
+    capture();
+    auto t0 = Clock::now();
+    const double whole = p.analyse(), full = since(t0);
+    std::vector<double> waits;
+    for (int i = 0; i < 9; ++i) {
+        capture();
+        double result = 0;
+        std::thread worker([&] { result = p.analyse(); });
+        std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(full / 4));
+        t0 = Clock::now();
+        p.cancel();
+        worker.join();
+        const double ms = since(t0);
+        if (result < 0) waits.push_back(ms);  // else it was done before the cancel
+    }
+    std::sort(waits.begin(), waits.end());
+    const double median = waits.empty() ? -1 : waits[waits.size() / 2];
+    gate(11, "cancel() during analyse(): median wait < 10 ms",
+         std::fabs(whole - 100) <= 2 && waits.size() >= 5 && median < 10,
+         "%.2f ms median of %d interrupted, a whole analyse() %.1f ms", median, (int)waits.size(), full);
+}
+
 int main() {
     const auto t0 = std::chrono::steady_clock::now();
     for (int ri = 0; ri < 2; ++ri) makeBackgrounds(ri);
     output();
+    cutFade();
     timing();
+    cancelWait();
     cleanPath();
     noisy(2, false, 95, 0);
     noisy(3, true, 90, 1);

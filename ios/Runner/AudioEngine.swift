@@ -207,14 +207,21 @@ final class AudioEngine: NSObject {
     // Block handed from renderSource to renderCorr (render thread only).
     private var corrTime: Float64 = -1
     private var corrCount = 0
-    private var corrMisses = 0
-    // The user's switch; main thread only, like the two below.
+    private let corrMisses: OpaquePointer = ai_create()  // counted by renderCorr, read on the main thread
+    private var corrMissCount: Int { Int(ai_load(corrMisses)) }
+    // The user's switch; main thread only, like everything down to the DEBUG block.
     private var btMonitorOn = false
     // Reverb dry gain per wetDryMix (ReverbDryProbe); nil = not measured or unusable, the mode stays off.
     private var dryTable: [Float]?
-    private var dryProbeStarted = false
+    private var dryProbeRunning = false
+    private var dryProbeTries = 0  // of 3 per process
+    // The run of hand-off misses behind the state "missing" (see btMonitorState); systemUptime.
+    private var btMissSeen = 0
+    private var btMissFirst: TimeInterval = 0
+    private var btMissLast: TimeInterval = -1
+    private var btMissing = false
     // What the last "bt monitor" log line said; -1 = none yet for this start.
-    private var btLogOn = false
+    private var btLogState = ""
     private var btLogMs: Double = -1
     #if DEBUG
     // Simulator tests only (no Bluetooth route there): the monitor treats any route as Bluetooth.
@@ -225,6 +232,9 @@ final class AudioEngine: NSObject {
     private var loopMic: UnsafeMutablePointer<Float>?   // interleaved, one block
     private var loopPos = 0                             // render thread only
     private static let loopRingFrames = 1 << 16
+    // Simulator tests only: > 0 = a test tone at this stream rate replaces the mic (see ToneProfile).
+    private var toneRate: Double = 0
+    private let toneProfile = ToneProfile()
     #endif
 
     // Measured round trip (delay_probe.h via DspBridge.mm): chirps out, the raw mic back, the voice faded
@@ -242,7 +252,6 @@ final class AudioEngine: NSObject {
     private struct BtMeasurement {
         let id: Int
         let uid: String
-        let reportedMs: Double
         let misses: Int
         let deadline: TimeInterval
         let completion: ([String: Any]) -> Void
@@ -413,6 +422,7 @@ final class AudioEngine: NSObject {
         mr_destroy(mr)
         em_destroy(monitor)
         dp_destroy(probe)
+        ai_destroy(corrMisses)
     }
 
     func setSpeakerAec(_ auto: Bool) {
@@ -439,29 +449,66 @@ final class AudioEngine: NSObject {
     /// "Hear only the echo and reverb". Takes effect only on a Bluetooth output (see updateMonitor).
     func setBtMonitor(_ on: Bool) {
         btMonitorOn = on
+        if !on { cancelBtMeasurement() }
         updateMonitor()
+    }
+
+    /// The switch is on and the mode can apply here: Bluetooth, measured reverb, no AEC.
+    private var btMonitorWanted: Bool {
+        btMonitorOn && dryTable != nil && !speakerAecActive && routeIsBluetooth()
+    }
+
+    /// A take tapping the limiter records the output: the dry voice has to stay in it.
+    private var btMonitorHeld: Bool { isRecording && recTapNode === limiter }
+
+    /// The one reading of what the monitor does (route event, routeInfo, log line): "off" | "held" |
+    /// "missing" | "on". Main thread. It also follows the miss counter: misses going on for 0.5 s (pauses
+    /// up to 0.2 s) make it "missing", 0.5 s without one brings "on" back.
+    func btMonitorState() -> String {
+        let now = ProcessInfo.processInfo.systemUptime
+        let misses = corrMissCount
+        if misses != btMissSeen {
+            btMissSeen = misses
+            if now - btMissLast > 0.2 { btMissFirst = now }
+            btMissLast = now
+            if now - btMissFirst >= 0.5 { btMissing = true }
+        } else if now - btMissLast >= 0.5 {
+            btMissing = false
+        }
+        guard btMonitorWanted else { return "off" }
+        if btMonitorHeld { return "held" }
+        return btMissing ? "missing" : "on"
+    }
+
+    /// Main thread, from the plugin's poll: btMonitorState, a change of it logged.
+    func pollBtMonitor() -> String {
+        let state = btMonitorState()
+        if isRunning && state != btLogState { logMonitor(state: state, ms: loopLatencyMs().ms) }
+        return state
     }
 
     /// Main thread. Pushes the round trip and whether the dry voice may be removed, and on the first
     /// Bluetooth run starts the reverb probe.
     private func updateMonitor() {
-        let bt = routeIsBluetooth()
-        // A take tapping the limiter records the output: the dry voice has to stay in it.
-        let held = isRecording && recTapNode === limiter
         let ms = loopLatencyMs().ms
         em_set_round_trip_ms(monitor, ms)
-        let on = btMonitorOn && bt && dryTable != nil && !speakerAecActive && !held
-        em_set_enabled(monitor, on)
-        if isRunning { logMonitor(on: on, ms: ms) }
-        if isRunning && bt { probeReverbDry() }
+        em_set_enabled(monitor, btMonitorWanted && !btMonitorHeld)
+        if isRunning { logMonitor(state: btMonitorState(), ms: ms) }
+        if isRunning && routeIsBluetooth() { probeReverbDry() }
     }
 
     var btMonitorSupported: Bool { dryTable != nil }
 
-    /// One line per enable change and per round-trip change (>= 10 ms, what the monitor follows).
-    private func logMonitor(on: Bool, ms: Double) {
-        if on == btLogOn && btLogMs >= 0 && abs(ms - btLogMs) < 10 { return }
-        btLogOn = on
+    /// "none" | "ok" | "failed" (every try used up) of the reverb probe.
+    private var btMonitorProbe: String {
+        if dryTable != nil { return "ok" }
+        return dryProbeTries >= 3 && !dryProbeRunning ? "failed" : "none"
+    }
+
+    /// One line per state change and per round-trip change (>= 10 ms, what the monitor follows).
+    private func logMonitor(state: String, ms: Double) {
+        if state == btLogState && btLogMs >= 0 && abs(ms - btLogMs) < 10 { return }
+        btLogState = state
         btLogMs = ms
         let session = AVAudioSession.sharedInstance()
         let times = String(format: "in=%.1fms out=%.1fms io=%.1fms L=%.1fms",
@@ -470,7 +517,7 @@ final class AudioEngine: NSObject {
         // A is taken up by the render thread's next block.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
             guard let self = self else { return }
-            NSLog("echomic: bt monitor on=\(on) \(times) A=\(em_advance_ms(self.monitor))ms misses=\(self.corrMisses)")
+            NSLog("echomic: bt monitor state=\(state) \(times) A=\(em_advance_ms(self.monitor))ms misses=\(self.corrMissCount)")
         }
     }
 
@@ -489,6 +536,30 @@ final class AudioEngine: NSObject {
             updateMonitor()
         }
         return ["active": em_active(monitor)]
+    }
+
+    /// Simulator tests only. Returns `bins`, ToneProfile's mean squares: of the take at `file`, else of
+    /// the output (the limiter's, through the main mixer) since the last call. `on` then starts or stops
+    /// the test tone that replaces the mic.
+    func debugTestTone(on: Bool?, file: String?) -> [String: Any] {
+        if let path = file { return ["bins": ToneProfile.bins(ofFileAt: path)] }
+        let bins = toneProfile.take()
+        if let on = on, isRunning, let rate = processingFormat?.sampleRate {
+            stopTestTone()
+            if on {
+                let profile = toneProfile
+                engine.mainMixerNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, when in
+                    if when.isSampleTimeValid { profile.add(buffer, start: when.sampleTime) }
+                }
+                toneRate = rate
+            }
+        }
+        return ["bins": bins]
+    }
+
+    private func stopTestTone() {
+        if toneRate > 0 { engine.mainMixerNode.removeTap(onBus: 0) }
+        toneRate = 0
     }
     #endif
 
@@ -512,19 +583,22 @@ final class AudioEngine: NSObject {
         } else {
             refusal = nil
         }
-        let reported = reportedLatencyMs()
         guard refusal == nil, let port = uid else {
-            completion(btDelayResult(refusal ?? "notBluetooth", measuredMs: -1, reportedMs: reported))
+            completion(btDelayResult(refusal ?? "notBluetooth", measuredMs: -1, reportedMs: reportedLatencyMs()))
             return
         }
         #if DEBUG
         loopRing?.initialize(repeating: 0, count: AudioEngine.loopRingFrames)
         #endif
+        let misses = corrMissCount
+        guard dp_start(probe) else {
+            completion(btDelayResult("busy", measuredMs: -1, reportedMs: reportedLatencyMs()))
+            return
+        }
         btMeasureCount += 1
-        btMeasurement = BtMeasurement(id: btMeasureCount, uid: port, reportedMs: reported, misses: corrMisses,
+        btMeasurement = BtMeasurement(id: btMeasureCount, uid: port, misses: misses,
                                       deadline: ProcessInfo.processInfo.systemUptime + 15,
                                       completion: completion)
-        dp_start(probe)
         pollBtMeasurement(btMeasureCount)
     }
 
@@ -547,7 +621,9 @@ final class AudioEngine: NSObject {
                         var reason = "ok"
                         if self.bluetoothUID() != m.uid {
                             reason = "cancelled"
-                        } else if ms < 0 || self.corrMisses != m.misses {  // a miss = a block of chirp lost
+                        } else if self.corrMissCount != m.misses {  // a miss = a block of chirp lost
+                            reason = "interrupted"
+                        } else if ms < 0 {
                             reason = "notHeard"
                         }
                         self.endBtMeasurement(reason, measuredMs: ms)
@@ -565,13 +641,16 @@ final class AudioEngine: NSObject {
         guard let m = btMeasurement else { return }
         btMeasurement = nil
         dp_finish(probe)
+        // Read now, not at the start: the session's figures can settle while the chirps play, and this
+        // difference is added to later readings.
+        let reported = reportedLatencyMs()
         if reason == "ok" {
             var all = UserDefaults.standard.dictionary(forKey: AudioEngine.btDelayKey) ?? [:]
-            all[m.uid] = measuredMs - m.reportedMs
+            all[m.uid] = measuredMs - reported
             UserDefaults.standard.set(all, forKey: AudioEngine.btDelayKey)
             updateMonitor()
         }
-        m.completion(btDelayResult(reason, measuredMs: measuredMs, reportedMs: m.reportedMs))
+        m.completion(btDelayResult(reason, measuredMs: measuredMs, reportedMs: reported))
     }
 
     /// The result for Dart, and its log line (no port uid or name in either).
@@ -609,26 +688,31 @@ final class AudioEngine: NSObject {
         return (max(reportedLatencyMs() + extra, 0), true)
     }
 
-    /// Once per process, off the main thread (offline engines of its own). A table that misses the limits
-    /// is dropped, which leaves the mode unavailable.
+    /// Off the main thread (offline engines of its own). A table that misses the limits is dropped, which
+    /// leaves the mode unavailable until a later updateMonitor tries again, at most 3 times per process.
     private func probeReverbDry() {
-        guard !dryProbeStarted, let format = processingFormat else { return }
-        dryProbeStarted = true
+        guard dryTable == nil, !dryProbeRunning, dryProbeTries < 3, let format = processingFormat else { return }
+        dryProbeRunning = true
+        dryProbeTries += 1
         let rate = format.sampleRate
         let channels = format.channelCount
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let probe = ReverbDryProbe.run(sampleRate: rate, channels: channels) else {
+            let table: [Float]?
+            if let probe = ReverbDryProbe.run(sampleRate: rate, channels: channels) {
+                let ok = probe.report["dryAtZero"] as? Bool == true
+                    && (probe.report["wetAtZero"] as? Double ?? 1) < 0.001
+                    && (probe.report["interpErr"] as? Double ?? 1) < 0.01
+                NSLog("echomic: bt monitor probe ok=\(ok) \(probe.report)")
+                table = ok ? probe.table : nil
+            } else {
                 NSLog("echomic: bt monitor probe failed to run")
-                return
+                table = nil
             }
-            let ok = probe.report["dryAtZero"] as? Bool == true
-                && (probe.report["wetAtZero"] as? Double ?? 1) < 0.001
-                && (probe.report["interpErr"] as? Double ?? 1) < 0.01
-            NSLog("echomic: bt monitor probe ok=\(ok) \(probe.report)")
-            guard ok else { return }
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                self.dryTable = probe.table
+                self.dryProbeRunning = false
+                guard let measured = table else { return }
+                self.dryTable = measured
                 em_set_dry_gain(self.monitor, self.dryGain(self.lastReverbMix))
                 self.updateMonitor()
             }
@@ -1070,7 +1154,8 @@ final class AudioEngine: NSObject {
     /// be on the same timeline as the MR node's render `mSampleTime` (plan M6 spike, DEBUG log below).
     private func mixMrIntoTap(_ buffer: AVAudioPCMBuffer, when: AVAudioTime,
                               scratch: UnsafeMutablePointer<Float>) {
-        guard when.isSampleTimeValid, let data = buffer.floatChannelData else { return }
+        guard let data = buffer.floatChannelData else { return }
+        let timed = when.isSampleTimeValid  // without it the MR cannot be placed; the limiter still runs
         let chs = Int(buffer.format.channelCount)
         let total = Int(buffer.frameLength)
         guard chs > 0, chs <= recMixChannels, total > 0 else { return }
@@ -1080,7 +1165,7 @@ final class AudioEngine: NSObject {
         recGainPrev = g1
         #if DEBUG
         mrDbgTapCount += 1
-        if mrDbgTapCount <= 120 && mrDbgTapCount % 12 == 1 {
+        if timed && mrDbgTapCount <= 120 && mrDbgTapCount % 12 == 1 {
             NSLog("echomic: MR spike tap.sampleTime=\(when.sampleTime) lastMrRender=\(mrDbgRenderTime) diff=\(Double(when.sampleTime) - mrDbgRenderTime)")
         }
         #endif
@@ -1093,7 +1178,11 @@ final class AudioEngine: NSObject {
             }
             let ga = g0 + (g1 - g0) * Float(off) / Float(total)
             let gb = g0 + (g1 - g0) * Float(off + n) / Float(total)
-            mr_mix_record(mr, scratch, Int32(n), Int32(chs), Int64(when.sampleTime) + Int64(off), ga, gb)
+            if timed {
+                mr_mix_record(mr, scratch, Int32(n), Int32(chs), Int64(when.sampleTime) + Int64(off), ga, gb)
+            } else {
+                mr_limit_record(mr, scratch, Int32(n), Int32(chs))
+            }
             for c in 0..<chs {
                 let dst = data[c]
                 for f in 0..<n { dst[(off + f) * stride] = scratch[f * chs + c] }
@@ -1164,13 +1253,15 @@ final class AudioEngine: NSObject {
         var info: [String: Any] = ["output": output]
         info["mode"] = speakerAecActive ? "speaker_aec" : "raw"
         info["btMonitorSupported"] = btMonitorSupported
+        info["btMonitorState"] = btMonitorState()
+        info["btMonitorProbe"] = btMonitorProbe
         if isRunning {
             // Mic -> our render callback -> speaker, measured on a measured Bluetooth device.
             info["latencyMs"] = loopLatencyMs().ms
             info["latencyEstimated"] = false // both sides are read from the session
             info["outLatencyMs"] = session.outputLatency * 1000.0
             info["btMonitorAdvanceMs"] = Int(em_advance_ms(monitor))
-            info["btMonitorMisses"] = corrMisses
+            info["btMonitorMisses"] = corrMissCount
         }
         if routeIsBluetooth() {
             let extra = btExtraMs()
@@ -1203,6 +1294,9 @@ final class AudioEngine: NSObject {
         // The MR pauses at its position; Play again after the next Start.
         mr_set_playing(mr, false)
         stopRecording(reason: "engine")
+        #if DEBUG
+        stopTestTone()
+        #endif
         if !keepObservers {
             removeSessionObservers()
         }
@@ -1263,6 +1357,9 @@ final class AudioEngine: NSObject {
         cancelBtMeasurement()
         mr_set_playing(mr, false)
         stopRecording(reason: "engine", removeTap: false)
+        #if DEBUG
+        toneRate = 0  // the old engine must not be called into
+        #endif
         sinkNode = nil
         sourceNode = nil
         mrNode = nil
@@ -1600,7 +1697,7 @@ final class AudioEngine: NSObject {
                 }
             }
         } else {
-            if active { corrMisses += 1 }
+            if active { ai_increment(corrMisses) }
             for buffer in abl {
                 if let raw = buffer.mData {
                     memset(raw, 0, Int(buffer.mDataByteSize))
@@ -1633,11 +1730,16 @@ final class AudioEngine: NSObject {
         }
 
         ring.readInterleaved(into: scratch, frameCount: count)
+        #if DEBUG
+        if toneRate > 0 {
+            ToneProfile.fill(scratch, frameCount: count, channels: channels, sampleTime: sampleTime, rate: toneRate)
+        }
+        #endif
 
         // Delay measurement: the raw mic is captured and the chirps go to their own buffer. The voice fades
         // out on the way in, which stops the loop and keeps the returns out of the echo, and on the way out
         // (old repeats). No measurement and probeGain 1: nothing here changes a sample.
-        let probing = dp_running(probe)
+        let probing = dp_running(probe) || dp_sounding(probe)  // or a cancelled chirp still fading out
         var probeTarget: Float = 1
         if probing, let chirp = probeScratch {
             chirp.initialize(repeating: 0, count: count * channels)
@@ -1679,7 +1781,6 @@ final class AudioEngine: NSObject {
             sumSq += scratch[i] * scratch[i]
         }
         currentRMSLevel = sqrt(sumSq / Float(total))
-        _ = probeFade(scratch, frameCount: count, channels: channels, from: probeFrom, to: probeTarget)
 
         // The repeats' suppressor and shifter run on every block, active or not: run only while active,
         // their stale state clicks at the next activation.
@@ -1703,6 +1804,8 @@ final class AudioEngine: NSObject {
         } else {
             corrCount = 0
         }
+        // Only now: the correction is built from the unfaded voice and takes the fade once.
+        _ = probeFade(scratch, frameCount: count, channels: channels, from: probeFrom, to: probeTarget)
 
         for ch in 0..<min(channels, abl.count) {
             guard let raw = abl[ch].mData else { continue }
@@ -1748,6 +1851,75 @@ final class AudioEngine: NSObject {
     }
     #endif
 }
+
+#if DEBUG
+/// Simulator tests only: the test tone (a 100 ms burst every 1.3 s of a voice-like 220 Hz, so the echoes of
+/// one burst do not reach the next one's start) and the mean square of a signal folded on that period, in
+/// 10 ms bins.
+private final class ToneProfile {
+    private static let period = 1.3, burst = 0.1, bin = 0.01
+    private static let binCount = 130
+    private let lock = NSLock()  // tap thread adds, main thread takes
+    private var sums = [Double](repeating: 0, count: ToneProfile.binCount)
+    private var counts = [Int](repeating: 0, count: ToneProfile.binCount)
+
+    /// Render thread: overwrites `buf` (interleaved). Phase from the stream's sample time.
+    static func fill(_ buf: UnsafeMutablePointer<Float>, frameCount: Int, channels: Int,
+                     sampleTime: Float64, rate: Double) {
+        let periodFrames = Int((period * rate).rounded())
+        let burstFrames = Int((burst * rate).rounded())
+        let step = Float(2.0 * Double.pi * 220.0 / rate)
+        for f in 0..<frameCount {
+            let n = (Int(sampleTime) + f) % periodFrames
+            var v: Float = 0
+            if n >= 0 && n < burstFrames {
+                // Harmonics, so the feedback suppressor takes it for a voice, not a howl.
+                let w = step * Float(n)
+                v = sin(w) + 0.7 * sin(2 * w)
+                v = 0.2 * (v + 0.5 * sin(3 * w) + 0.4 * sin(4 * w))
+            }
+            for c in 0..<channels { buf[f * channels + c] = v }
+        }
+    }
+
+    /// Adds the first channel; `start` = sample time (or file frame) of the first frame.
+    func add(_ buffer: AVAudioPCMBuffer, start: Int64) {
+        guard let data = buffer.floatChannelData else { return }
+        let rate = buffer.format.sampleRate
+        let periodFrames = Int64((ToneProfile.period * rate).rounded())
+        lock.lock()
+        defer { lock.unlock() }
+        for f in 0..<Int(buffer.frameLength) {
+            let phase = (start + Int64(f)) % periodFrames
+            guard phase >= 0 else { continue }
+            let i = min(Int(Double(phase) / (ToneProfile.bin * rate)), ToneProfile.binCount - 1)
+            let v = Double(data[0][f * buffer.stride])
+            sums[i] += v * v
+            counts[i] += 1
+        }
+    }
+
+    /// Mean square per bin since the last call.
+    func take() -> [Double] {
+        lock.lock()
+        defer { lock.unlock() }
+        let out = (0..<ToneProfile.binCount).map { counts[$0] > 0 ? sums[$0] / Double(counts[$0]) : 0 }
+        sums = [Double](repeating: 0, count: ToneProfile.binCount)
+        counts = [Int](repeating: 0, count: ToneProfile.binCount)
+        return out
+    }
+
+    static func bins(ofFileAt path: String) -> [Double] {
+        guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path)),
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
+                                            frameCapacity: AVAudioFrameCount(file.length)),
+              (try? file.read(into: buffer)) != nil else { return [] }
+        let profile = ToneProfile()
+        profile.add(buffer, start: 0)
+        return profile.take()
+    }
+}
+#endif
 
 // MARK: - Reverb dry probe
 

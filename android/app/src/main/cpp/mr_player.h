@@ -252,6 +252,9 @@ public:
         recLimiter_.limit(voice, frames * ch);
     }
 
+    // Tap thread, in place of mixRecord for a block without a stream time: the recording limiter alone.
+    void limitRecord(float* voice, int samples) { recLimiter_.limit(voice, samples); }
+
     // ---- any thread -------------------------------------------------------------------------
     bool loaded() const { return loaded_.load(std::memory_order_relaxed); }
     // True while render() can still produce a nonzero sample: a file is loaded, or a fade/declick

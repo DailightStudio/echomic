@@ -43,17 +43,21 @@ public:
             if (c < kChirps - 1) ms += kGapMs[c];
         }
         end_ = start_[kChirps - 1] + frames(kTailMs);
+        fadeFrames_ = frames(kCutFadeMs);
+        sounding_ = -1;
+        tail_ = 0;
         capture_.assign(static_cast<size_t>(end_ - start_[0]), 0.0f);
         lagCount_ = (frames(kGuardLagMs) - frames(kMinLagMs)) / kLagStep + 1;
         usableCount_ = (frames(kMaxLagMs) - frames(kMinLagMs)) / kLagStep + 1;
         curves_.assign(static_cast<size_t>(lagCount_) * (kChirps + 1), 0.0f);  // one per chirp + the sum
     }
 
-    // Control thread, only while idle.
-    void start() {
-        if (chirp_.empty() || state_.load() != kIdle) return;
+    // Control thread, only while idle. False = not started.
+    bool start() {
+        if (chirp_.empty() || state_.load() != kIdle) return false;
         run_.fetch_add(1);  // the audio thread rewinds its own position
         state_.store(kRunning, std::memory_order_release);
+        return true;
     }
 
     // Any thread.
@@ -66,14 +70,26 @@ public:
 
     // Audio thread, no locks or allocation. mic = raw input before any processing, interleaved.
     // Adds the chirp to out (mono value to every channel). Returns the gain target for the voice.
+    // A chirp cut by cancel() fades out over kCutFadeMs, here, also past finish() and a new start().
     float process(const float* mic, float* out, int frameCount, int channels) {
-        if (state_.load(std::memory_order_acquire) != kRunning) return 1.0f;
-        const int run = run_.load(std::memory_order_relaxed);
+        const bool running = state_.load(std::memory_order_acquire) == kRunning;
+        const int run = running ? run_.load(std::memory_order_relaxed) : seenRun_;
+        if (sounding_ >= 0 && (!running || run != seenRun_)) {
+            tailPos_ = sounding_;
+            tail_ = fadeFrames_;
+            sounding_ = -1;
+        }
+        const int chirpFrames = static_cast<int>(chirp_.size());
+        for (int f = 0; f < frameCount && tail_ > 0 && tailPos_ < chirpFrames; ++f, --tail_, ++tailPos_) {
+            const float x = chirp_[tailPos_] * (static_cast<float>(tail_) / fadeFrames_);
+            for (int ch = 0; ch < channels; ++ch) out[f * channels + ch] += x;
+        }
+        if (tailPos_ >= chirpFrames) tail_ = 0;
+        if (!running) return 1.0f;
         if (run != seenRun_) {
             seenRun_ = run;
             pos_ = 0;
         }
-        const int chirpFrames = static_cast<int>(chirp_.size());
         for (int f = 0; f < frameCount && pos_ < end_; ++f, ++pos_) {
             for (int c = 0; c < kChirps; ++c) {
                 const int n = pos_ - start_[c];
@@ -86,6 +102,11 @@ public:
                 capture_[pos_ - start_[0]] = sum;
             }
         }
+        sounding_ = -1;
+        for (int c = 0; c < kChirps; ++c) {
+            const int n = pos_ - start_[c];
+            if (n > 0 && n < chirpFrames) sounding_ = n;
+        }
         if (pos_ < end_) return 0.0f;
         int expected = kRunning;
         state_.compare_exchange_strong(expected, kCaptured, std::memory_order_acq_rel);
@@ -94,7 +115,11 @@ public:
 
     State state() const { return static_cast<State>(state_.load(std::memory_order_acquire)); }
 
-    // Worker thread, only in kCaptured. Milliseconds, or -1 when rejected.
+    // Audio thread. True while a chirp is half played: keep calling process() though state() has left
+    // kRunning, until the cut chirp has faded out.
+    bool sounding() const { return sounding_ >= 0 || tail_ > 0; }
+
+    // Worker thread, only in kCaptured. Milliseconds, or -1 when rejected or cancelled meanwhile.
     double analyse() const {
         if (state() != kCaptured) return -1.0;
         const int minLag = frames(kMinLagMs);
@@ -112,6 +137,8 @@ public:
             float peak = 0.0f;
             lag[c] = kNoLag;
             for (int i = 0; i < lagCount_; ++i) {
+                // cancel() is waited for by the control thread: give up within a few milliseconds.
+                if (i % kCancelCheckLags == 0 && state() != kCaptured) return -1.0;
                 r[i] = match(base + i * kLagStep);
                 if (r[i] > peak) {
                     peak = r[i];
@@ -188,6 +215,8 @@ private:
     static constexpr int kGapMs[kChirps - 1] = {700, 770, 730, 810};
     static constexpr int kMinLagMs = 20, kMaxLagMs = 600, kGuardLagMs = 640;
     static constexpr int kLagStep = 4;
+    static constexpr int kCutFadeMs = 5;
+    static constexpr int kCancelCheckLags = 64;
     static constexpr int kMinAgreeing = kChirps - 1;
     static constexpr int kClusterMs = 60;
     static constexpr float kSupport = 0.85f, kUnique = 0.6f, kFirstArrival = 0.6f;
@@ -216,7 +245,10 @@ private:
     int end_ = 0, lagCount_ = 0, usableCount_ = 0;
     std::vector<float> chirp_, capture_;
     mutable std::vector<float> curves_;  // analyse() only
-    int pos_ = 0, seenRun_ = 0;          // audio thread only
+    int pos_ = 0, seenRun_ = 0;          // audio thread only, like the three below
+    int sounding_ = -1;                  // next frame of the chirp being played; -1 = between chirps
+    int tail_ = 0, tailPos_ = 0;         // fade-out of a cut chirp: frames left, next chirp frame
+    int fadeFrames_ = 0;
 };
 
 #endif  // ECHOMIC_DELAY_PROBE_H

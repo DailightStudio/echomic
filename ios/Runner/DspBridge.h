@@ -53,6 +53,8 @@ bool mr_render(MrPlayerHandle* _Nonnull h, float* _Nonnull out, int frames, int 
 // voice (interleaved) += gain-ramped MR delayed by the record delay, then the recording limiter.
 void mr_mix_record(MrPlayerHandle* _Nonnull h, float* _Nonnull voice, int frames, int channels,
                    int64_t t, float g0, float g1);
+// The recording limiter alone, for a block mr_mix_record cannot place (no stream time). Tap thread.
+void mr_limit_record(MrPlayerHandle* _Nonnull h, float* _Nonnull voice, int frames, int channels);
 int64_t mr_position_ms(const MrPlayerHandle* _Nonnull h);
 // 0 none, 1 paused, 2 playing, 3 ended, 4 error (loaded but unplayable at the stream rate).
 int mr_state(const MrPlayerHandle* _Nonnull h);
@@ -111,12 +113,15 @@ DelayProbeHandle* _Nonnull dp_create(void);
 void dp_destroy(DelayProbeHandle* _Nullable h);
 // Allocates.
 void dp_prepare(DelayProbeHandle* _Nonnull h, int sampleRate);
-void dp_start(DelayProbeHandle* _Nonnull h);
+// False = not started (not prepared, or the last measurement is not finished).
+bool dp_start(DelayProbeHandle* _Nonnull h);
 void dp_cancel(DelayProbeHandle* _Nonnull h);
 // mic: raw input, interleaved. Adds the chirp to out (every channel). Returns the voice's gain target.
 float dp_process(DelayProbeHandle* _Nonnull h, const float* _Nonnull mic, float* _Nonnull out,
                  int frames, int channels);
 bool dp_running(const DelayProbeHandle* _Nonnull h);
+// Render thread: a chirp is half played, so keep calling dp_process (a cancelled one fades out there).
+bool dp_sounding(const DelayProbeHandle* _Nonnull h);
 bool dp_captured(const DelayProbeHandle* _Nonnull h);
 // Milliseconds, or -1 when rejected.
 double dp_analyse(const DelayProbeHandle* _Nonnull h);
@@ -131,6 +136,14 @@ AtomicFloat* _Nonnull af_create(float initial);
 void af_destroy(AtomicFloat* _Nullable a);
 void af_store(AtomicFloat* _Nonnull a, float v);
 float af_load(const AtomicFloat* _Nonnull a);
+
+// Lock-free counter: the render thread counts, the main thread reads (std::atomic<int>, relaxed).
+typedef struct AtomicInt AtomicInt;
+
+AtomicInt* _Nonnull ai_create(void);  // starts at 0
+void ai_destroy(AtomicInt* _Nullable a);
+void ai_increment(AtomicInt* _Nonnull a);
+int ai_load(const AtomicInt* _Nonnull a);
 
 #ifdef __cplusplus
 }

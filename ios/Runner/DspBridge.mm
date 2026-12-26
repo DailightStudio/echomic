@@ -80,6 +80,10 @@ void mr_mix_record(MrPlayerHandle* h, float* voice, int frames, int channels, in
     h->mr.mixRecord(voice, frames, channels, t, g0, g1);
 }
 
+void mr_limit_record(MrPlayerHandle* h, float* voice, int frames, int channels) {
+    h->mr.limitRecord(voice, frames * channels);
+}
+
 int64_t mr_position_ms(const MrPlayerHandle* h) { return h->mr.positionMs(); }
 
 int mr_state(const MrPlayerHandle* h) { return h->mr.state(); }
@@ -178,7 +182,7 @@ void dp_destroy(DelayProbeHandle* h) { delete h; }
 
 void dp_prepare(DelayProbeHandle* h, int sampleRate) { h->probe.prepare(sampleRate); }
 
-void dp_start(DelayProbeHandle* h) { h->probe.start(); }
+bool dp_start(DelayProbeHandle* h) { return h->probe.start(); }
 
 void dp_cancel(DelayProbeHandle* h) { h->probe.cancel(); }
 
@@ -187,6 +191,8 @@ float dp_process(DelayProbeHandle* h, const float* mic, float* out, int frames, 
 }
 
 bool dp_running(const DelayProbeHandle* h) { return h->probe.state() == DelayProbe::kRunning; }
+
+bool dp_sounding(const DelayProbeHandle* h) { return h->probe.sounding(); }
 
 bool dp_captured(const DelayProbeHandle* h) { return h->probe.state() == DelayProbe::kCaptured; }
 
@@ -206,3 +212,15 @@ void af_destroy(AtomicFloat* a) { delete a; }
 void af_store(AtomicFloat* a, float v) { a->v.store(v, std::memory_order_relaxed); }
 
 float af_load(const AtomicFloat* a) { return a->v.load(std::memory_order_relaxed); }
+
+struct AtomicInt {
+    std::atomic<int> v{0};
+};
+
+AtomicInt* ai_create(void) { return new AtomicInt(); }
+
+void ai_destroy(AtomicInt* a) { delete a; }
+
+void ai_increment(AtomicInt* a) { a->v.fetch_add(1, std::memory_order_relaxed); }
+
+int ai_load(const AtomicInt* a) { return a->v.load(std::memory_order_relaxed); }
