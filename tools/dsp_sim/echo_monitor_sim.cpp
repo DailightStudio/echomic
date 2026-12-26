@@ -5,7 +5,8 @@
 //  2. A = 0: repeats() equals EchoEffect output minus its dry input within 1e-6, tone 0 and 0.7.
 //  3. Impulse: repeats leave at k*D - A to the sample.
 //  4. Unusable L: A = 0. Large L: A = min(500, D). Moves under 10 ms are ignored.
-//  5. Android chain (echo, EQ, reverb): chain + EQ(correction) == EQ(rep) + reverb wet, <= -80 dB.
+//  5. Android chain (echo, EQ, reverb): chain + EQ(correction) == EQ(rep) + reverb wet.
+//     5a without the EQs <= -120 dB; 5b with them at most 3 dB above the EQ's own superposition floor.
 //  6. Never silent: 0/0/0 keeps k = 1, every other preset reaches k = 0, autotune hold returns to 1.
 //  7. No clicks: largest second difference of the correction <= 3x its steady-state value.
 //  8. Silence after an impulse, 80 s: last block exactly zero, no subnormals.
@@ -153,9 +154,12 @@ static void unusable() {
 
 // The chain the correction is designed for: echo -> (master) -> EQ -> reverb, correction through a
 // second identical EQ. L = 0 compares against repeats computed from EchoEffect itself.
-// Returns the worst residual in dB. withEq false leaves all three EQs out.
-static double chainResidual(bool withEq, int* runs) {
+// Returns the worst residual in dB. withEq false leaves all three EQs out. With the EQs, floorDb gets
+// the worst EQ(x) + EQ(y - x) - EQ(y) on the same signals (no monitor code in it) and excessDb the
+// largest amount by which a run's residual is above that run's floor.
+static double chainResidual(bool withEq, int* runs, double* floorDb = nullptr, double* excessDb = nullptr) {
     double worst = -1e9; *runs = 0;
+    if (floorDb) { *floorDb = -1e9; *excessDb = -1e9; }
     static const float kEq[5] = {4.f, -3.f, 2.f, -5.f, 3.f};
     for (int ch : {1, 2}) for (int bl : kBlocks) for (double L : {0.0, 150.0}) for (float rev : {0.25f, 0.6f}) for (float master : {1.f, 0.7f}) {
         const float delay = 220.f, fb = 0.55f, tone = 0.7f, gain = 2.f;
@@ -165,6 +169,9 @@ static double chainResidual(bool withEq, int* runs) {
         EQ5Band eq, eqMon, eqRef; ReverbEffect rv;
         for (EQ5Band* q : {&eq, &eqMon, &eqRef}) { q->prepare(SR); for (int i = 0; i < 5; ++i) q->setBandGain(i, kEq[i]); }
         rv.prepare(SR); rv.setWet(rev);
+        EQ5Band sx, sd, sy;  // the floor: x = full, y = rep
+        for (EQ5Band* q : {&sx, &sd, &sy}) { q->prepare(SR); for (int i = 0; i < 5; ++i) q->setBandGain(i, kEq[i]); }
+        std::vector<float> x, dx, y; double floorErr = 0;
         std::vector<float> in(bl * ch), full, chain, eqd, corr(bl * ch), ref(bl * ch);
         double err = 0, sig = 0;
         for (int t = 0; t < 3 * SR; t += bl) {
@@ -177,6 +184,11 @@ static double chainResidual(bool withEq, int* runs) {
             m.correction(full.data(), corr.data(), bl, master);
             if (L != 0.0) for (size_t i = 0; i < ref.size(); ++i) ref[i] = m.repeats()[i] * master;
             chain = full;
+            if (floorDb) {
+                x = full; y = ref; dx = ref;
+                for (size_t i = 0; i < dx.size(); ++i) dx[i] -= full[i];
+                sx.process(x.data(), bl, ch); sd.process(dx.data(), bl, ch); sy.process(y.data(), bl, ch);
+            }
             if (withEq) eq.process(chain.data(), bl, ch);
             eqd = chain;
             rv.process(chain.data(), bl, ch);
@@ -186,20 +198,30 @@ static double chainResidual(bool withEq, int* runs) {
                 const double want = ref[i] + (double)(chain[i] - eqd[i]);
                 const double d = (double)chain[i] + corr[i] - want;
                 err += d * d; sig += want * want;
+                if (floorDb) { const double s = (double)x[i] + dx[i] - y[i]; floorErr += s * s; }
             }
         }
-        worst = std::max(worst, 10 * log10((err + 1e-30) / (sig + 1e-30)));
+        const double errDb = 10 * log10((err + 1e-30) / (sig + 1e-30));
+        worst = std::max(worst, errDb);
+        if (floorDb) {
+            const double f = 10 * log10((floorErr + 1e-30) / (sig + 1e-30));
+            *floorDb = std::max(*floorDb, f); *excessDb = std::max(*excessDb, errDb - f);
+        }
         ++*runs;
     }
     return worst;
 }
 
 static void fullChain() {
-    int runs = 0;
-    const double worst = chainResidual(true, &runs);
-    // Not gated: tells float round-off of EQ5Band apart from an error in the correction.
-    printf("  same runs without the three EQs: worst residual %.1f dB\n", chainResidual(false, &runs));
-    gate(5, "chain + EQ(correction) == EQ(rep) + reverb wet", worst <= -80.0, "%d runs, worst residual %.1f dB", runs, worst);
+    // The repo's float EQ5Band is not linear down to the level of the chain without it: EQ(y) + EQ(x - y)
+    // differs from EQ(x) by about -70 dB with no monitor code at all. So the correction is checked
+    // exactly without the EQs (5a) and against that round-off floor with them (5b).
+    int runs = 0; double floorDb = 0, excess = 0;
+    const double bare = chainResidual(false, &runs);
+    gate(5, "a: without EQs, chain + correction == rep + reverb wet", bare <= -120.0, "%d runs, worst residual %.1f dB", runs, bare);
+    const double eqd = chainResidual(true, &runs, &floorDb, &excess);
+    gate(5, "b: with EQs, no worse than the EQ's superposition floor + 3 dB", excess <= 3.0,
+         "%d runs, worst residual %.1f dB, worst floor %.1f dB, worst residual - floor %+.2f dB", runs, eqd, floorDb, excess);
 }
 
 // k, read back through the output: with d = 1, master 0 and full = 1 the correction is -(1 - k).

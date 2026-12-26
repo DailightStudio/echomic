@@ -12,6 +12,7 @@ on:
       - "ios/**"
       - "integration_test/**"
       - "android/app/src/main/cpp/**"
+      - "tools/dsp_sim/**"
       - "lib/file_echo.dart"
       - "lib/mr_*.dart"
       - "pubspec.yaml"
