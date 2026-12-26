@@ -55,6 +55,8 @@ final class AudioEnginePlugin: NSObject {
             result(ok)
         case "stop":
             engine.stop()
+            // A start before the next poll still pushes its state.
+            lastBtMonitorState = "off"
             expectedRunning = false
             result(nil)
         case "routeInfo":

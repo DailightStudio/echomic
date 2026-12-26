@@ -220,6 +220,7 @@ final class AudioEngine: NSObject {
     private var btMissFirst: TimeInterval = 0
     private var btMissLast: TimeInterval = -1
     private var btMissing = false
+    private var btTuneSince: TimeInterval?  // systemUptime the auto-tune hold began; nil = not held
     // What the last "bt monitor" log line said; -1 = none yet for this start.
     private var btLogState = ""
     private var btLogMs: Double = -1
@@ -409,6 +410,7 @@ final class AudioEngine: NSObject {
     func setAutotuneHold(_ on: Bool) {
         pc_set_hold(tuner, on)
         em_set_autotune_hold(monitor, on)
+        btTuneSince = on ? btTuneSince ?? ProcessInfo.processInfo.systemUptime : nil
     }
 
     /// Bypass pitch estimation for the UI tuner (output untouched). Atomic flag.
@@ -462,8 +464,9 @@ final class AudioEngine: NSObject {
     private var btMonitorHeld: Bool { isRecording && recTapNode === limiter }
 
     /// The one reading of what the monitor does (route event, routeInfo, log line): "off" | "held" |
-    /// "missing" | "on". Main thread. It also follows the miss counter: misses going on for 0.5 s (pauses
-    /// up to 0.2 s) make it "missing", 0.5 s without one brings "on" back.
+    /// "missing" | "tuned" | "on". Main thread. It also follows the miss counter: misses going on for 0.5 s
+    /// (pauses up to 0.2 s) make it "missing", 0.5 s without one ends that. "tuned": the auto-tune hold, on
+    /// for 0.5 s, keeps the voice in. "off" while the engine is not running.
     func btMonitorState() -> String {
         let now = ProcessInfo.processInfo.systemUptime
         let misses = corrMissCount
@@ -475,9 +478,11 @@ final class AudioEngine: NSObject {
         } else if now - btMissLast >= 0.5 {
             btMissing = false
         }
-        guard btMonitorWanted else { return "off" }
+        guard isRunning, btMonitorWanted else { return "off" }
         if btMonitorHeld { return "held" }
-        return btMissing ? "missing" : "on"
+        if btMissing { return "missing" }
+        if let since = btTuneSince, now - since >= 0.5 { return "tuned" }
+        return "on"
     }
 
     /// Main thread, from the plugin's poll: btMonitorState, a change of it logged.
@@ -580,6 +585,8 @@ final class AudioEngine: NSObject {
             refusal = "mrPlaying"
         } else if btMeasurement != nil {
             refusal = "busy"
+        } else if btMonitorState() == "missing" {
+            refusal = "interrupted"  // the chirps leave by the node whose blocks are being missed
         } else {
             refusal = nil
         }
@@ -614,6 +621,8 @@ final class AudioEngine: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
             guard let self = self, let m = self.btMeasurement, m.id == id else { return }
             if dp_captured(self.probe) {
+                // Read now: a block missed while dp_analyse runs took no chirp with it.
+                let lost = self.corrMissCount != m.misses  // a miss = a block of chirp lost
                 self.probeQueue.async {
                     let ms = dp_analyse(self.probe)
                     DispatchQueue.main.async {
@@ -621,7 +630,7 @@ final class AudioEngine: NSObject {
                         var reason = "ok"
                         if self.bluetoothUID() != m.uid {
                             reason = "cancelled"
-                        } else if self.corrMissCount != m.misses {  // a miss = a block of chirp lost
+                        } else if lost {
                             reason = "interrupted"
                         } else if ms < 0 {
                             reason = "notHeard"
@@ -796,6 +805,10 @@ final class AudioEngine: NSObject {
             em_set_enabled(monitor, false)
             corrTime = -1
             corrCount = 0
+            // A new run: the last one's misses say nothing about it.
+            btMissing = false
+            btMissSeen = corrMissCount
+            btMissLast = -1
             btLogMs = -1
 
             probeQueue.sync {}  // never re-prepare under a running dp_analyse

@@ -197,6 +197,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _btMonitor = false; // the user's switch, see [_btEngaged]
   bool _btMonitorSupported = false; // what the platform says it can do
   BtMonitorState _btState = BtMonitorState.off; // what it says it is doing
+  bool _capAtStart = false; // Start's cap until the running state is read
   bool? _btDelayMeasured; // RouteInfo.btDelayMeasured of the current output
   bool _btDelayBusy = false; // a measurement has not answered yet
   String? _btDelayFail; // why the last one heard nothing
@@ -325,14 +326,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             _announceCut(saved);
           } else if (type == 'route') {
             final info = RouteInfo.fromMap(event);
-            // The platform also sends this when only btMonitorState changes.
-            // Same route and streams then: a failed measurement keeps its line
-            // and the latency is not read again.
-            final stateOnly = info.output == _output &&
+            // The platform also sends this when only btMonitorState changes,
+            // or nothing Dart holds. Same route and streams then: a failed
+            // measurement keeps its line and the latency is not read again.
+            // (The latency may move along with a change of state.)
+            final sameRoute = info.output == _output &&
                 info.speakerAec == _speakerAec &&
                 info.btDelayMeasured == _btDelayMeasured &&
-                (info.btMonitorState ?? BtMonitorState.off) != _btState;
-            if (stateOnly) {
+                (info.latencyMs == _latencyMs ||
+                    (info.btMonitorState ?? BtMonitorState.off) != _btState);
+            if (sameRoute) {
               _applyRoute(info);
             } else {
               _routeEvents++;
@@ -665,6 +668,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _btMonitorSupported = info.btMonitorSupported;
       _btDelayMeasured = info.btDelayMeasured;
       _btState = info.btMonitorState ?? BtMonitorState.off;
+      // A session: this was read from the running engine.
+      if (_session != null) _capAtStart = false;
       if (_running) _status = _runningStatus();
     });
     if (info.speakerAec != wasSpeakerAec || _capFeedback != wasCapped) {
@@ -689,8 +694,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // may come back any moment. Only what is sent is capped, the stored value is
   // left alone.
   bool get _btEngaged =>
-      _btState == BtMonitorState.on || _btState == BtMonitorState.missing;
-  bool get _capFeedback => _onSpeaker || _btEngaged;
+      _btState == BtMonitorState.on ||
+      _btState == BtMonitorState.tuned ||
+      _btState == BtMonitorState.missing;
+  bool get _capFeedback => _onSpeaker || _btEngaged || _capAtStart;
 
   // The switch's analytics value: null where it was not on offer.
   bool? _btMonitorParam(AudioOutput output) =>
@@ -1283,6 +1290,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void _resetLiveState() {
     _dropBtDelayFail();
     _btState = BtMonitorState.off; // the next session reports its own
+    _capAtStart = false;
     if (_tuneOn) _setTune(pressed: false, latched: false);
     _rmsLevel.value = 0.0;
     _setPitchMonitor(false);
@@ -1450,6 +1458,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         await _engine.setBoost(_boostEnabled);
         await _engine.setGain(_gain);
         await _engine.setEchoDelay(_echoDelayMs);
+        // The mode is live from the first block and its state is read only
+        // after the start: capped until that read says otherwise.
+        _capAtStart = _btMonitor &&
+            _btMonitorSupported &&
+            _output == AudioOutput.bluetooth;
         await _sendFeedback();
         await _engine.setReverbMix(_reverbMix);
         await _engine.setEchoTone(_echoTone);
@@ -1524,6 +1537,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         var lapsed = false;
         setState(() {
           _busy = false;
+          if (!_running) _capAtStart = false; // no session to cap
           lapsed = !_running && _fallBackIfLapsed();
         });
         if (lapsed) _onLapsed();
@@ -1641,6 +1655,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                       BtMonitorState.on =>
                                         '에코와 리버브만 들려요. 녹음에는 목소리도 들어가요. 원음에서는 목소리가 그대로 들려요',
                                       BtMonitorState.held => '녹음이 끝나면 적용돼요',
+                                      BtMonitorState.tuned =>
+                                        '오토튠 중에는 내 목소리도 같이 들려요',
                                       BtMonitorState.missing ||
                                       BtMonitorState.off =>
                                         '지금은 원래 목소리도 같이 들려요',
@@ -1661,8 +1677,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               dense: true,
                             ),
                           ),
+                        // Not in `missing`: the chirps would be missed too.
                         if (_running &&
                             _btEngaged &&
+                            _btState != BtMonitorState.missing &&
                             _btDelayMeasured != null)
                           Padding(
                             padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),

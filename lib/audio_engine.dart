@@ -214,6 +214,9 @@ enum BtMonitorState {
   /// heard.
   missing,
 
+  /// Enabled, but the auto-tune hold keeps the voice in.
+  tuned,
+
   /// The dry voice is being taken out of what is played.
   on,
 }
@@ -291,6 +294,7 @@ class RouteInfo {
         null => null,
         'held' => BtMonitorState.held,
         'missing' => BtMonitorState.missing,
+        'tuned' => BtMonitorState.tuned,
         'on' => BtMonitorState.on,
         _ => BtMonitorState.off,
       },

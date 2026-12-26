@@ -1211,7 +1211,31 @@ void main() {
         expect(await active(), isTrue, reason: 'the hold ends with the take');
         expect(await state(), 'on');
         expect(states, containsAllInOrder(<Object>['held', 'on']), reason: 'pushed on each change');
+
+        // The auto-tune hold keeps the voice in; a short one does not flip the state.
+        states.clear();
+        Future<void> tune(bool on) => audio.invokeMethod<void>('setAutotuneHold', {'on': on});
+        await tune(true);
+        await wait(100);
+        await tune(false);
+        await wait(700);
+        expect(states, isNot(contains('tuned')));
+        await tune(true);
+        await wait(900);
+        expect(await state(), 'tuned');
+        await tune(false);
+        await wait(200);
+        expect(await state(), 'on');
+        expect(states, containsAllInOrder(<Object>['tuned', 'on']));
         expect(engineStopped, isFalse);
+
+        // Off while the engine is not running, and pushed again after a quick restart.
+        await audio.invokeMethod<void>('stop');
+        expect(await state(), 'off');
+        states.clear();
+        expect(await audio.invokeMethod<bool>('start'), isTrue);
+        await wait(500);
+        expect(states, contains('on'));
       } finally {
         await mode(false);
         await force(false);
