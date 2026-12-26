@@ -21,6 +21,7 @@
 		A10000CB1ED2DC5600515810 /* NoiseGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000CA1ED2DC5600515810 /* NoiseGate.swift */; };
 		A10000DB1ED2DC5600515810 /* FrequencyShifter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000DA1ED2DC5600515810 /* FrequencyShifter.swift */; };
 		A10000FA1ED2DC5600515810 /* DspBridge.mm in Sources */ = {isa = PBXBuildFile; fileRef = A10000EB1ED2DC5600515810 /* DspBridge.mm */; };
+		A10000FD1ED2DC5600515810 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A10000FC1ED2DC5600515810 /* PrivacyInfo.xcprivacy */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -59,6 +60,7 @@
 		A10000DA1ED2DC5600515810 /* FrequencyShifter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrequencyShifter.swift; sourceTree = "<group>"; };
 		A10000EA1ED2DC5600515810 /* DspBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = DspBridge.h; sourceTree = "<group>"; };
 		A10000EB1ED2DC5600515810 /* DspBridge.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = DspBridge.mm; sourceTree = "<group>"; };
+		A10000FC1ED2DC5600515810 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -105,6 +107,7 @@
 					97C146FD1CF9000F007C117D /* Assets.xcassets */,
 				97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */,
 				97C147021CF9000F007C117D /* Info.plist */,
+				A10000FC1ED2DC5600515810 /* PrivacyInfo.xcprivacy */,
 				7AFA3C8E1D35360C0083082E /* Runner-Bridging-Header.h */,
 				1498FF271CF6AF7B00A7B680 /* GeneratedPluginRegistrant.h */,
 				1498FF291CF6AF7B00A7B680 /* GeneratedPluginRegistrant.m */,
@@ -187,6 +190,7 @@
 			files = (
 				97C147001CF9000F007C117D /* LaunchScreen.storyboard in Resources */,
 				97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */,
+				A10000FD1ED2DC5600515810 /* PrivacyInfo.xcprivacy in Resources */,
 				);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
