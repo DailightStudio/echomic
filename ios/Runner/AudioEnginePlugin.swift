@@ -25,6 +25,7 @@ final class AudioEnginePlugin: NSObject {
     // Last recording state reported to Dart; a flip emits a 'record' event.
     private var lastRecording = false
     private var lastSpeakerAecActive = false
+    private var lastBtMonitorSupported = false
     // MR transport (decode queue, Dart-facing methods) and the MR state the poll last saw (state 4 =
     // loaded but unusable at the stream rate -> one {type: mr, error: unsupportedRate} event per entry).
     private var lastMrState = 0
@@ -68,6 +69,9 @@ final class AudioEnginePlugin: NSObject {
                 return
             }
             result(probe.report.merging(checks) { $1 })
+        case "debugBtMonitor":
+            // simulator tests only: they have no Bluetooth route
+            result(engine.debugBtMonitor(force: (call.arguments as? [String: Any])?["force"] as? Bool))
         #endif
         case "setGain":
             if let gain = doubleArg(call, "gain") {
@@ -128,6 +132,10 @@ final class AudioEnginePlugin: NSObject {
         case "setAutotuneHold":
             let on = (call.arguments as? [String: Any])?["on"] as? Bool ?? false
             engine.setAutotuneHold(on)
+            result(nil)
+        case "setBtMonitor":
+            let on = (call.arguments as? [String: Any])?["on"] as? Bool ?? false
+            engine.setBtMonitor(on)
             result(nil)
         case "setPitchMonitor":
             let on = (call.arguments as? [String: Any])?["on"] as? Bool ?? false
@@ -259,6 +267,12 @@ final class AudioEnginePlugin: NSObject {
             let aec = running && self.engine.speakerAecActive
             if aec != self.lastSpeakerAecActive {
                 self.lastSpeakerAecActive = aec
+                self.pushRoute()
+            }
+            // The reverb probe finishes after the first route event: 'route' again, so the switch appears.
+            let btSupported = self.engine.btMonitorSupported
+            if btSupported != self.lastBtMonitorSupported {
+                self.lastBtMonitorSupported = btSupported
                 self.pushRoute()
             }
             // 레벨 이벤트 (Float -> Double: StandardMessageCodec 는 Double 만 직렬화)

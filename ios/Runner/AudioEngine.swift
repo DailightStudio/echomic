@@ -213,6 +213,13 @@ final class AudioEngine: NSObject {
     // Reverb dry gain per wetDryMix (ReverbDryProbe); nil = not measured or unusable, the mode stays off.
     private var dryTable: [Float]?
     private var dryProbeStarted = false
+    // What the last "bt monitor" log line said; -1 = none yet for this start.
+    private var btLogOn = false
+    private var btLogMs: Double = -1
+    #if DEBUG
+    // Simulator tests only (no Bluetooth route there): the monitor treats any route as Bluetooth.
+    private var btForce = false
+    #endif
 
     // eq/reverb/limiter are attached once per `engine` instance and never
     // detached (only disconnected) across stop()/start() cycles, to avoid the
@@ -416,9 +423,41 @@ final class AudioEngine: NSObject {
         let held = isRecording && recTapNode === limiter
         let secs = session.inputLatency + session.outputLatency + session.ioBufferDuration * 2
         em_set_round_trip_ms(monitor, secs * 1000.0)
-        em_set_enabled(monitor, btMonitorOn && bt && dryTable != nil && !speakerAecActive && !held)
+        let on = btMonitorOn && bt && dryTable != nil && !speakerAecActive && !held
+        em_set_enabled(monitor, on)
+        if isRunning { logMonitor(on: on, ms: secs * 1000.0) }
         if isRunning && bt { probeReverbDry() }
     }
+
+    var btMonitorSupported: Bool { dryTable != nil }
+
+    /// One line per enable change and per round-trip change (>= 10 ms, what the monitor follows).
+    private func logMonitor(on: Bool, ms: Double) {
+        if on == btLogOn && btLogMs >= 0 && abs(ms - btLogMs) < 10 { return }
+        btLogOn = on
+        btLogMs = ms
+        let session = AVAudioSession.sharedInstance()
+        let times = String(format: "in=%.1fms out=%.1fms io=%.1fms L=%.1fms",
+                           session.inputLatency * 1000, session.outputLatency * 1000,
+                           session.ioBufferDuration * 1000, ms)
+        // A is taken up by the render thread's next block.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self = self else { return }
+            NSLog("echomic: bt monitor on=\(on) \(times) A=\(em_advance_ms(self.monitor))ms misses=\(self.corrMisses)")
+        }
+    }
+
+    #if DEBUG
+    /// Simulator tests only: `force` (nil = only read) makes the route count as Bluetooth, which also
+    /// starts the reverb probe on a running engine. `active` = the correction is being applied.
+    func debugBtMonitor(force: Bool?) -> [String: Any] {
+        if let force = force {
+            btForce = force
+            updateMonitor()
+        }
+        return ["active": em_active(monitor)]
+    }
+    #endif
 
     /// Once per process, off the main thread (offline engines of its own). A table that misses the limits
     /// is dropped, which leaves the mode unavailable.
@@ -523,6 +562,7 @@ final class AudioEngine: NSObject {
             em_set_enabled(monitor, false)
             corrTime = -1
             corrCount = 0
+            btLogMs = -1
 
             comp.prepare(sampleRate: Float(format.sampleRate))
             comp.reset()
@@ -695,11 +735,15 @@ final class AudioEngine: NSObject {
         // limiter output exactly as before (the limiter tap, bit-identical). Decided once per take, under
         // the gate that load/unload also take, and held until stopRecording: the MR cannot appear or
         // change mid-take. (Per-buffer deciding would need the limiter re-applied to a reverb tap.)
+        // With the Bluetooth monitor wanted the limiter output lacks the dry voice, so the voice is tapped
+        // before it too (mr_mix_record adds nothing without an MR, then limits).
         recGate.lock()
         let mixMr = mr_state(mr) != 0
         recGateOn = true
         recGate.unlock()
-        let tapNode: AVAudioNode = mixMr ? reverb : limiter
+        let monitorWanted = btMonitorOn && routeIsBluetooth() && dryTable != nil
+        let tapVoice = mixMr || monitorWanted
+        let tapNode: AVAudioNode = tapVoice ? reverb : limiter
         let fmt = tapNode.outputFormat(forBus: 0)
         guard fmt.sampleRate > 0, fmt.channelCount > 0 else { setRecGate(false); return false }
         let url = URL(fileURLWithPath: path)
@@ -738,7 +782,7 @@ final class AudioEngine: NSObject {
         recMaxFrames = AVAudioFramePosition(fmt.sampleRate * Double(max(maxSeconds, 1)))
         recMixBuf?.deallocate()
         recMixBuf = nil
-        if mixMr {
+        if tapVoice {
             let frames = 4096
             let chs = Int(fmt.channelCount)
             let buf = UnsafeMutablePointer<Float>.allocate(capacity: frames * chs)
@@ -753,6 +797,8 @@ final class AudioEngine: NSObject {
         }
         recLock.unlock()
 
+        updateMonitor()
+
         // Idempotent: a tap left on the reused `limiter` / `reverb` (e.g. after
         // mediaServicesWereReset skipped removeTap) would make installTap
         // throw an NSException. Removing a nonexistent tap is a no-op.
@@ -763,6 +809,7 @@ final class AudioEngine: NSObject {
         }
         recTapNode = tapNode
         isRecording = true
+        updateMonitor()  // a take on the limiter tap holds the full voice
         lastRecordingPath = path
         lastRecordStopReason = nil
         return true
@@ -915,8 +962,11 @@ final class AudioEngine: NSObject {
         isRecording = false
         setRecGate(false)
         lastRecordStopReason = reason
-        // D was frozen while recording: catch up now (the delay may have moved).
-        if removeTap && isRunning { updateMrRecordDelay() }
+        // D was frozen while recording: catch up now (the delay may have moved). The monitor's hold ends.
+        if removeTap && isRunning {
+            updateMrRecordDelay()
+            updateMonitor()
+        }
     }
 
     /// Duration of the current (or last finished) recording.
@@ -943,12 +993,16 @@ final class AudioEngine: NSObject {
         }
         var info: [String: Any] = ["output": output]
         info["mode"] = speakerAecActive ? "speaker_aec" : "raw"
+        info["btMonitorSupported"] = btMonitorSupported
         if isRunning {
             // Mic -> our render callback -> speaker: hardware in + out plus
             // the two IO buffers the engine needs to turn a block around.
             let secs = session.inputLatency + session.outputLatency + session.ioBufferDuration * 2
             info["latencyMs"] = secs * 1000.0
             info["latencyEstimated"] = false // both sides are read from the session
+            info["outLatencyMs"] = session.outputLatency * 1000.0
+            info["btMonitorAdvanceMs"] = Int(em_advance_ms(monitor))
+            info["btMonitorMisses"] = corrMisses
         }
         return info
     }
@@ -1057,7 +1111,10 @@ final class AudioEngine: NSObject {
     }
 
     private func routeIsBluetooth() -> Bool {
-        AVAudioSession.sharedInstance().currentRoute.outputs.contains {
+        #if DEBUG
+        if btForce { return true }
+        #endif
+        return AVAudioSession.sharedInstance().currentRoute.outputs.contains {
             $0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE
         }
     }

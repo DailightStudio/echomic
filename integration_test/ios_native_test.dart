@@ -1100,4 +1100,115 @@ void main() {
       }, timeout: _long);
     }
   });
+
+  // ---------------------------------------------------------------- bt monitor
+  // The Bluetooth monitor on the live engine. A simulator has no Bluetooth route: debugBtMonitor forces it.
+  group('bt monitor', () {
+    const audio = MethodChannel('com.dailightstudio.echomic/audio');
+
+    Future<void> wait(int ms) => Future<void>.delayed(Duration(milliseconds: ms));
+    Future<Map<Object?, Object?>> route() async =>
+        (await audio.invokeMethod<Map<Object?, Object?>>('routeInfo'))!;
+    Future<void> mode(bool on) => audio.invokeMethod<void>('setBtMonitor', {'on': on});
+    Future<void> force(bool on) => audio.invokeMethod<void>('debugBtMonitor', {'force': on});
+    // Read only: no 'force', so the engine does not re-evaluate the mode for the question.
+    Future<bool> active() async =>
+        (await audio.invokeMethod<Map<Object?, Object?>>('debugBtMonitor'))!['active'] as bool;
+
+    test('toggles, echo changes and recordings on the live engine', () async {
+      const eventChannel = EventChannel('com.dailightstudio.echomic/events');
+      final records = <Map<Object?, Object?>>[];
+      var engineStopped = false;
+      final sub = eventChannel.receiveBroadcastStream().listen((e) {
+        final m = e as Map<Object?, Object?>;
+        if (m['type'] == 'record' && m['recording'] == false) records.add(m);
+        if (m['type'] == 'state' && m['running'] == false) engineStopped = true;
+      });
+
+      // One take; `during` runs while it records.
+      Future<void> take(Future<void> Function() during) async {
+        final before = records.length;
+        expect(await audio.invokeMethod<bool>('startRecording'), isTrue);
+        await during();
+        expect(records.length, before, reason: 'the take ended on its own: ${records.lastOrNull}');
+        await audio.invokeMethod<void>('stopRecording');
+        for (var i = 0; i < 40 && records.length == before; i++) {
+          await wait(50);
+        }
+        expect(records.length, before + 1);
+        final r = records.last;
+        final path = r['path'] as String;
+        cleanup.add(path);
+        // The engine deletes an unreadable take and reports 'error' with 0 ms.
+        expect(r['reason'], 'user', reason: '$r');
+        expect(r['durationMs'] as int, greaterThan(1000), reason: '$r');
+        expect(File(path).lengthSync(), greaterThan(0));
+      }
+
+      var started = false;
+      try {
+        // Voice processing (the built-in speaker) keeps the mode off; a Bluetooth route has none.
+        await audio.invokeMethod<void>('setSpeakerAec', {'enabled': false});
+        await audio.invokeMethod<void>('setReverbMix', {'mix': 0.3});
+        try {
+          started = await audio.invokeMethod<bool>('start') ?? false;
+        } on PlatformException catch (e) {
+          print('engine start threw ${e.code}: ${e.message}');
+        }
+        if (!started) {
+          print('SKIPPED bt monitor asserts: audio engine did not start on this runner '
+              '(no audio device or no microphone permission)');
+          return;
+        }
+        await wait(2000);
+        await force(true);
+        for (var i = 0; i < 600 && (await route())['btMonitorSupported'] != true; i++) {
+          await wait(100);
+        }
+        expect((await route())['btMonitorSupported'], isTrue, reason: 'the reverb probe did not pass');
+
+        for (var i = 0; i < 10; i++) {
+          await mode(i.isEven);
+          await audio.invokeMethod<void>('setEchoDelay', {'delayMs': i.isEven ? 120.0 : 300.0});
+          await audio.invokeMethod<void>('setEchoFeedback', {'feedback': i.isEven ? 0.35 : 0.5});
+          await wait(150);
+        }
+        await mode(true);
+        await wait(1500);
+        final first = await route();
+        print('RESULT bt monitor: $first');
+        expect(engineStopped, isFalse);
+        expect(first['latencyMs'], isNotNull, reason: 'not running');
+        expect(await active(), isTrue);
+        await wait(2000);
+        final second = await route();
+        expect(second['btMonitorMisses'], first['btMonitorMisses'], reason: '$second');
+
+        await take(() async {
+          await wait(2000);
+          expect(await active(), isTrue, reason: 'a take that keeps the dry voice leaves the mode on');
+        });
+        await mode(false);
+        await wait(500);
+        await take(() => wait(2000));
+        // Started with the mode off: the take taps the limiter, so the dry voice stays until it ends.
+        await take(() async {
+          await wait(700);
+          await mode(true);
+          await wait(800);
+          expect(await active(), isFalse, reason: 'held at the full voice during this take');
+          await wait(700);
+        });
+        await wait(500);
+        expect(await active(), isTrue, reason: 'the hold ends with the take');
+        expect(engineStopped, isFalse);
+      } finally {
+        await mode(false);
+        await force(false);
+        if (started) await audio.invokeMethod<void>('stop');
+        await audio.invokeMethod<void>('setSpeakerAec', {'enabled': true});
+        await sub.cancel();
+      }
+    }, timeout: _long);
+  });
 }
