@@ -1,6 +1,6 @@
-// Open-loop checks of the Bluetooth "echo only" monitor (echo_monitor.h).
+// Checks of the Bluetooth "echo only" monitor (echo_monitor.h): open loop (1-8), closed loop (9-13).
 // Run: SRC=echo_monitor_sim.cpp sh tools/dsp_sim/run.sh   (CI builds it with the host clang++)
-// Every gate runs mono and stereo, block sizes 192, 97 and 480.
+// Gates 1-8 run mono and stereo, block sizes 192, 97 and 480.
 //  1. Disabled: correction is all zero bits (also for a block over maxBlockFrames).
 //  2. A = 0: repeats() equals EchoEffect output minus its dry input within 1e-6, tone 0 and 0.7.
 //  3. Impulse: repeats leave at k*D - A to the sample.
@@ -10,17 +10,50 @@
 //  6. Never silent: 0/0/0 keeps k = 1, every other preset reaches k = 0, autotune hold returns to 1.
 //  7. No clicks: largest second difference of the correction <= 3x its steady-state value.
 //  8. Silence after an impulse, 80 s: last block exactly zero, no subnormals.
+// Gates 9-13 put a Bluetooth speaker in the loop (copy of speaker_sim.cpp: no AEC, master 1.0, gain 1
+// and 2, mono, block 192, round trip L = one block + room delay): the app's chain alone ("today") or
+// with the monitor added before its own limiter ("echo only"). Stable = 8-10 s output <= -30 dBFS
+// after 2 s of singing. They run in up to 4 forked processes.
+// The maximum stable loop level of a cell is the mean over several melodies: with one melody it is a
+// lottery (today's chain alone spreads by up to 5.9 dB per cell over 8 melodies).
+// Short run (default, CI): 8 cells, 4 melodies. Full run (SIM_FULL=1, about 35 minutes): gate 9 on all
+// 576 cells (468 distinct) with 8 melodies, gates 12a and 13 on the 96 cells with the cap on and L 200,
+// and gate 12b.
+//  9. Maximum stable level: echo only >= today - 1.0 dB in every cell, median difference >= 0.
+// 10. Loop level +6 dB (at least 6 dB above every limit of feedback 0.8, reverb 1.0, cap off):
+//     output finite and <= 0.98.
+// 11. Impulse arrivals: exact L -> only k*D; true L 60 ms longer -> D + 60; A = 0 -> D + L.
+// 12. Mode toggled. a: chains fed one recorded mic signal, so that only the toggle differs: second
+//     difference around each toggle <= 3x the steady chains; control: with the monitor's filters run
+//     only while active it must exceed 3x. b (full only): toggled every 2 s in the closed loop at 3 dB
+//     below the limit, no more howls than in the steady modes.
+// 13. Mode fallen back to full voice: on the same mic signal bit-identical to today within 250 ms.
 // Exit code != 0 if any gate fails.
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
+#ifdef __SSE__
+#include <xmmintrin.h>
+#endif
+#include "compressor.h"
 #include "echo_effect.h"
 #include "echo_monitor.h"
 #include "eq5band.h"
+#include "feedback_suppressor.h"
+#include "frequency_shifter.h"
+#include "high_pass_filter.h"
+#include "noise_gate.h"
 #include "reverb.h"
 
 static const int SR = 48000, MAXB = 480;
@@ -374,8 +407,513 @@ static void silence() {
          "%d runs, %ld subnormal, %ld nonzero in last block", runs, sub, nonzero);
 }
 
+// ---- gates 9-13: closed loop on a Bluetooth speaker ----------------------------------------
+static const int BLOCK = 192;
+static const double HOWL_DB = -30.0;
+static const double kHowlEnergy = 2.0 * SR * pow(10.0, HOWL_DB / 10);  // of the last 2 s of a run
+static const bool full = [] { const char* s = getenv("SIM_FULL"); return s && *s; }();
+static const float kCapFeedback = 0.35f;  // kSpeakerMaxFeedback: the cap the mode forces on Bluetooth
+static const float kMsgLo = -30.f, kMsgHi = 30.f, kStepDb = (kMsgHi - kMsgLo) / 256.f;  // 8 bisections
+static const float kBoostDb = 12.f + 6.0206f;  // compressor makeup + gain 2
+
+struct Setting { const char* name; float delay, fb, tone, reverb; };
+static const Setting kSet[] = {  // home_screen.dart _kPresets without 원음, then the UI's maximum feedback
+    {"karaoke", 120, .35f, 0.f, .25f}, {"hall", 220, .25f, 0.f, .6f}, {"cave", 380, .55f, 0.f, .45f},
+    {"vintage", 300, .45f, .7f, .25f}, {"tunnel", 420, .5f, .9f, .7f}, {"space", 500, .3f, .35f, .85f},
+    {"fb.8 rev0", 220, .8f, 0.f, 0.f}, {"fb.8 rev1", 220, .8f, 0.f, 1.f}};
+static const double kLoopMs[] = {150, 200, 300};
+static const std::vector<std::vector<float>> kRooms = {{2500}, {2200, 3100}, {700}};
+static const char* const kRoomName[] = {"2500", "2200+3100", "700"};
+static const int NSET = 8, NL = 3, NROOM = 3, NCELL = NSET * 2 * NL * 2 * 2 * NROOM;
+
+struct Cell { int set, cap, l, shift, boost, room; };
+static int cellIndex(const Cell& c) {
+    return ((((c.set * 2 + c.cap) * NL + c.l) * 2 + c.shift) * 2 + c.boost) * NROOM + c.room;
+}
+static Cell cellAt(int i) {
+    Cell c;
+    c.room = i % NROOM; i /= NROOM; c.boost = i % 2; i /= 2; c.shift = i % 2; i /= 2;
+    c.l = i % NL; i /= NL; c.cap = i % 2; c.set = i / 2;
+    return c;
+}
+static Cfg cellCfg(const Cell& c) {
+    const Setting& p = kSet[c.set];
+    Cfg k; k.delay = p.delay; k.fb = c.cap ? std::min(p.fb, kCapFeedback) : p.fb;
+    k.tone = p.tone; k.reverb = p.reverb; k.L = kLoopMs[c.l];
+    return k;
+}
+// A capped cell whose feedback is under the cap anyway is the same run as the uncapped one.
+static int canonical(int i) {
+    Cell c = cellAt(i);
+    if (c.cap && kSet[c.set].fb <= kCapFeedback) c.cap = 0;
+    return cellIndex(c);
+}
+// Cap on (the mode forces it) and L 200.
+static std::vector<int> capL200Cells() {
+    std::vector<int> v;
+    for (int i = 0; i < NCELL; ++i) { const Cell c = cellAt(i); if (c.cap && c.l == 1) v.push_back(i); }
+    return v;
+}
+// The 8 of the short run: also room 2200+3100 and gain 1, one per setting, shifter on for every other one.
+static std::vector<int> shortCells() {
+    std::vector<int> v;
+    for (int i : capL200Cells()) { const Cell c = cellAt(i); if (c.room == 1 && !c.boost && c.shift == c.set % 2) v.push_back(i); }
+    return v;
+}
+
+// AudioEngine::runDsp on Bluetooth; with `monitor` the order is the one of plan step 7.
+struct Chain {
+    HighPassFilter hpf; NoiseGate ng; Compressor comp; EchoEffect echo;
+    FeedbackSuppressor sup, monSup; FrequencyShifter fs, monFs; EQ5Band eq, eqMon; ReverbEffect rev;
+    EchoMonitor mon;
+    bool monitor, boost;
+    bool filtersAlways = true;  // false only in the control of gate 12a
+    std::vector<float> corr = std::vector<float>(BLOCK, 0.f);
+    Chain(const Cfg& k, bool shift, bool boost_, bool monitor_) : monitor(monitor_), boost(boost_) {
+        hpf.prepare(SR); ng.prepare(SR); comp.prepare(SR); echo.prepare(SR, 1); rev.prepare(SR);
+        sup.prepare(SR, 1); monSup.prepare(SR, 1); fs.prepare(SR); monFs.prepare(SR);
+        eq.prepare(SR); eqMon.prepare(SR); mon.prepare(SR, 1, BLOCK);
+        echo.setDelayMs(k.delay); echo.setFeedback(k.fb); echo.setTone(k.tone); rev.setWet(k.reverb);
+        ng.setThresholdDb(-40.f); fs.enabled.store(shift); monFs.enabled.store(shift);
+        apply(mon, k);
+    }
+    void run(float* b, int n) {
+        hpf.process(b, n, 1); ng.process(b, n, 1);
+        if (boost) comp.process(b, n, 1, true);
+        const float g = boost ? 2.f : 1.f;
+        if (monitor) mon.capture(b, n, g);
+        echo.process(b, n, g);
+        sup.process(b, n, 1); fs.process(b, n, 1);
+        const bool act = monitor && mon.active();
+        std::fill(corr.begin(), corr.end(), 0.f);
+        // Every block, active or not: run only while active, their frozen filter state clicks on the
+        // next activation (gate 12a's control).
+        if (monitor && (filtersAlways || act)) { monSup.process(mon.repeats(), n, 1); monFs.process(mon.repeats(), n, 1); }
+        if (act) mon.correction(b, corr.data(), n, 1.f);
+        eq.process(b, n, 1); rev.process(b, n, 1);
+        if (act) {
+            eqMon.process(corr.data(), n, 1);
+            for (int i = 0; i < n; ++i) b[i] += corr[i];
+        }
+        comp.limit(b, n);
+    }
+};
+
+// Sung vowel, acoustic loop: copies of speaker_sim.cpp. A room without resonators is a flat path.
+struct Voice {
+    double ph = 0, t = 0; float amp; double vib;
+    Voice(float a, double vib_) : amp(a), vib(vib_) {}
+    float next() {
+        t += 1.0 / SR;
+        static const double notes[] = {220, 247, 262, 294, 330, 294, 262, 247};
+        double base = notes[(int)(t / 0.5) % 8];
+        double f = base * (1 + vib * sin(2 * M_PI * 5.5 * t));
+        ph += 2 * M_PI * f / SR;
+        double s = 0; for (int h = 1; h <= 8; ++h) s += sin(h * ph) / h;
+        double env = 0.5 - 0.5 * cos(2 * M_PI * fmod(t, 0.5) / 0.5);
+        return (float)(amp * s / 1.5 * env);
+    }
+};
+struct Res { double b0, a1, a2, y1 = 0, y2 = 0;
+    explicit Res(float fr) { double r = 0.97, th = 2 * M_PI * fr / SR; a1 = -2*r*cos(th); a2 = r*r;
+        b0 = (1 - r) * sqrt(1 - 2*r*cos(2*th) + r*r); double peak = b0 / ((1-r)*sqrt(1-2*r*cos(2*th)+r*r)); b0 /= peak; }
+    double push(double x) { double y = b0*x - a1*y1 - a2*y2; y2 = y1; y1 = y; return y; } };
+struct Room {
+    std::vector<float> dl; int w = 0, d; float g; std::vector<Res> res;
+    Room(float loopDb, const std::vector<float>& frs, double delayMs) {
+        d = (int)(delayMs * SR / 1000); dl.assign(d + 1, 0); g = powf(10, loopDb / 20);
+        for (float f : frs) res.emplace_back(f);
+    }
+    float push(float out) { double y = res.empty() ? out : 0; for (auto& r : res) y += r.push(out);
+        dl[w] = (float)(g * y); w = (w + 1) % (d + 1); return dl[w]; }
+};
+static const double kBlockMs = BLOCK * 1000.0 / SR;
+
+// A different melody per song: the voice starts elsewhere in the tune and in the vibrato.
+static Voice singer(int song) { Voice v(0.1f, 0.02); v.t = 0.5 * song; v.ph = 0.7 * song; return v; }
+
+enum Mode { TODAY, ECHO, NMODE };
+
+// One 10 s run at loop level L (dB, boost makeup and gain normalised out): sing 2 s then stop.
+// badOut (if given) counts non-finite or > 0.98 output samples and the run is never cut short.
+static bool howls(const Cell& cell, Mode mode, float L, int song, long* badOut = nullptr) {
+    const Cfg k = cellCfg(cell);
+    Chain c(k, cell.shift != 0, cell.boost != 0, mode != TODAY);
+    Room room(L - (cell.boost ? kBoostDb : 0.f), kRooms[cell.room], k.L - kBlockMs);
+    Voice voice = singer(song);
+    std::vector<float> b(BLOCK), prevOut(BLOCK, 0.f);
+    double tail = 0;
+    for (int n = 0; n < 10 * SR / BLOCK; ++n) {
+        const int frame = n * BLOCK;
+        for (int i = 0; i < BLOCK; ++i)
+            b[i] = (frame < 2 * SR ? voice.next() : 0.f) + room.push(prevOut[i]);
+        c.run(b.data(), BLOCK);
+        prevOut = b;
+        if (badOut) for (float x : b) if (!std::isfinite(x) || std::fabs(x) > 0.98f) ++*badOut;
+        if (frame >= 8 * SR) for (float x : b) tail += (double)x * x;
+        if (!badOut && tail > kHowlEnergy) return true;  // the tail energy only grows
+    }
+    return tail > kHowlEnergy;
+}
+static float maxStable(const Cell& c, Mode mode, int song) {
+    float lo = kMsgLo, hi = kMsgHi;
+    if (!howls(c, mode, hi, song)) return hi;
+    for (int it = 0; it < 8; ++it) { const float mid = 0.5f * (lo + hi); if (howls(c, mode, mid, song)) hi = mid; else lo = mid; }
+    return lo;
+}
+
+// Runs job(i, out + i * width) for i < n in up to 4 processes; results come back in shared memory.
+template <class Job>
+static std::vector<double> parallel(int n, int width, Job job) {
+    static_assert(ATOMIC_INT_LOCK_FREE == 2, "the job counter is shared between processes");
+    const size_t bytes = sizeof(double) * ((size_t)n * width + 1);
+    void* mem = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) { perror("mmap"); exit(2); }
+    std::atomic<int>* next = new (mem) std::atomic<int>(0);
+    double* out = static_cast<double*>(mem) + 1;
+    const int procs = (int)std::max(1L, std::min(4L, sysconf(_SC_NPROCESSORS_ONLN)));
+    fflush(stdout);
+    for (int p = 0; p < procs; ++p) {
+        const pid_t pid = fork();
+        if (pid < 0) { perror("fork"); exit(2); }
+        if (pid == 0) {
+#ifdef __SSE__
+            _mm_setcsr(_mm_getcsr() | 0x8040);  // flush subnormals in the decayed tails (speed only; gate 8 runs without)
+#endif
+            for (int i; (i = next->fetch_add(1)) < n;) job(i, out + (size_t)i * width);
+            _exit(0);
+        }
+    }
+    for (int p = 0; p < procs; ++p) {
+        int status = 0;
+        if (wait(&status) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) { puts("a worker process failed"); exit(2); }
+    }
+    std::vector<double> v(out, out + (size_t)n * width);
+    munmap(mem, bytes);
+    return v;
+}
+
+static double median(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    const size_t n = v.size();
+    return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+
+// Per cell index, the maximum stable loop level (mean over the melodies) of today and echo only.
+// Only the cells gate 9 ran are filled.
+struct Limits {
+    std::vector<double> today = std::vector<double>(NCELL), echo = std::vector<double>(NCELL);
+    float level(int i) const { return (float)std::min(today[i], echo[i]); }  // what gates 12 start from
+};
+
+static void printTable(const Limits& lim) {
+    printf("# rooms %s / %s / %s; echo - today per room\n", kRoomName[0], kRoomName[1], kRoomName[2]);
+    puts("setting   cap   L shift gain |            today            |          echo only          |       echo - today");
+    for (int i = 0; i < NCELL; i += NROOM) {
+        const Cell c = cellAt(i);
+        printf("%-9s %-3s %3.0f %5s %4d |", kSet[c.set].name, c.cap ? "on" : "off", kLoopMs[c.l], c.shift ? "on" : "off", c.boost + 1);
+        for (int r = 0; r < NROOM; ++r) printf(" %+8.2f", lim.today[i + r]);
+        printf("  |");
+        for (int r = 0; r < NROOM; ++r) printf(" %+8.2f", lim.echo[i + r]);
+        printf("  |");
+        for (int r = 0; r < NROOM; ++r) printf(" %+8.2f", lim.echo[i + r] - lim.today[i + r]);
+        puts("");
+    }
+}
+
+static Limits stableGains() {
+    std::vector<int> cells;
+    if (!full) cells = shortCells();
+    else for (int i = 0; i < NCELL; ++i) if (canonical(i) == i) cells.push_back(i);
+    const int songs = full ? 8 : 4;
+    const std::vector<double> r = parallel((int)cells.size() * songs * NMODE, 1, [&](int j, double* out) {
+        *out = maxStable(cellAt(cells[j / (songs * NMODE)]), (Mode)(j % NMODE), j / NMODE % songs);
+    });
+    Limits lim;
+    std::vector<double> diff, halves;  // halves: today, first half of the melodies - second half
+    int atBound = 0;
+    for (size_t u = 0; u < cells.size(); ++u) {
+        double t = 0, e = 0, half = 0;
+        for (int s = 0; s < songs; ++s) {
+            const double a = r[(u * songs + s) * NMODE + TODAY], b = r[(u * songs + s) * NMODE + ECHO];
+            t += a / songs; e += b / songs;
+            half += (s < songs / 2 ? a : -a) / (songs / 2);
+            atBound += (a <= kMsgLo || a >= kMsgHi) + (b <= kMsgLo || b >= kMsgHi);
+        }
+        lim.today[cells[u]] = t; lim.echo[cells[u]] = e;
+        diff.push_back(e - t); halves.push_back(half);
+    }
+    printf("\n# gate 9: maximum stable loop level (dB, boost makeup and gain normalised out), mean of %d melodies, step %.3f dB\n",
+           songs, kStepDb);
+    auto below = [](const std::vector<double>& v) { return (int)std::count_if(v.begin(), v.end(), [](double x) { return x < -1.0; }); };
+    auto lowest = [](const std::vector<double>& v) { return *std::min_element(v.begin(), v.end()); };
+    if (full) {
+        for (int i = 0; i < NCELL; ++i) { lim.today[i] = lim.today[canonical(i)]; lim.echo[i] = lim.echo[canonical(i)]; }
+        printTable(lim);
+        std::vector<double> capped;  // what the owner gets: mode on (cap forced) against today without cap
+        for (int i = 0; i < NCELL; ++i) {
+            Cell c = cellAt(i);
+            if (c.cap) continue;
+            c.cap = 1;
+            capped.push_back(lim.echo[cellIndex(c)] - lim.today[i]);
+        }
+        printf("  info: today, melodies 0-3 - melodies 4-7: worst %+.2f dB, %d of %zu cells below -1.0 dB\n",
+               lowest(halves), below(halves), halves.size());
+        printf("  info: mode on with cap - today without cap: worst %+.2f dB, median %+.2f dB (%zu cells)\n",
+               lowest(capped), median(capped), capped.size());
+    } else {
+        for (int i : cells) printf("  %-9s shift %-3s today %+7.2f  echo only %+7.2f  diff %+.2f\n", kSet[cellAt(i).set].name,
+                                   cellAt(i).shift ? "on" : "off", lim.today[i], lim.echo[i], lim.echo[i] - lim.today[i]);
+    }
+    const double med = median(diff);
+    gate(9, "echo only >= today - 1.0 dB in every cell, median difference >= 0", below(diff) == 0 && med >= 0.0,
+         "%zu cells x %d melodies, %d below -1.0 dB, worst %+.2f dB, median %+.2f dB, %d single limits at the search bound",
+         cells.size(), songs, below(diff), lowest(diff), med, atBound);
+    return lim;
+}
+
+static void overdriven() {
+    std::vector<int> cells;
+    for (int i = 0; i < NCELL; ++i) { const Cell c = cellAt(i); if (c.set == NSET - 1 && !c.cap) cells.push_back(i); }
+    const std::vector<double> r = parallel((int)cells.size(), 2, [&](int j, double* out) {
+        long bad = 0;
+        out[1] = howls(cellAt(cells[j]), ECHO, 6.f, 0, &bad) ? 1 : 0;
+        out[0] = (double)bad;
+    });
+    double bad = 0; int howling = 0;
+    for (size_t j = 0; j < cells.size(); ++j) { bad += r[2 * j]; howling += (int)r[2 * j + 1]; }
+    gate(10, "loop level +6 dB: output finite and <= 0.98", bad == 0,
+         "%zu cells, %d of them howling, %.0f bad samples", cells.size(), howling, bad);
+}
+
+// Times (ms after the impulse) of what the listener hears: one peak per cluster, clusters 20 ms apart.
+static std::vector<double> heardAt(double reportedL, double trueL) {
+    Cfg k; k.delay = 300; k.fb = 0.35f; k.reverb = 0.f; k.L = reportedL;
+    Chain c(k, false, false, true);
+    Room room(-12.f, {}, trueL - kBlockMs);
+    const int t0 = SR, end = t0 + 2 * SR;
+    std::vector<float> b(BLOCK), prevOut(BLOCK, 0.f), heard;
+    for (int t = 0; t < end; t += BLOCK) {
+        for (int i = 0; i < BLOCK; ++i) {
+            const float back = room.push(prevOut[i]);
+            heard.push_back(back);
+            b[i] = (t + i == t0 ? 0.9f : 0.f) + back;
+        }
+        c.run(b.data(), BLOCK);
+        prevOut = b;
+    }
+    float top = 0;
+    for (float x : heard) top = std::max(top, std::fabs(x));
+    std::vector<double> at;
+    int last = -SR, peakAt = 0; float peak = 0;
+    for (int t = 0; t < (int)heard.size(); ++t) {
+        const float a = std::fabs(heard[t]);
+        if (a <= 1e-3f * top) continue;
+        if (t - last > SR / 50) { if (peak > 0) at.push_back((peakAt - t0) * 1000.0 / SR); peak = 0; }
+        if (a > peak) { peak = a; peakAt = t; }
+        last = t;
+    }
+    if (peak > 0) at.push_back((peakAt - t0) * 1000.0 / SR);
+    return at;
+}
+
+static void heardTimes() {
+    const double D = 300, L = 200, tol = 2.0;
+    const std::vector<double> exact = heardAt(L, L), longer = heardAt(L, L + 60), none = heardAt(0, L);
+    auto show = [](const char* name, const std::vector<double>& v) {
+        printf("  %-28s heard at", name); for (double t : v) printf(" %.1f", t); puts(" ms");
+    };
+    puts("");
+    show("exact L 200", exact); show("true L 260, reported 200", longer); show("A = 0 (L unknown), true 200", none);
+    bool onlyMultiples = exact.size() >= 3;
+    for (size_t i = 0; i < exact.size(); ++i) onlyMultiples = onlyMultiples && std::fabs(exact[i] - D * (double)(i + 1)) <= tol;
+    const bool late = !longer.empty() && std::fabs(longer[0] - (D + 60)) <= tol;
+    const bool unadvanced = !none.empty() && std::fabs(none[0] - (D + L)) <= tol;
+    gate(11, "arrivals: k*D with exact L, D + 60 when L is 60 ms short, D + L with A = 0", onlyMultiples && late && unadvanced,
+         "exact only k*D %d, D+60 %d, D+L %d", (int)onlyMultiples, (int)late, (int)unadvanced);
+}
+
+// ---- gates 12a and 13: chains fed one recorded mic signal -----------------------------------
+// The mic signal of a closed loop, 14 s of which the first 10 are sung: a melody with the mode on,
+// or a 220 Hz sine (faded out over 50 ms) with it off.
+static std::vector<float> micOf(const Cell& cell, bool sine, float L) {
+    const Cfg k = cellCfg(cell);
+    Chain c(k, cell.shift != 0, cell.boost != 0, true);
+    c.mon.setEnabled(!sine);
+    Room room(L - (cell.boost ? kBoostDb : 0.f), kRooms[cell.room], k.L - kBlockMs);
+    Voice voice = singer(0);
+    std::vector<float> b(BLOCK), prevOut(BLOCK, 0.f), mic;
+    for (int t = 0; t < 14 * SR; t += BLOCK) {
+        for (int i = 0; i < BLOCK; ++i) {
+            const int f = t + i;
+            float v = 0.f;
+            if (f < 10 * SR) {
+                const float fade = std::min(1.f, (10 * SR - f) / (0.05f * SR));
+                v = sine ? 0.1f * fade * (float)sin(2 * M_PI * 220.0 * f / SR) : voice.next();
+            }
+            b[i] = v + room.push(prevOut[i]);
+        }
+        mic.insert(mic.end(), b.begin(), b.end());
+        c.run(b.data(), BLOCK);
+        prevOut = b;
+    }
+    return mic;
+}
+
+// ACTIVE_ONLY: toggled, with the monitor's filters run only while active. HELD: on, autotune held at 3 s.
+enum Replay { OFF, ON, TOGGLED, ACTIVE_ONLY, HELD };
+static const int kFirstToggle = (int)(1.37 * SR), kToggleGap = (int)(1.03 * SR);
+struct Trace { std::vector<float> corr, out; };
+static Trace replay(const Cell& cell, const std::vector<float>& mic, Replay mode) {
+    static const float kEq[5] = {6.f, -4.f, 5.f, -6.f, 8.f};
+    Chain c(cellCfg(cell), cell.shift != 0, cell.boost != 0, true);
+    c.mon.setEnabled(mode == ON || mode == HELD);
+    c.filtersAlways = mode != ACTIVE_ONLY;
+    for (int i = 0; i < 5; ++i) { c.eq.setBandGain(i, kEq[i]); c.eqMon.setBandGain(i, kEq[i]); }
+    Trace tr;
+    std::vector<float> b(BLOCK);
+    bool on = false;
+    int next = kFirstToggle;
+    for (int t = 0; t + BLOCK <= (int)mic.size(); t += BLOCK) {
+        if ((mode == TOGGLED || mode == ACTIVE_ONLY) && t >= next) { on = !on; c.mon.setEnabled(on); next += kToggleGap; }
+        if (mode == HELD && t >= 3 * SR) c.mon.setAutotuneHold(true);
+        std::copy(mic.begin() + t, mic.begin() + t + BLOCK, b.begin());
+        c.run(b.data(), BLOCK);
+        tr.corr.insert(tr.corr.end(), c.corr.begin(), c.corr.end());
+        tr.out.insert(tr.out.end(), b.begin(), b.end());
+    }
+    return tr;
+}
+
+static double d2In(const std::vector<float>& v, int from, int to) {
+    double w = 0;
+    for (int i = std::max(from, 2); i < to && i < (int)v.size(); ++i) w = std::max(w, (double)std::fabs(v[i] - 2 * v[i - 1] + v[i - 2]));
+    return w;
+}
+static double peakIn(const std::vector<float>& v, int from, int to) {
+    double w = 0;
+    for (int i = std::max(from, 0); i < to && i < (int)v.size(); ++i) w = std::max(w, (double)std::fabs(v[i]));
+    return w;
+}
+// Worst ratio of largest second differences, 50 ms before to 250 ms after each toggle: the correction
+// against the always-on chain, the output against the larger of on and off. Silent windows are skipped.
+static double toggleRatio(const Trace& off, const Trace& on, const Trace& tg, int* windows) {
+    double worst = 0;
+    *windows = 0;
+    for (int q = kFirstToggle; q < (int)tg.out.size(); q += kToggleGap) {
+        const int from = q - SR / 20, to = q + SR / 4;
+        if (std::max(peakIn(off.out, from, to), peakIn(on.out, from, to)) < 0.001) continue;
+        ++*windows;
+        worst = std::max({worst, d2In(tg.corr, from, to) / (d2In(on.corr, from, to) + 1e-9),
+                          d2In(tg.out, from, to) / std::max(d2In(off.out, from, to), d2In(on.out, from, to))});
+    }
+    return worst;
+}
+
+static void sameMic(const Limits& lim) {
+    const std::vector<int> cells = full ? capL200Cells() : shortCells();
+    enum { TOGGLE, CONTROL, WINDOWS, SAME_FROM, DIFF_BEFORE, NOUT };
+    const std::vector<double> r = parallel((int)cells.size() * 2, NOUT, [&](int j, double* out) {
+        const Cell cell = cellAt(cells[j / 2]);
+        const std::vector<float> mic = micOf(cell, j % 2 != 0, lim.level(cells[j / 2]) - 3.f);
+        const Trace off = replay(cell, mic, OFF), on = replay(cell, mic, ON), held = replay(cell, mic, HELD);
+        int windows = 0, controlWindows = 0;
+        out[TOGGLE] = toggleRatio(off, on, replay(cell, mic, TOGGLED), &windows);
+        out[CONTROL] = toggleRatio(off, on, replay(cell, mic, ACTIVE_ONLY), &controlWindows);
+        out[WINDOWS] = windows;
+        int last = -1;
+        double before = 0;
+        for (int i = 0; i < (int)off.out.size(); ++i) {
+            if (memcmp(&off.out[i], &held.out[i], sizeof(float)) != 0) last = i;
+            if (i < 3 * SR) before = std::max(before, (double)std::fabs(off.out[i] - held.out[i]));
+        }
+        out[SAME_FROM] = (last + 1 - 3 * SR) * 1000.0 / SR;  // ms after the hold
+        out[DIFF_BEFORE] = before;
+    });
+    const int runs = (int)cells.size() * 2;
+    double toggle[2] = {0, 0}, control[2] = {0, 0}, sameFrom = -1e9, windows = 0;
+    int controlOver = 0, neverDiffered = 0;
+    puts("");
+    for (int j = 0; j < runs; ++j) {
+        const double* o = &r[(size_t)j * NOUT];
+        const int s = j % 2;
+        toggle[s] = std::max(toggle[s], o[TOGGLE]); control[s] = std::max(control[s], o[CONTROL]);
+        sameFrom = std::max(sameFrom, o[SAME_FROM]); windows += o[WINDOWS];
+        if (o[CONTROL] > 3.0) ++controlOver;
+        if (o[DIFF_BEFORE] <= 0) ++neverDiffered;
+        if (o[TOGGLE] > 3.0 || o[SAME_FROM] > 250 || o[DIFF_BEFORE] <= 0) {
+            const Cell c = cellAt(cells[j / 2]);
+            printf("  failing: %s shift %d gain %d room %s %s: ratio %.2f, same from %.1f ms, diff before %.3g\n",
+                   kSet[c.set].name, c.shift, c.boost + 1, kRoomName[c.room], s ? "220 Hz" : "melody",
+                   o[TOGGLE], o[SAME_FROM], o[DIFF_BEFORE]);
+        }
+    }
+    for (int s : {0, 1}) printf("  %-10s worst second-difference ratio around a toggle %.2f, filters only while active %.2f\n",
+                                s ? "220 Hz" : "melody", toggle[s], control[s]);
+    const double worst = std::max(toggle[0], toggle[1]), ctl = std::max(control[0], control[1]);
+    gate(12, "a: no click on a toggle (same mic signal), and the control does click", worst <= 3.0 && ctl > 3.0 && windows > 0,
+         "%d runs, %.0f windows, worst ratio %.2f; control worst %.2f, %d runs over 3x", runs, windows, worst, ctl, controlOver);
+    gate(13, "full voice again: bit-identical to today on the same mic signal", neverDiffered == 0 && sameFrom <= 250,
+         "%d runs, %d that never differed before the hold, identical from %.1f ms after it at the latest",
+         runs, neverDiffered, sameFrom);
+}
+
+// ---- gate 12b: howls with the mode toggled in the closed loop -------------------------------
+// 18 s: sing 10 s, then silence; howl = 16-18 s above HOWL_DB. mode 0: always off, 1: always on,
+// 2: toggled every 2 s from 1.37 s on.
+static bool howlsToggled(const Cell& cell, float L, int mode, int song) {
+    const Cfg k = cellCfg(cell);
+    Chain c(k, cell.shift != 0, cell.boost != 0, true);
+    c.mon.setEnabled(mode != 0);
+    Room room(L - (cell.boost ? kBoostDb : 0.f), kRooms[cell.room], k.L - kBlockMs);
+    Voice voice = singer(song);
+    std::vector<float> b(BLOCK), prevOut(BLOCK, 0.f);
+    double tail = 0;
+    bool on = mode != 0;
+    int next = kFirstToggle;
+    for (int t = 0; t < 18 * SR; t += BLOCK) {
+        if (mode == 2 && t >= next) { on = !on; c.mon.setEnabled(on); next += 2 * SR; }
+        for (int i = 0; i < BLOCK; ++i)
+            b[i] = (t + i < 10 * SR ? voice.next() : 0.f) + room.push(prevOut[i]);
+        c.run(b.data(), BLOCK);
+        prevOut = b;
+        if (t >= 16 * SR) for (float x : b) tail += (double)x * x;
+    }
+    return tail > kHowlEnergy;
+}
+
+static void toggledHowls(const Limits& lim) {
+    const std::vector<int> cells = capL200Cells();
+    const int songs = 8, runs = (int)cells.size() * songs;
+    const std::vector<double> r = parallel(runs, 3, [&](int j, double* out) {
+        const int i = cells[j / songs];
+        for (int m = 0; m < 3; ++m) out[m] = howlsToggled(cellAt(i), lim.level(i) - 3.f, m, j % songs) ? 1 : 0;
+    });
+    int n[3] = {0, 0, 0};
+    for (int j = 0; j < runs * 3; ++j) n[j % 3] += (int)r[j];
+    puts("");
+    gate(12, "b: toggled every 2 s, no more howls than in the steady modes", n[2] <= std::max(n[0], n[1]),
+         "%d runs per mode, howls: off %d, on %d, toggled %d", runs, n[0], n[1], n[2]);
+}
+
+static void closedLoop() {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto sec = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    printf("\n# closed loop, %s run\n", full ? "full" : "short");
+    const Limits lim = stableGains();
+    printf("  (%.0f s)\n", sec());
+    overdriven();
+    heardTimes();
+    printf("  (%.0f s)\n", sec());
+    sameMic(lim);
+    printf("  (%.0f s)\n", sec());
+    if (full) toggledHowls(lim);
+    printf("  (closed loop %.0f s)\n", sec());
+}
+
 int main() {
     disabled(); matchesEcho(); arrivals(); unusable(); fullChain(); neverSilent(); noClicks(); silence();
+    closedLoop();
     puts(g_fail ? "SOME GATES FAILED" : "ALL PASS");
     return g_fail ? 1 : 0;
 }
