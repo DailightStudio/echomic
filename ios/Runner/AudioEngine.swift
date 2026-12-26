@@ -166,6 +166,14 @@ final class AudioEngine: NSObject {
             componentFlagsMask: 0)
         return AVAudioUnitEffect(audioComponentDescription: desc)
     }()
+    // The 5 EQ bands: frequency, type, bandwidth.
+    fileprivate static let eqConfig: [(Float, AVAudioUnitEQFilterType, Float)] = [
+        (100,  .lowShelf,  1.0),
+        (400,  .parametric, 1.5),
+        (1000, .parametric, 1.5),
+        (3000, .parametric, 1.5),
+        (8000, .highShelf,  1.0),
+    ]
     private let echo = EchoEffect()
     private let comp = Compressor()
     private let suppressor = FeedbackSuppressor()
@@ -428,14 +436,7 @@ final class AudioEngine: NSObject {
             gate.prepare(sampleRate: Float(format.sampleRate))
 
             // Configure 5 EQ bands
-            let eqConfig: [(Float, AVAudioUnitEQFilterType, Float)] = [
-                (100,  .lowShelf,  1.0),
-                (400,  .parametric, 1.5),
-                (1000, .parametric, 1.5),
-                (3000, .parametric, 1.5),
-                (8000, .highShelf,  1.0),
-            ]
-            for (i, (freq, type, bw)) in eqConfig.enumerated() {
+            for (i, (freq, type, bw)) in AudioEngine.eqConfig.enumerated() {
                 eq.bands[i].frequency  = freq
                 eq.bands[i].filterType = type
                 eq.bands[i].bandwidth  = bw
@@ -1222,5 +1223,229 @@ final class AudioEngine: NSObject {
             }
         }
         return noErr
+    }
+}
+
+// MARK: - Reverb dry probe
+
+/// Measures AVAudioUnitReverb's dry gain per wetDryMix on offline engines of its own (the live graph is not
+/// touched). The Bluetooth monitor takes d * voice back out of the output, so d has to be measured and the
+/// dry path has to be delay-free: Apple documents neither.
+enum ReverbDryProbe {
+    private static let chunk: AVAudioFrameCount = 512
+
+    /// `table[i]` is d at wetDryMix 5 * i (21 points). nil = the offline engine failed. Not for the render
+    /// thread.
+    static func run(sampleRate: Double,
+                    channels: AVAudioChannelCount) -> (table: [Float], report: [String: Any])? {
+        let started = Date()
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate,
+                                         channels: channels) else { return nil }
+        // The impulse's frame: the 0.25 s before it lets the mix settle.
+        let at = Int(sampleRate / 4)
+
+        func impulseResponse(_ mix: Float) -> [Float]? {
+            return render(format: format, frames: at + Int(chunk)) { engine in
+                let impulse = source(format, sample: { $0 == at ? 1 : 0 })
+                let reverb = AVAudioUnitReverb()
+                engine.attach(impulse)
+                engine.attach(reverb)
+                reverb.loadFactoryPreset(.largeHall)
+                reverb.wetDryMix = mix
+                engine.connect(impulse, to: reverb, format: format)
+                engine.connect(reverb, to: engine.mainMixerNode, format: format)
+            }
+        }
+
+        var table: [Float] = []
+        var dryAtZero = true
+        // First non-zero sample at mix 5..50, in frames after the impulse (for the log).
+        var dryOffsets: [Int] = []
+        for i in 0...20 {
+            guard let h = impulseResponse(Float(i * 5)) else { return nil }
+            table.append(h[at])
+            if i >= 1 && i <= 10 {
+                let first = h.firstIndex(where: { abs($0) > 1e-6 }) ?? h.count
+                dryOffsets.append(first - at)
+                if first != at || h[at] <= 0 { dryAtZero = false }
+            }
+        }
+        var interpErr: Float = 0
+        for mix: Float in [12.5, 37.5, 62.5, 87.5] {
+            guard let h = impulseResponse(mix) else { return nil }
+            let i = Int(mix / 5)
+            interpErr = max(interpErr, abs(h[at] - (table[i] + table[i + 1]) / 2))
+        }
+        let report: [String: Any] = [
+            "dryAtZero": dryAtZero,
+            "dryOffsets": dryOffsets,
+            "wetAtZero": Double(abs(table[20])),
+            "interpErr": Double(interpErr),
+            "table": table.map { Double($0) },
+            "elapsedMs": Date().timeIntervalSince(started) * 1000,
+        ]
+        return (table, report)
+    }
+
+    #if DEBUG
+    /// Simulator test only: the other things the correction design takes for granted about the graph.
+    static func debugChecks(sampleRate: Double, channels: AVAudioChannelCount) -> [String: Any]? {
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate,
+                                         channels: channels) else { return nil }
+        let frames = Int(sampleRate)
+
+        func throughEq() -> [Float]? {
+            return render(format: format, frames: frames) { engine in
+                let input = source(format, sample: noise)
+                let eq = makeEq()
+                engine.attach(input)
+                engine.attach(eq)
+                engine.connect(input, to: eq, format: format)
+                engine.connect(eq, to: engine.mainMixerNode, format: format)
+            }
+        }
+
+        // The live shape: voice -> eq -> reverb -> mixer bus 0, the MR (silent here) on bus 1.
+        func voiceMix(_ engine: AVAudioEngine, voice: AVAudioSourceNode) -> AVAudioMixerNode {
+            let eq = makeEq()
+            let reverb = AVAudioUnitReverb()
+            let mix = AVAudioMixerNode()
+            let mr = source(format, silent: true, sample: { _ in 0 })
+            engine.attach(voice)
+            engine.attach(eq)
+            engine.attach(reverb)
+            engine.attach(mix)
+            engine.attach(mr)
+            reverb.loadFactoryPreset(.largeHall)
+            reverb.wetDryMix = 30
+            engine.connect(voice, to: eq, format: format)
+            engine.connect(eq, to: reverb, format: format)
+            engine.connect(reverb, to: mix, fromBus: 0, toBus: 0, format: format)
+            engine.connect(mr, to: mix, fromBus: 0, toBus: 1, format: format)
+            engine.connect(mix, to: engine.mainMixerNode, format: format)
+            return mix
+        }
+
+        func withThirdBus(_ third: Bool) -> [Float]? {
+            return render(format: format, frames: frames) { engine in
+                let mix = voiceMix(engine, voice: source(format, sample: noise))
+                if third {
+                    let silent = source(format, silent: true, sample: { _ in 0 })
+                    engine.attach(silent)
+                    engine.connect(silent, to: mix, fromBus: 0, toBus: 2, format: format)
+                }
+            }
+        }
+
+        // Per render cycle, [bus, sampleTime, frames] of every pull, in pull order.
+        var pulls: [[Int]] = []
+        var cycles: [[[Int]]] = []
+        let pulled = render(format: format, frames: 20 * Int(chunk), build: { engine in
+            let voice = source(format, onPull: { pulls.append([0, Int($0), Int($1)]) }, sample: noise)
+            let corr = source(format, onPull: { pulls.append([2, Int($0), Int($1)]) }, sample: noise)
+            let mix = voiceMix(engine, voice: voice)
+            let eq = makeEq()
+            engine.attach(corr)
+            engine.attach(eq)
+            engine.connect(corr, to: eq, format: format)
+            engine.connect(eq, to: mix, fromBus: 0, toBus: 2, format: format)
+        }, onCycle: {
+            cycles.append(pulls)
+            pulls = []
+        })
+
+        guard pulled != nil, let a = throughEq(), let b = throughEq(),
+              let without = withThirdBus(false), let again = withThirdBus(false),
+              let added = withThirdBus(true) else { return nil }
+        var residual = 0.0
+        var input = 0.0
+        for i in 0..<a.count {
+            let d = Double(a[i] - b[i])
+            let x = Double(noise(i))
+            residual += d * d
+            input += x * x
+        }
+        let eqCancel = 10 * log10(max(residual, 1e-30) / input)
+        let bits = without.map { $0.bitPattern }
+        let thirdBus = added.map { $0.bitPattern } == bits
+        // Control for the above: false = the reverb itself differs from run to run.
+        let thirdBusRepeatable = again.map { $0.bitPattern } == bits
+        return [
+            "eqCancel": eqCancel,
+            "thirdBus": thirdBus,
+            "thirdBusRepeatable": thirdBusRepeatable,
+            "pullOrder": cycles,
+        ]
+    }
+
+    /// White noise in -0.5..0.5, the same for the same frame.
+    private static func noise(_ n: Int) -> Float {
+        var x = UInt32(truncatingIfNeeded: n) &* 2654435761
+        x ^= x >> 15
+        x = x &* 2246822519
+        x ^= x >> 13
+        return Float(x) / Float(UInt32.max) - 0.5
+    }
+
+    /// The engine's EQ with every band away from 0 dB.
+    private static func makeEq() -> AVAudioUnitEQ {
+        let gains: [Float] = [6, -4, 3, -5, 4]
+        let eq = AVAudioUnitEQ(numberOfBands: 5)
+        for (i, (freq, type, bw)) in AudioEngine.eqConfig.enumerated() {
+            eq.bands[i].frequency  = freq
+            eq.bands[i].filterType = type
+            eq.bands[i].bandwidth  = bw
+            eq.bands[i].gain       = gains[i]
+            eq.bands[i].bypass     = false
+        }
+        return eq
+    }
+    #endif
+
+    /// A source that writes `sample(frame)` to every channel, counting frames from its first pull.
+    private static func source(_ format: AVAudioFormat, silent: Bool = false,
+                               onPull: ((Float64, AVAudioFrameCount) -> Void)? = nil,
+                               sample: @escaping (Int) -> Float) -> AVAudioSourceNode {
+        var next = 0
+        return AVAudioSourceNode(format: format) { isSilence, timestamp, frameCount, audioBufferList in
+            onPull?(timestamp.pointee.mSampleTime, frameCount)
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            for f in 0..<Int(frameCount) {
+                let v = sample(next + f)
+                for buffer in abl {
+                    buffer.mData?.assumingMemoryBound(to: Float.self)[f] = v
+                }
+            }
+            next += Int(frameCount)
+            isSilence.pointee = ObjCBool(silent)
+            return noErr
+        }
+    }
+
+    /// Channel 0 of at least `frames` frames of the graph `build` makes, rendered offline.
+    private static func render(format: AVAudioFormat, frames: Int,
+                               build: (AVAudioEngine) -> Void,
+                               onCycle: () -> Void = {}) -> [Float]? {
+        let engine = AVAudioEngine()
+        do {
+            try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: chunk)
+            build(engine)
+            try engine.start()
+            defer { engine.stop() }
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat,
+                                                frameCapacity: chunk) else { return nil }
+            var out: [Float] = []
+            while out.count < frames {
+                let status = try engine.renderOffline(chunk, to: buffer)
+                guard status == .success, buffer.frameLength > 0,
+                      let data = buffer.floatChannelData else { return nil }
+                out.append(contentsOf: UnsafeBufferPointer(start: data[0], count: Int(buffer.frameLength)))
+                onCycle()
+            }
+            return out
+        } catch {
+            NSLog("echomic: reverb probe render failed: \(error)")
+            return nil
+        }
     }
 }

@@ -1062,4 +1062,33 @@ void main() {
       }
     });
   });
+
+  // ---------------------------------------------------------------- reverb probe
+  // What the Bluetooth monitor takes for granted about AVAudioUnitReverb and the engine graph.
+  group('reverb probe', () {
+    const audio = MethodChannel('com.dailightstudio.echomic/audio');
+
+    for (final rate in const [48000, 44100]) {
+      test('dry path and monitor graph, $rate Hz mono', () async {
+        final r = await audio.invokeMethod<Map<Object?, Object?>>(
+            'debugReverbProbe', {'sampleRate': rate.toDouble(), 'channels': 1});
+        print('RESULT reverb probe: rate=$rate $r');
+        expect(r, isNotNull, reason: 'the offline engine failed');
+        expect(r!['dryAtZero'], isTrue);
+        expect(r['wetAtZero'] as num, lessThan(0.001));
+        expect(r['interpErr'] as num, lessThan(0.01));
+        expect((r['table'] as List).first as num, closeTo(1, 0.01));
+        expect(r['eqCancel'] as num, lessThanOrEqualTo(-80));
+        expect(r['thirdBus'], isTrue);
+        final cycles = (r['pullOrder'] as List).cast<List>();
+        expect(cycles, isNotEmpty);
+        for (final cycle in cycles) {
+          final pulls = cycle.cast<List>();
+          expect(pulls.map((p) => p[0]).toList(), [0, 2], reason: 'bus 0, then bus 2: $cycle');
+          // same sample time and frame count
+          expect(pulls[1].sublist(1), pulls[0].sublist(1), reason: '$cycle');
+        }
+      }, timeout: _long);
+    }
+  });
 }

@@ -57,6 +57,18 @@ final class AudioEnginePlugin: NSObject {
             result(nil)
         case "routeInfo":
             result(engine.routeInfo())
+        #if DEBUG
+        case "debugReverbProbe":
+            // simulator tests only
+            let rate = doubleArg(call, "sampleRate") ?? 48000
+            let channels = AVAudioChannelCount((call.arguments as? [String: Any])?["channels"] as? Int ?? 1)
+            guard let probe = ReverbDryProbe.run(sampleRate: rate, channels: channels),
+                  let checks = ReverbDryProbe.debugChecks(sampleRate: rate, channels: channels) else {
+                result(nil)
+                return
+            }
+            result(probe.report.merging(checks) { $1 })
+        #endif
         case "setGain":
             if let gain = doubleArg(call, "gain") {
                 engine.setGain(Float(gain))
