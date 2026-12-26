@@ -2,6 +2,7 @@
 
 Base commit 8324efe. Every `file:line` below was read at that commit; later steps shift lines in files that earlier steps edit, so match on the quoted code.
 Seven steps, one coder run and one commit each. **iOS is complete after step 6 (TestFlight point). Android is step 7.**
+**Update: steps 3b, 5b and 6b (measured round trip, end of this file) must also land before TestFlight, so the TestFlight point is now after 6b. Steps 7b and 8 come later.**
 Do not bump the version, do not touch stores, do not refactor existing echo/reverb/recorder code.
 
 Order: 1 is a gate. 2 and 3 do not depend on 1 and may run while waiting for it. 4 needs 1 to have passed on the simulator, and 2 and 3 to be done.
@@ -388,3 +389,262 @@ Checks for the owner, iPhone 16 Pro and the Sony speaker, phone near the mouth, 
 - iOS reverb was not modelled in the loop calculation; the closed-loop sim uses Android's reverb. Howl behaviour on the Sony speaker is only settled by the owner's test.
 - The first repeat is still a delayed copy of the voice, only quieter and on the beat of the echo.
 - "No AEC on Bluetooth" keeps today's behaviour; whether iOS voice processing could work there was not investigated.
+
+---
+
+# Addition: measured round trip (steps 3b, 5b, 6b, 7b, 8)
+
+New requirement: the mode must work on every Bluetooth speaker, not on one tuned model. Steps 1 to 7 keep their numbers and content. **The `echo_monitor.h` API does not change**: a measured value goes through `setRoundTripMs`, whose existing 20 ms crossfade and 10 ms threshold already make the update click-free.
+
+| Step | What | When |
+|---|---|---|
+| 3b | `delay_probe.h` + sim | **before TestFlight**; independent, can start now |
+| 5b | iOS measurement | **before TestFlight**; after 3b and 5 |
+| 6b | Dart button and texts | **before TestFlight**; after 5b and 6 |
+| 7b | Android measurement | after TestFlight; after 7 |
+| 8 | Feedback canceller, sim only | after TestFlight, optional, wires nothing |
+
+**The TestFlight point moves from "after step 6" to "after step 6b".** Anchors below were read at cda8be7. Steps 4 to 6 shift them, so match on the quoted code.
+
+## B. Design
+
+### B1. Choice: an explicit measurement, started by a button
+
+Five quiet chirps, about 4.5 s in total. The app offers it when the mode is on and the device is unmeasured. It never plays by itself.
+
+Passive correlation while singing is rejected. The emitted signal is a delayed copy of the same voice, so the voice's own rhythm and repeats look like returns, and headphones give nothing to correlate. Two simple estimators were modelled in NumPy on synthetic singing:
+- GCC-PHAT, 10 s: 0-50% correct, with the same score with and without an acoustic path.
+- Envelope correlation, 20 s: 12-60% within 15 ms with a path. Median correlation was 0.06-0.09, and 0.06-0.07 with **no** path, so a wrong result cannot be recognised.
+
+This does not prove that every passive method fails. A combination was not chosen, because the passive half would need a confidence test that these models did not find.
+
+### B2. What is measured
+
+In render-clock frames: from the frame where a chirp is emitted to the frame where it appears in the raw ring read (`ring.readInterleaved`, `AudioEngine.swift:1192`). That covers the speaker's own delay, the codec, both IO sides, the ring, and the air path from speaker to phone. It is the same loop that L stands for, and it needs no host clocks.
+
+Detection rule (use these values, they were modelled together):
+- Chirp: linear 700 to 3500 Hz, 80 ms, Hann window, peak 0.1.
+- Start gaps 700, 770, 730, 810 ms. The uneven spacing rejects periodic music.
+- For each chirp, matched filter over lags 20-600 ms, take the largest |r|.
+- **Accept only if at least 4 of 5 lags are within 5 ms of their median.**
+- Result: normalise each agreeing |r| curve to its own maximum, sum them, and take the **earliest** lag that reaches 0.6 of the summed maximum. The largest peak alone picked a strong reflection in about 3% of runs.
+
+NumPy results at 16 kHz with synthetic singing and synthetic chords plus drums. "Level" is chirp rms against background rms:
+
+| Case | Accepted | Accepted but > 10 ms wrong |
+|---|---|---|
+| level 0 to -12 dB, no reflections | 100% | 0 |
+| level -18 dB | 100% singing, 76-80% music | 0 |
+| six strong random reflections, 0 to -12 dB | 96-100% | 0 with the 0.6 rule |
+| no acoustic path (headphones) | 0 of 3000 | - |
+| first chirp lost, -12 dB | 100% | 0 |
+| true delay 620-1200 ms | 0 of 600 | - |
+
+Real rooms, real music and the iPhone mic's own processing are not in this model.
+
+### B3. Memory per device
+
+`AVAudioSessionPortDescription.uid` is documented as "A system-assigned unique identifier (UID) for the port." Apple does not say whether it survives a reconnect, reboot or new pairing. The owner check below settles it. If it does not survive, the fallback is a new measurement, not a wrong one.
+
+Store `extra = measured - reported` per uid, and use `L = reported now + extra`. Changes that iOS does report are then still followed. The uid and the device name never leave the phone: not in analytics, not in NSLog.
+
+### B4. Cases
+
+| Case | Behaviour |
+|---|---|
+| Measurement rejected | Nothing stored. L stays as it was (stored value, else reported). |
+| Headphones, mic hears nothing | Rejected, reported L is used. The text suggests holding an earpiece to the phone's mic. |
+| Delay changed after reconnect, or drift | **Not detected automatically.** The button stays available as '다시 맞추기'. |
+| Other music playing | Measure anyway. If rejected and `isOtherAudioPlaying`, ask to pause it. |
+| MR playing or recording | Refused, with a text. |
+| Start recording, MR play, route change or stop during it | The measurement is cancelled and nothing is stored. |
+| Delay above 600 ms | Rejected. |
+
+This replaces two statements above: A4 "No new number is shown" and A8 "latency chip (still the true delay)". On a measured device the chip shows the measured L.
+
+### B5. Does the long Bluetooth delay change the canceller verdict? No.
+
+- Step 12 (4480766) was **given** the true delay, so an unknown delay was not why it failed. It failed gate 4 (leave the voice alone when there is no path) and gate 5 (distortion).
+- The cause is that the speaker signal is a processed copy of the voice. A held note is predictable from its own past at any delay.
+- NumPy check of this point (simple NLMS, synthetic voice, shifter on, **no** acoustic path). Estimated "feedback" power relative to the mic, where lower is better:
+
+| | 40 ms | 200 ms | 300 ms |
+|---|---|---|---|
+| song, dry + echo | -5.6 dB | -5.0 | -6.0 |
+| song, echo only | -6.5 | -6.8 | -7.2 |
+| held note, echo only | -6.1 | -7.7 | -6.1 |
+
+  A harmless canceller would be near the -20 dB voice limit of plan 12b. The delay moves it by 2 dB at most.
+- Bluetooth also adds codec distortion, possible clock drift, and a longer room response than 512 taps (10.7 ms) can cover. This point is reasoning, not measured.
+- The frequency-domain retry (8d79fbb) and the tone guard (92d2847) are not reopened by this.
+
+Step 8 is one cheap check with the real `afc.h`. If it fails, the topic is closed.
+
+---
+
+## Step 3b. `delay_probe.h` and its sim (before TestFlight)
+
+**Files:** new `android/app/src/main/cpp/delay_probe.h`, new `tools/dsp_sim/delay_probe_sim.cpp`, `.github/workflows/ios-sim-test.yml`. Do not touch `echo_monitor_sim.cpp`: step 3 is being written there.
+
+```cpp
+class DelayProbe {
+public:
+    void prepare(int sampleRate);            // control thread, allocates chirp table and capture buffer
+    void start();                            // control thread, only while idle
+    void cancel();                           // any thread, atomic
+    // Audio thread, no locks or allocation. mic = raw input before any processing, interleaved.
+    // Adds the chirp to out (mono value to every channel). Returns the gain target for the voice: 0 or 1.
+    float process(const float* mic, float* out, int frames, int channels);
+    enum State { kIdle, kRunning, kCaptured, kCancelled };
+    State state() const;
+    // Worker thread, only in kCaptured. Milliseconds, or -1 when rejected.
+    double analyse() const;
+    void finish();                           // control thread: back to kIdle
+};
+```
+
+- Timeline in frames: 600 ms lead-in (voice muted, no chirp), then the five chirps, then 680 ms after the last start. Gain target 0 until `kCaptured` or `kCancelled`.
+- Capture a mono sum of `mic` from the first chirp on. All buffers are allocated in `prepare`.
+- `analyse` follows B2. Stepping the lag by 4 frames is precise enough and cuts the cost by four.
+
+**Gates**, own `main`, non-zero exit on failure, copying the `gate(...)` helper of `echo_monitor_sim.cpp:52`. At 44.1 and 48 kHz, block sizes 192, 97 and 480, at least 200 seeds per cell:
+
+1. Clean path, L 30-590 ms: always accepted, error <= 2 ms.
+2. Level -12 dB in white noise, synthetic singing, and chords with drums on a steady beat: >= 95% accepted, none more than 10 ms wrong.
+3. As 2, with six reflections 2-60 ms late, gains up to +-0.9: >= 90% accepted, <= 1% wrong.
+4. No path, 1000 runs per background and digital silence: **0 accepted**.
+5. First chirp lost: >= 95% accepted. Two lost: never wrong.
+6. L 620-1200 ms: 0 accepted.
+7. Output is exactly zero outside chirps, peak <= 0.1, no NaN. After `cancel()` the gain target is 1 and no further chirp starts.
+8. Print the time of one `analyse()`.
+
+**Test:** `SRC=delay_probe_sim.cpp sh tools/dsp_sim/run.sh`, and a second line in the existing CI step "Echo monitor DSP sim", same `clang++` command with the new file. **If gate 2, 3 or 4 fails, do not loosen it; report the table to the architect.**
+
+---
+
+## Step 5b. iOS measurement (before TestFlight)
+
+**Files:** `ios/Runner/DspBridge.h`, `ios/Runner/DspBridge.mm`, `ios/Runner/AudioEngine.swift`, `ios/Runner/AudioEnginePlugin.swift`, `integration_test/ios_native_test.dart`.
+
+**Bridge:** expose the class as `dp_*`, same pattern as `em_*` in step 4.
+
+**Render, `renderSource`.** Current code at 1192:
+```swift
+ring.readInterleaved(into: scratch, frameCount: count)
+
+hpf.process(scratch, frameCount: count, channels: channels)
+```
+- While the probe runs, call `dp_process` right after the ring read, with `scratch` as mic and a preallocated, zeroed chirp buffer as out.
+- Then multiply `scratch` by a gain that ramps to the returned target over 50 ms. Muting the input stops the loop, and keeps chirp returns out of the echo buffer.
+- Apply the same gain to `scratch` after the master loop (`scratch[i] *= vol`) and to `corrScratch`, so old repeats are silent too. The reverb tail rings out by itself.
+- Add the chirp buffer to `corrScratch` and set `corrTime` / `corrCount`, even when `em_active` is false (zero `corrScratch` first). The chirp then passes `eqMon` but not the reverb. `renderCorr` must treat "probe running" as active.
+- When no probe runs and the gain is exactly 1, none of this code changes a sample.
+
+**Control, main thread, `measureBtDelay(completion:)`.** Refuse with a reason: `notRunning`, `notBluetooth`, `recording` (`isRecording`), `mrPlaying` (`mr_state(mr) == 2`), `busy`.
+1. Remember the output port uid, the reported ms and `corrMisses`.
+2. `dp_start`. Poll the state from the main thread. On `kCaptured`, run `dp_analyse` on a background queue.
+3. Back on main, reject if the uid changed, `corrMisses` grew, or the result is < 0.
+4. Accepted: `extra = measured - reported`, store it, call `updateMonitor()`.
+5. Always `dp_finish`, on every path.
+
+Cancel from `internalStop`, `startRecording`, the route observer (985) and the plugin's `mrPlay` case. `internalStop` must not free or re-prepare the probe while `dp_analyse` runs: wait for that queue first.
+
+**Store:** `UserDefaults`, one dictionary `btDelayExtraMs` of uid to Double. Only accepted results are written.
+
+**L in one place:**
+```swift
+private func loopLatencyMs() -> (ms: Double, measured: Bool)   // reported formula + extra for the current Bluetooth uid
+```
+Use it in `updateMonitor()` (step 4) and in `routeInfo()` for `latencyMs` (811-812). **Leave `updateMrRecordDelay()` (1112-1121) as it is**; see the limits.
+
+**Plugin:** `case "measureBtDelay":` returns `{ok, reason, measuredMs, extraMs, otherAudio}`, reasons as above plus `cancelled` and `notHeard`. `otherAudio` is `AVAudioSession.sharedInstance().isOtherAudioPlaying`. After success call `pushRoute()`. `routeInfo` on Bluetooth also gets `btDelayMeasured` and, if measured, `btDelayExtraMs`.
+
+**Log:** `echomic: bt delay ok=.. reason=.. measured=..ms reported=..ms extra=..ms`. No uid, no name.
+
+**Simulator test.** The simulator has no Bluetooth route, so extend step 5's `debugBtMonitor` with `loopbackMs`: the mic input of `dp_process` is then the emitted chirp delayed by that many ms, and the uid is `debug`. Use the same SKIP rule when the engine cannot start. Assert:
+- `loopbackMs: 230` gives 230 +- 3 ms and `btDelayMeasured` true; the value is still used after stop and start
+- without loopback: `notHeard`, and the stored value is unchanged
+- refused while recording; starting a recording during a measurement cancels it and the file is readable
+- the engine still runs afterwards and `btMonitorMisses` is stable
+
+**Test:** `/c/dev/flutter/bin/flutter analyze`; CI simulator run.
+
+---
+
+## Step 6b. Dart button, texts, analytics (before TestFlight)
+
+**Files:** `lib/audio_engine.dart`, `lib/home_screen.dart`, `lib/analytics.dart`, `test/home_layout_test.dart`, `test/analytics_test.dart`.
+
+**audio_engine.dart:** `measureBtDelay()` returning a small result class; `MissingPluginException` counts as failed. `RouteInfo` gets `btDelayMeasured` (bool?, null when the platform does not send it) and `btDelayExtraMs`.
+
+**home_screen.dart:** directly under step 6's `btMonitorSwitch`, only when `_btMonitorLive && _running` and `btDelayMeasured != null`: one text line and one `TextButton`, key `btDelayButton`. No dialog, no SnackBar, no automatic start.
+
+| State | Text | Button |
+|---|---|---|
+| not measured | `'이 기기에 맞추면 에코 박자가 더 정확해져요'` | `'소리 박자 맞추기'` |
+| running | `'삐 소리로 맞추는 중이에요. 잠깐 조용히 해 주세요'` | disabled |
+| measured | `'이 기기에 맞췄어요'` | `'다시 맞추기'` |
+| not heard | `'소리를 잘 못 들었어요. 볼륨을 조금 올리고 폰을 스피커 가까이 두세요. 이어폰은 한쪽을 폰 마이크에 대 주세요'` | `'다시 맞추기'` |
+| not heard, other audio playing | `'다른 앱의 음악을 잠깐 멈추고 다시 해 주세요'` | `'다시 맞추기'` |
+| recording or MR playing | `'녹음이나 반주를 멈춘 뒤 맞출 수 있어요'` | disabled |
+
+- After a cancel, return to the previous state without an error text.
+- A failed text disappears on a route change or stop.
+- The chip needs no change: `latencyMs` already carries the L in use.
+
+**analytics.dart:** event `bt_delay_measure` with `result` (`ok` or the reason), and on success `measured_ms` and `extra_ms` as rounded ints. `echoLatency` gets `lat_src`: `measured` or `reported`, on Bluetooth only. No uid, no name.
+
+**Tests:** button absent when the switch is off, on other routes, when stopped, and when the platform does not send `btDelayMeasured`; each state shows its text; a tap calls `measureBtDelay` exactly once; nothing is called without a tap; no overflow at the large text sizes the layout tests already use; analytics parameters present and absent as described.
+
+**Test:** `/c/dev/flutter/bin/flutter analyze` and `/c/dev/flutter/bin/flutter test`; CI simulator run.
+
+### More owner checks at the TestFlight point (now after step 6b)
+
+10. Before measuring, note the chip value and listen to 콘서트홀. Measure, then compare: is the repeat closer to the beat? The chip difference is the delay iOS did not report.
+11. Measure three times without moving anything. The values should agree within about 10 ms.
+12. Turn the speaker off and on: does it still say '이 기기에 맞췄어요'? Repeat after restarting the phone. This tests whether the uid survives.
+13. After that reconnect, measure again. If the value moved by more than about 20 ms, one stored value per device is not enough; report both numbers.
+14. Measure with music playing from another app, and at low volume. A refusal is fine, a wrong value is not.
+15. With earbuds in the ears: it must fail and keep the default. With one earpiece at the phone's mic: it may succeed.
+16. Are the chirps too loud or too quiet? The level is one constant.
+17. If possible, repeat 10 and 11 on a second speaker of another brand. One speaker cannot show that it works on every speaker.
+
+---
+
+## Step 7b. Android measurement (after TestFlight)
+
+**Files:** as step 7.
+
+- `runDsp`: `dp_process` equivalent on the input buffer before any processing; add the chirp where step 7 adds `corr_`. Same muting, refusals and cancels as 5b.
+- L: in `updateMrRecordDelayLocked`, where step 7 calls `monitor_.setRoundTripMs(...)`, add the stored extra. The MR delay itself stays unchanged.
+- Device key: **to be verified first.** Candidates are `AudioDeviceInfo.getAddress()` (API 28) and `productName`; whether the address is real or masked without a Bluetooth permission was not checked. Do not add a permission for this. If no key is stable, keep the value for the current connection only.
+- `outputKind()` (Kotlin, 384-400) returns a kind, not a device. With two Bluetooth outputs attached the key can be ambiguous: do not store in that case.
+
+**Test:** as step 7, plus one measurement on a real phone and speaker.
+
+---
+
+## Step 8. Canceller, sim only (after TestFlight, optional)
+
+**File:** `tools/dsp_sim/echo_monitor_sim.cpp` only, behind env `AFC_BT=1` so CI is not gated by it. Nothing is wired into the app.
+
+Put the unmodified `afc.h` in front of step 3's echo-only chain, as `afcSetup()` does (`speaker_sim.cpp:366-373`): `process` on the mic, `pushReference` with what is sent to the speaker, delay = true L. Its reference ring holds 16384 samples (341 ms at 48 kHz), enough for L = 300.
+
+Matrix: L 150 / 200 / 300; held notes and moving notes; shifter on; feedback 0.35; mu 0.005 and 0.0015; delay error 0 and 5 ms; clock drift 0 and 50 ppm.
+
+Pass only if **all** hold, with the limits of steps 12 and 12b:
+1. No path: change to the voice <= -20 dB.
+2. Added stable gain over echo only without the canceller: median >= +6 dB, minimum >= +3 dB.
+3. Voice distortion at 3 dB below the limit: at least 6 dB better than without it.
+
+**If any fails, record the table in this file and close the topic. Do not tune further.** If all pass, return to the architect; that is not permission to wire it.
+
+---
+
+## Added limits
+
+- "Every Bluetooth speaker" means every speaker the phone's mic can hear, up to 600 ms. For the rest the mode falls back to the reported L.
+- L > D still gives a late first repeat, however exact L is. Measuring cannot fix that.
+- The measurement does not lower howl risk by itself.
+- The MR recording delay uses the same reported latency, so it may have the same error on Bluetooth. Not changed here; it needs its own decision.
+- Whether the iPhone's mic processing alters the chirp is unverified until check 11.
