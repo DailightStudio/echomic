@@ -127,6 +127,20 @@ class AudioEngine {
     }
   }
 
+  /// Measures the Bluetooth round trip with a few chirps: answers after about
+  /// 4.5 s, or at once when refused. The platform cancels it on a stop, a route
+  /// change, a recording or MR play.
+  Future<BtDelayResult> measureBtDelay() async {
+    try {
+      final raw = await _channel.invokeMethod<Map>('measureBtDelay');
+      return BtDelayResult.fromMap(raw ?? const {});
+    } on MissingPluginException {
+      return const BtDelayResult(reason: 'failed');
+    } on PlatformException {
+      return const BtDelayResult(reason: 'failed');
+    }
+  }
+
   /// Pitch estimation for the on-screen tuner. While on, `level` events carry
   /// `'hz'` (0 = unvoiced/silent). Costs a little CPU; turn off when hidden.
   Future<void> setPitchMonitor(bool on) =>
@@ -157,6 +171,34 @@ class AudioEngine {
 
 enum RecordStart { ok, diskFull, failed }
 
+/// How a Bluetooth delay measurement ended.
+class BtDelayResult {
+  const BtDelayResult(
+      {required this.reason,
+      this.otherAudio = false,
+      this.measuredMs,
+      this.extraMs});
+
+  /// ok | notRunning | notBluetooth | recording | mrPlaying | busy |
+  /// cancelled | notHeard from the platform; failed when it could not answer.
+  final String reason;
+
+  /// Another app was playing sound.
+  final bool otherAudio;
+
+  /// The measured round trip, and how much of it the platform had not
+  /// reported; only when [reason] is ok.
+  final double? measuredMs;
+  final double? extraMs;
+
+  static BtDelayResult fromMap(Map raw) => BtDelayResult(
+        reason: raw['reason'] as String? ?? 'failed',
+        otherAudio: raw['otherAudio'] == true,
+        measuredMs: (raw['measuredMs'] as num?)?.toDouble(),
+        extraMs: (raw['extraMs'] as num?)?.toDouble(),
+      );
+}
+
 enum AudioOutput { speaker, wired, bluetooth, other }
 
 /// Where the sound is going and how late it gets there.
@@ -168,6 +210,8 @@ class RouteInfo {
     this.latencyEstimated = false,
     this.btMonitorSupported = false,
     this.outLatencyMs,
+    this.btDelayMeasured,
+    this.btDelayExtraMs,
   });
 
   final AudioOutput output;
@@ -189,6 +233,14 @@ class RouteInfo {
   /// The platform's output latency alone; null when it does not send one.
   final double? outLatencyMs;
 
+  /// Whether this Bluetooth output has a measured delay, which [latencyMs] then
+  /// includes. Null when the platform does not say: not Bluetooth, or it cannot
+  /// measure.
+  final bool? btDelayMeasured;
+
+  /// What the measurement added to the reported latency; null if unmeasured.
+  final double? btDelayExtraMs;
+
   static RouteInfo fromMap(Map raw) {
     final output = switch (raw['output']) {
       'speaker' => AudioOutput.speaker,
@@ -203,6 +255,8 @@ class RouteInfo {
       latencyEstimated: raw['latencyEstimated'] == true,
       btMonitorSupported: raw['btMonitorSupported'] == true,
       outLatencyMs: (raw['outLatencyMs'] as num?)?.toDouble(),
+      btDelayMeasured: raw['btDelayMeasured'] as bool?,
+      btDelayExtraMs: (raw['btDelayExtraMs'] as num?)?.toDouble(),
     );
   }
 }

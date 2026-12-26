@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -49,12 +50,14 @@ void main() {
   var nativeRoute = <String, Object?>{};
   final calls = <MethodCall>[];
   var noBtMonitor = false; // the platform has no setBtMonitor (Android)
+  Completer<Object?>? measure; // the answer of measureBtDelay, held back
 
   setUp(() {
     mockConsent();
     nativeRoute = {};
     calls.clear();
     noBtMonitor = false;
+    measure = null;
     SharedPreferences.setMockInitialValues({'guideShown': true});
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -64,6 +67,9 @@ void main() {
         throw MissingPluginException();
       }
       if (call.method == 'routeInfo') return nativeRoute;
+      if (call.method == 'measureBtDelay') {
+        return (measure = Completer<Object?>()).future;
+      }
       if (call.method == 'start' || call.method == 'startRecording') {
         return true;
       }
@@ -102,12 +108,15 @@ void main() {
   }
 
   Future<void> route(WidgetTester tester, String output, String mode,
-      {double? latencyMs, bool btMonitorSupported = false}) async {
+      {double? latencyMs,
+      bool btMonitorSupported = false,
+      bool? btDelayMeasured}) async {
     nativeRoute = {
       'output': output,
       'mode': mode,
       if (latencyMs != null) 'latencyMs': latencyMs,
       if (btMonitorSupported) 'btMonitorSupported': true,
+      if (btDelayMeasured != null) 'btDelayMeasured': btDelayMeasured,
     };
     await emit(tester, {'type': 'route', ...nativeRoute});
     await tester.pump(const Duration(milliseconds: 800));
@@ -508,6 +517,229 @@ void main() {
       await route(tester, 'bluetooth', 'raw', btMonitorSupported: true);
       await flip(tester);
       expect(tileOf(tester).value, isTrue);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('bluetooth delay measurement', () {
+    final button = find.byKey(const Key('btDelayButton'));
+    const unmeasured = '이 기기에 맞추면 에코 박자가 더 정확해져요';
+    const running = '삐 소리로 맞추는 중이에요. 잠깐 조용히 해 주세요';
+    const done = '이 기기에 맞췄어요';
+    const notHeard =
+        '소리를 잘 못 들었어요. 볼륨을 조금 올리고 폰을 스피커 가까이 두세요. 이어폰은 한쪽을 폰 마이크에 대 주세요';
+    const otherAudio = '다른 앱의 음악을 잠깐 멈추고 다시 해 주세요';
+    const blocked = '녹음이나 반주를 멈춘 뒤 맞출 수 있어요';
+    const tooLong =
+        '이 기기의 소리 지연을 쟀어요. 지연이 0.5초를 넘어서 에코 박자는 0.5초까지만 맞춰요';
+
+    setUp(() => SharedPreferences.setMockInitialValues(
+        {'guideShown': true, 'btMonitor': true}));
+    tearDown(() => Analytics.logTap = null);
+
+    int asked() => calls.where((c) => c.method == 'measureBtDelay').length;
+    TextButton buttonOf(WidgetTester tester) =>
+        tester.widget<TextButton>(button);
+    String label(WidgetTester tester) =>
+        ((buttonOf(tester).child) as Text).data!;
+
+    Future<void> bt(WidgetTester tester,
+            {bool? measured = false, double? latencyMs}) =>
+        route(tester, 'bluetooth', 'raw',
+            btMonitorSupported: true,
+            btDelayMeasured: measured,
+            latencyMs: latencyMs);
+
+    Future<void> tap(WidgetTester tester) async {
+      await tester.ensureVisible(button);
+      await tester.pump();
+      await tester.tap(button);
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+
+    Future<void> answer(WidgetTester tester, String reason,
+        {bool other = false}) async {
+      measure!.complete({
+        'ok': reason == 'ok',
+        'reason': reason,
+        'otherAudio': other,
+        if (reason == 'ok') 'measuredMs': 251.6,
+        if (reason == 'ok') 'extraMs': 60.4,
+      });
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
+    }
+
+    testWidgets('only with the switch on, singing, on a platform that says',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({'guideShown': true});
+      await pumpHome(tester);
+      await bt(tester);
+      expect(button, findsNothing, reason: 'stopped');
+      await emit(tester, {'type': 'state', 'running': true});
+      await bt(tester);
+      expect(button, findsNothing, reason: 'switch off');
+
+      final tile = find.byKey(const Key('btMonitorSwitch'));
+      await tester.ensureVisible(tile);
+      await tester.tap(tile);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(button, findsOneWidget);
+      expect(tester.getTopLeft(button).dy,
+          greaterThanOrEqualTo(tester.getBottomLeft(tile).dy));
+
+      await bt(tester, measured: null);
+      expect(button, findsNothing, reason: 'Android sends no btDelayMeasured');
+      for (final output in ['speaker', 'wired', 'other']) {
+        await route(tester, output, 'raw',
+            btMonitorSupported: true, btDelayMeasured: false);
+        expect(button, findsNothing, reason: output);
+      }
+      expect(asked(), 0);
+    });
+
+    testWidgets('one tap, one measurement, disabled until it answers',
+        (tester) async {
+      final events = <Map<String, Object>>[];
+      Analytics.logTap = (name, p) {
+        if (name == 'bt_delay_measure') events.add(p);
+      };
+      await pumpHome(tester, running: true);
+      await bt(tester);
+      await settle(tester);
+      expect(asked(), 0, reason: 'never on its own');
+      expect(find.text(unmeasured), findsOneWidget);
+      expect(label(tester), '소리 박자 맞추기');
+
+      await tap(tester);
+      expect(asked(), 1);
+      expect(find.text(running), findsOneWidget);
+      expect(buttonOf(tester).onPressed, isNull);
+      await tap(tester);
+      expect(asked(), 1);
+
+      // Native pushes the route before it answers.
+      await bt(tester, measured: true, latencyMs: 251.6);
+      await answer(tester, 'ok');
+      expect(find.text(done), findsOneWidget);
+      expect(label(tester), '다시 맞추기');
+      expect(buttonOf(tester).onPressed, isNotNull);
+      expect(events, [
+        {'result': 'ok', 'measured_ms': 252, 'extra_ms': 60}
+      ]);
+      expect(find.byType(SnackBar), findsNothing);
+    });
+
+    testWidgets('a delay past what the monitor uses is not called matched',
+        (tester) async {
+      await pumpHome(tester, running: true);
+      await bt(tester, measured: true, latencyMs: 500);
+      expect(find.text(done), findsOneWidget);
+      await bt(tester, measured: true, latencyMs: 570);
+      expect(find.text(tooLong), findsOneWidget);
+      expect(find.text(done), findsNothing);
+    });
+
+    testWidgets('not heard says why, until the route changes or a stop',
+        (tester) async {
+      final events = <Map<String, Object>>[];
+      Analytics.logTap = (name, p) {
+        if (name == 'bt_delay_measure') events.add(p);
+      };
+      await pumpHome(tester, running: true);
+      await bt(tester);
+      await tap(tester);
+      await answer(tester, 'notHeard');
+      expect(find.text(notHeard), findsOneWidget);
+      expect(label(tester), '다시 맞추기');
+      expect(events, [
+        {'result': 'notHeard'}
+      ]);
+
+      await bt(tester);
+      expect(find.text(notHeard), findsNothing, reason: 'route change');
+      expect(find.text(unmeasured), findsOneWidget);
+
+      await tap(tester);
+      await answer(tester, 'notHeard', other: true);
+      expect(find.text(otherAudio), findsOneWidget);
+
+      await emit(tester, {'type': 'state', 'running': false});
+      expect(button, findsNothing);
+      await emit(tester, {'type': 'state', 'running': true});
+      await bt(tester);
+      expect(find.text(otherAudio), findsNothing, reason: 'stop');
+      expect(find.text(unmeasured), findsOneWidget);
+    });
+
+    testWidgets('a cancel or a refusal leaves no error text', (tester) async {
+      await pumpHome(tester, running: true);
+      await bt(tester, measured: true);
+      for (final reason in ['cancelled', 'busy', 'recording', 'notRunning']) {
+        await tap(tester);
+        await answer(tester, reason);
+        expect(find.text(done), findsOneWidget, reason: reason);
+        expect(buttonOf(tester).onPressed, isNotNull, reason: reason);
+      }
+    });
+
+    testWidgets('a stop, a lost speaker or a late answer while measuring',
+        (tester) async {
+      await pumpHome(tester, running: true);
+      await bt(tester);
+      await tap(tester);
+      await emit(tester, {'type': 'state', 'running': false});
+      await answer(tester, 'notHeard');
+      expect(tester.takeException(), isNull);
+      await emit(tester, {'type': 'state', 'running': true});
+      await bt(tester);
+      expect(find.text(notHeard), findsNothing, reason: 'another session');
+      expect(buttonOf(tester).onPressed, isNotNull);
+
+      await tap(tester);
+      await route(tester, 'speaker', 'raw', btMonitorSupported: true);
+      expect(button, findsNothing);
+      await answer(tester, 'cancelled');
+      await bt(tester);
+      expect(find.text(unmeasured), findsOneWidget);
+      expect(buttonOf(tester).onPressed, isNotNull);
+
+      // The screen is gone before the answer.
+      await tap(tester);
+      await tester.pumpWidget(const SizedBox());
+      await answer(tester, 'cancelled');
+      await tester.pump(const Duration(seconds: 3));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('a recording holds the button', (tester) async {
+      await pumpHome(tester, running: true);
+      await bt(tester);
+      await emit(tester, {'type': 'record', 'recording': true});
+      expect(find.text(blocked), findsOneWidget);
+      expect(buttonOf(tester).onPressed, isNull);
+      await emit(tester, {'type': 'record', 'recording': false});
+      expect(find.text(unmeasured), findsOneWidget);
+      expect(buttonOf(tester).onPressed, isNotNull);
+    });
+
+    testWidgets('no overflow in a small window at large text, in any state',
+        (tester) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 2.0;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await pumpHome(tester, running: true);
+      tester.view.physicalSize = const Size(320, 640);
+      await tester.pump();
+      await bt(tester);
+      expect(find.text(unmeasured), findsOneWidget);
+      await tap(tester);
+      expect(find.text(running), findsOneWidget);
+      await answer(tester, 'notHeard');
+      expect(find.text(notHeard), findsOneWidget);
+      await bt(tester, measured: true, latencyMs: 570);
+      expect(find.text(tooLong), findsOneWidget);
+      await emit(tester, {'type': 'record', 'recording': true});
+      expect(find.text(blocked), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   });

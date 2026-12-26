@@ -208,6 +208,7 @@ void main() {
   var nativeFiles = <MrFile>[];
   final logged = <String, Map<String, Object>>{};
   var routeOutput = 'wired';
+  var routeExtra = <String, Object?>{};
   late Future<Object?> Function() mrLoadReply;
   late Future<Object?> Function()? listReply;
   late Future<Object?> Function(MethodCall)? importReply;
@@ -222,7 +223,7 @@ void main() {
       audioCalls.add(call);
       switch (call.method) {
         case 'routeInfo':
-          return <String, Object?>{'output': routeOutput};
+          return <String, Object?>{'output': routeOutput, ...routeExtra};
         case 'start':
           return true;
         case 'mrSupported':
@@ -292,6 +293,7 @@ void main() {
     mrSupported = true;
     nativeFiles = [];
     routeOutput = 'wired';
+    routeExtra = {};
     mrLoadReply = () async => {'durationMs': 90000};
     listReply = null;
     importReply = null;
@@ -1338,6 +1340,26 @@ void main() {
       await tester.pump();
       expect(logged['record_stop']!['mr'], 0,
           reason: 'loaded but never played during the take');
+    });
+
+    testWidgets('a playing MR holds the bluetooth delay measurement',
+        (tester) async {
+      SharedPreferences.setMockInitialValues(
+          {'guideShown': true, 'btMonitor': true});
+      routeOutput = 'bluetooth';
+      routeExtra = {'btMonitorSupported': true, 'btDelayMeasured': false};
+      nativeFiles = [_file('a.mp3')];
+      await pumpHome(tester);
+      await loadFromRecent(tester);
+      await startEngine(tester);
+      TextButton button() =>
+          tester.widget<TextButton>(find.byKey(const Key('btDelayButton')));
+      expect(button().onPressed, isNotNull);
+      await tester.tap(find.byKey(const Key('mrPlay')));
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
+      expect(find.text('녹음이나 반주를 멈춘 뒤 맞출 수 있어요'), findsOneWidget);
+      expect(button().onPressed, isNull);
     });
 
     testWidgets('record_stop mr is 1 when the MR played during the take',

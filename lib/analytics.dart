@@ -99,9 +99,13 @@ class Analytics {
   /// [estimated]: the reading includes a guessed input latency (lat_est: 1).
   /// On Bluetooth the readings go unbucketed too: [ms] and the platform's
   /// output latency [outMs]. [btMonitor]: the echo-only switch, null where it
-  /// is not on offer.
+  /// is not on offer. [btDelayMeasured]: [ms] includes a measured Bluetooth
+  /// delay (lat_src).
   static void echoLatency(AudioOutput output, bool speakerAec, double? ms,
-          {bool estimated = false, double? outMs, bool? btMonitor}) =>
+          {bool estimated = false,
+          double? outMs,
+          bool? btMonitor,
+          bool btDelayMeasured = false}) =>
       _log('echo_latency', {
         ..._echoRoute(output, speakerAec),
         'latency_bucket': latencyBucket(ms),
@@ -109,8 +113,22 @@ class Analytics {
         if (output == AudioOutput.bluetooth) ...{
           if (latencyBucket(ms) != 'invalid') 'lat_ms': ms!.round(),
           if (latencyBucket(outMs) != 'invalid') 'out_ms': outMs!.round(),
+          'lat_src': btDelayMeasured ? 'measured' : 'reported',
         },
         if (btMonitor != null) 'bt_monitor': btMonitor ? 'on' : 'off',
+      });
+
+  /// A Bluetooth delay measurement ended. [result]: ok, or why not; the
+  /// readings go with ok only. No port uid, no device name.
+  static void btDelayMeasure(String result,
+          {double? measuredMs, double? extraMs}) =>
+      _log('bt_delay_measure', {
+        'result': result,
+        if (result == 'ok') ...{
+          if (measuredMs != null && measuredMs.isFinite)
+            'measured_ms': measuredMs.round(),
+          if (extraMs != null && extraMs.isFinite) 'extra_ms': extraMs.round(),
+        },
       });
 
   static String durationBucket(Duration? d) {

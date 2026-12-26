@@ -70,10 +70,26 @@ void main() {
       for (final key in ['lat_ms', 'out_ms', 'bt_monitor']) {
         expect(params.containsKey(key), isFalse, reason: key);
       }
-      Analytics.echoLatency(AudioOutput.wired, false, 30, outMs: 10);
-      for (final key in ['lat_ms', 'out_ms', 'bt_monitor']) {
+      Analytics.echoLatency(AudioOutput.wired, false, 30,
+          outMs: 10, btDelayMeasured: true);
+      for (final key in ['lat_ms', 'out_ms', 'bt_monitor', 'lat_src']) {
         expect(params.containsKey(key), isFalse, reason: key);
       }
+    });
+
+    test('echo_latency says where the bluetooth latency came from', () {
+      Analytics.echoLatency(AudioOutput.bluetooth, false, 190);
+      expect(params['lat_src'], 'reported');
+      Analytics.echoLatency(AudioOutput.bluetooth, false, 250,
+          btDelayMeasured: true);
+      expect(params['lat_src'], 'measured');
+    });
+
+    test('bt_delay_measure has the readings on ok only', () {
+      Analytics.btDelayMeasure('ok', measuredMs: 251.6, extraMs: -10.4);
+      expect(params, {'result': 'ok', 'measured_ms': 252, 'extra_ms': -10});
+      Analytics.btDelayMeasure('notHeard', measuredMs: -1, extraMs: -1);
+      expect(params, {'result': 'notHeard'});
     });
 
     test('echo_stop has bt_monitor only when it is passed', () {

@@ -81,6 +81,12 @@ const bool _kDefaultSpeakerAec = true;
 // Bluetooth: hear the echo and reverb without the late dry voice. Off until
 // asked for, and not part of the advanced reset.
 const String _kBtMonitorKey = 'btMonitor';
+// The longest delay the echo-only monitor works with (echo_monitor.h clamps to
+// it); a measurement can come out longer, up to 600 ms.
+const double _kBtMonitorMaxDelayMs = 500;
+const String _kBtDelayNotHeard =
+    '소리를 잘 못 들었어요. 볼륨을 조금 올리고 폰을 스피커 가까이 두세요. 이어폰은 한쪽을 폰 마이크에 대 주세요';
+const String _kBtDelayOtherAudio = '다른 앱의 음악을 잠깐 멈추고 다시 해 주세요';
 // Echo-feedback ceiling in speaker mode: the comb's peak gain is 1/(1-fb), so
 // 0.35 (the karaoke preset) is +3.7 dB and leaves the frequency shifter's
 // ~6 dB anti-howl margin intact. The stored/UI value is left alone.
@@ -189,6 +195,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _speakerAec = false; // what the engine is actually running
   bool _btMonitor = false; // the user's switch, see [_btMonitorLive]
   bool _btMonitorSupported = false; // what the platform says it can do
+  bool? _btDelayMeasured; // RouteInfo.btDelayMeasured of the current output
+  bool _btDelayBusy = false; // a measurement has not answered yet
+  String? _btDelayFail; // why the last one heard nothing
+  int _btDelayEpoch = 0; // see [_dropBtDelayFail]
   // Level updates arrive every 50 ms; only the meter listens so the rest of
   // the screen (header image filter, ten sliders) is not rebuilt each time.
   final ValueNotifier<double> _rmsLevel = ValueNotifier(0.0); // 0.0~1.0 선형
@@ -313,6 +323,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             _announceCut(saved);
           } else if (type == 'route') {
             _routeEvents++;
+            _dropBtDelayFail();
             _applyRoute(RouteInfo.fromMap(event));
             _refreshRouteAfterSwitch();
             // The streams reopen after the event: only a read taken once they
@@ -638,6 +649,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _latencyMs = info.latencyMs;
       _speakerAec = info.speakerAec;
       _btMonitorSupported = info.btMonitorSupported;
+      _btDelayMeasured = info.btDelayMeasured;
       if (_running) _status = _runningStatus();
     });
     if (info.speakerAec != wasSpeakerAec || _capFeedback != wasCapped) {
@@ -669,6 +681,72 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _sendFeedback() =>
       _engine.setEchoFeedback(effectiveFeedback(_echoFeedback, _capFeedback));
+
+  // A failed measurement is about the route and session it ran in. Called where
+  // either ends; a result still on its way says nothing afterwards.
+  void _dropBtDelayFail() {
+    _btDelayFail = null;
+    _btDelayEpoch++;
+  }
+
+  // The button only: the chirps are audible, so never on its own. The platform
+  // refuses or cancels by itself; only "heard nothing" is worth a line.
+  Future<void> _measureBtDelay() async {
+    if (_btDelayBusy) return;
+    final epoch = _btDelayEpoch;
+    setState(() {
+      _btDelayBusy = true;
+      _btDelayFail = null;
+    });
+    final r = await _engine.measureBtDelay();
+    Analytics.btDelayMeasure(r.reason,
+        measuredMs: r.measuredMs, extraMs: r.extraMs);
+    if (!mounted) return;
+    setState(() {
+      _btDelayBusy = false;
+      if (r.reason == 'notHeard' && epoch == _btDelayEpoch) {
+        _btDelayFail = r.otherAudio ? _kBtDelayOtherAudio : _kBtDelayNotHeard;
+      }
+    });
+  }
+
+  // Under the switch: where the measurement of this Bluetooth output stands.
+  Widget _btDelayStatus(BuildContext context) {
+    final theme = Theme.of(context);
+    final measured = _btDelayMeasured ?? false;
+    final blocked = _recording || _mr.state == MrPlayState.playing;
+    final String text;
+    if (blocked) {
+      text = '녹음이나 반주를 멈춘 뒤 맞출 수 있어요';
+    } else if (_btDelayBusy) {
+      text = '삐 소리로 맞추는 중이에요. 잠깐 조용히 해 주세요';
+    } else if (_btDelayFail != null) {
+      text = _btDelayFail!;
+    } else if (!measured) {
+      text = '이 기기에 맞추면 에코 박자가 더 정확해져요';
+    } else if ((_latencyMs ?? 0) > _kBtMonitorMaxDelayMs) {
+      text = '이 기기의 소리 지연을 쟀어요. 지연이 0.5초를 넘어서 에코 박자는 0.5초까지만 맞춰요';
+    } else {
+      text = '이 기기에 맞췄어요';
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Semantics(
+          liveRegion: true,
+          child: Text(text,
+              style: theme.textTheme.bodySmall
+                  ?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+        ),
+        TextButton(
+          key: const Key('btDelayButton'),
+          onPressed: blocked || _btDelayBusy ? null : _measureBtDelay,
+          child: Text(
+              measured || _btDelayFail != null ? '다시 맞추기' : '소리 박자 맞추기'),
+        ),
+      ],
+    );
+  }
 
   // [since]: the _routeEvents count when this read was asked for; defaults to
   // now. Delayed reads pass the count from when they were scheduled.
@@ -722,7 +800,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       Analytics.echoLatency(_output, _speakerAec, info?.latencyMs,
           estimated: info?.latencyEstimated ?? false,
           outMs: info?.outLatencyMs,
-          btMonitor: _btMonitorParam(_output));
+          btMonitor: _btMonitorParam(_output),
+          btDelayMeasured: info?.btDelayMeasured ?? false);
     });
   }
 
@@ -1174,6 +1253,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // session starts dry, and zero the meter so it does not freeze on the last
   // level.
   void _resetLiveState() {
+    _dropBtDelayFail();
     if (_tuneOn) _setTune(pressed: false, latched: false);
     _rmsLevel.value = 0.0;
     _setPitchMonitor(false);
@@ -1541,6 +1621,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                     },
                               contentPadding: EdgeInsets.zero,
                               dense: true,
+                            ),
+                          ),
+                        if (_running &&
+                            _btMonitorLive &&
+                            _btDelayMeasured != null)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                            // MR play and pause rebuild only the controller's
+                            // listeners.
+                            child: ListenableBuilder(
+                              listenable: _mr,
+                              builder: (context, _) => _btDelayStatus(context),
                             ),
                           ),
                         if (_running && _pitchView) ...[
