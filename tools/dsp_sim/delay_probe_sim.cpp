@@ -11,6 +11,7 @@
 //  6. L 620-1200 ms, clean and at -12 dB: 0 accepted.
 //  7. Output is exactly the five chirps (zero elsewhere, peak <= 0.1, no NaN); cancel() works.
 //  8. Time of one analyse() (printed).
+//  9. L 601-760 ms with reflections, clean and at -12 dB (1200 runs each): at most 3 of 4800 accepted.
 // Exit code != 0 if any gate fails.
 #include <algorithm>
 #include <atomic>
@@ -308,6 +309,18 @@ static void tooLate() {
     gate(6, "L 620-1200 ms: 0 accepted", all.accepted == 0, "%d of %d accepted", all.accepted, all.runs);
 }
 
+// Just past the usable range a reflection can fall inside it; gate 6 has none and cannot see that.
+static void tooLateReflections() {
+    Tally all;
+    for (int bg = kSilence; bg < kBgCount; ++bg) {
+        char label[64];
+        snprintf(label, sizeof label, "L 601-760 + refl, %s", bg == kSilence ? "clean" : kBgName[bg]);
+        for (const Tally& t : cells(label, shape(bg, true, true, 0, 601, 760))) all.add(t);
+    }
+    gate(9, "L 601-760 ms with reflections: at most 3 of 4800 accepted", all.runs == 4800 && all.accepted <= 3,
+         "%d of %d accepted, %d of them > 10 ms wrong", all.accepted, all.runs, all.wrong);
+}
+
 static void output() {
     long bad = 0;
     float peak = 0;
@@ -398,6 +411,7 @@ int main() {
     noPath();
     lostChirps();
     tooLate();
+    tooLateReflections();
     printf("%s, %.0f s\n", g_fail ? "FAILED" : "all gates passed",
            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     return g_fail != 0;
